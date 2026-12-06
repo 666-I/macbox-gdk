@@ -1908,13 +1908,19 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
+        let lazy_rect_handle = (self.topology == RECTANGLE_LIST
+            && p.geometry.is_none()
+            && p.rect_inputs.is_empty())
+        .then(|| p.rect_geometry().map(|(h, _)| h))
+        .flatten();
+        let use_geo = p.geometry.is_some() || lazy_rect_handle.is_some();
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if use_geo => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -1984,9 +1990,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        let rpipe_handle = lazy_rect_handle.unwrap_or(p.handle);
+        if self.pass_rpipe != Some((rpipe_handle, p.depth)) {
+            s.render_pipeline(rpipe_handle, p.depth);
+            self.pass_rpipe = Some((rpipe_handle, p.depth));
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -2404,10 +2411,15 @@ impl Recording {
     /// list for a pipeline that has one. `None` for other draws; a
     /// rectangle list without a geometry program is dropped (counted).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
+        let p = crate::pipeline::metal_pipeline(self.pipeline as This);
+        if self.topology == RECTANGLE_LIST {
+            return match p.and_then(|p| p.rect_geometry()) {
+                Some((_, s)) => Ok(Some(s)),
+                None => Err(()),
+            };
+        }
+        let sizes = p.and_then(|p| p.geometry);
         match (self.topology, sizes) {
-            (RECTANGLE_LIST, None) => Err(()),
-            (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
             (t, Some(s)) if primitive(t) == Some(3) => Ok(Some(s)),
             _ => Ok(None),
         }

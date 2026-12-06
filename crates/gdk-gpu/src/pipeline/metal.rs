@@ -146,6 +146,43 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
+    /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
+    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+}
+
+struct RectGsSource {
+    vs_dxil: Vec<u8>,
+    vs_container: Vec<u8>,
+    ps_container: Option<Vec<u8>>,
+    targets: RenderTargets,
+}
+
+impl MetalPipeline {
+    /// Returns the Metal handle and geometry sizes for drawing this pipeline
+    /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
+    /// was created as a no-input-layout `TRIANGLE` PSO.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(s) = self.geometry {
+            return Some((self.handle, s));
+        }
+        let src = self.rect_gs_src.as_deref()?;
+        *self.rect_gs.get_or_init(|| {
+            let m = crate::metal::metal()?;
+            let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
+            let p = m
+                .render_pipeline(
+                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                    src.ps_container.as_deref(),
+                    &src.targets,
+                    &[],
+                )
+                .ok()?;
+            MADE[3].fetch_add(1, Ordering::Relaxed);
+            Some((p.handle, p.threads))
+        })
+    }
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -436,6 +473,8 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    rect_gs_src: None,
+                    rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -494,6 +533,20 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        let rect_gs_src = if !is_mesh
+            && inputs.is_empty()
+            && geometry.is_none()
+            && !host.get(1).is_some_and(|(ps, _)| gdk_shader::emit::needs_vertex_deltas(&ps.dxil))
+        {
+            Some(Box::new(RectGsSource {
+                vs_dxil: host[0].0.dxil.clone(),
+                vs_container: containers[0].clone(),
+                ps_container: containers.get(1).cloned(),
+                targets,
+            }))
+        } else {
+            None
+        };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -510,6 +563,8 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            rect_gs_src,
+            rect_gs: std::sync::OnceLock::new(),
         }))
     }
 }
