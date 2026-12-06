@@ -749,6 +749,15 @@ fn paired_exact(
     }
     // In paired mode, mask-op SCCs are exact and wave-uniform across all 64 lanes,
     // so only per-lane (waterfall) scalars are unsafe for scalar SCC branches.
+    // Never propagate taint through lane masks (`EXEC`, `VCC`, `st.masks`/`st.highs`)
+    // or VGPRs — otherwise a waterfall loop's `v_cmp` + `s_and_saveexec` taints
+    // `EXEC` and falsely rejects every subsequent uniform `s_cbranch_scc0/1`.
+    let is_scalar_data = |r: Reg, v: Value| {
+        matches!(r, Reg::Scc)
+            || matches!(r, Reg::S(c) if c != crate::ir::EXEC && c != crate::ir::EXEC + 1)
+                && !st.masks.contains_key(&v)
+                && !st.highs.contains_key(&v)
+    };
     let mut phi_unsafe: Set<Value> = per_lane_scalar.clone();
     loop {
         let mut changed = false;
@@ -757,15 +766,17 @@ fn paired_exact(
                 continue;
             }
             for phi in &block.phis {
-                if phi.args.iter().any(|a| per_lane_scalar.contains(a))
-                    && per_lane_scalar.insert(phi.value)
-                {
-                    changed = true;
-                }
-                if phi.args.iter().any(|a| phi_unsafe.contains(a))
-                    && phi_unsafe.insert(phi.value)
-                {
-                    changed = true;
+                if is_scalar_data(phi.reg, phi.value) {
+                    if phi.args.iter().any(|a| per_lane_scalar.contains(a))
+                        && per_lane_scalar.insert(phi.value)
+                    {
+                        changed = true;
+                    }
+                    if phi.args.iter().any(|a| phi_unsafe.contains(a))
+                        && phi_unsafe.insert(phi.value)
+                    {
+                        changed = true;
+                    }
                 }
                 if phi.args.iter().any(|a| mem_scalar.contains(a))
                     && mem_scalar.insert(phi.value)
@@ -774,17 +785,27 @@ fn paired_exact(
                 }
             }
             for inst in &block.insts {
-                if inst.reads.iter().any(|&(_, v)| per_lane_scalar.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if per_lane_scalar.insert(w) {
-                            changed = true;
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. }) {
+                    if inst
+                        .reads
+                        .iter()
+                        .any(|&(r, v)| is_scalar_data(r, v) && per_lane_scalar.contains(&v))
+                    {
+                        for &(wr, w) in &inst.writes {
+                            if is_scalar_data(wr, w) && per_lane_scalar.insert(w) {
+                                changed = true;
+                            }
                         }
                     }
-                }
-                if inst.reads.iter().any(|&(_, v)| phi_unsafe.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if phi_unsafe.insert(w) {
-                            changed = true;
+                    if inst
+                        .reads
+                        .iter()
+                        .any(|&(r, v)| is_scalar_data(r, v) && phi_unsafe.contains(&v))
+                    {
+                        for &(wr, w) in &inst.writes {
+                            if is_scalar_data(wr, w) && phi_unsafe.insert(w) {
+                                changed = true;
+                            }
                         }
                     }
                 }
