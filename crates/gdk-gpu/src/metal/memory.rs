@@ -702,7 +702,7 @@ fn evict_cold_spans(frame: u64) {
     }
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
-    let mut views: Vec<Handle> = Vec::new();
+    let mut views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>> = Vec::new();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
@@ -734,9 +734,7 @@ fn evict_cold_spans(frame: u64) {
         }
     }
     note_removed_wraps(&removed_wrap_ids);
-    for v in views {
-        bury_view(v);
-    }
+    drop(views);
     for w in &retired {
         bury_wrap(w);
     }
@@ -1703,6 +1701,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         if frame.is_multiple_of(30) {
             super::texture::evict_unused(frame);
             evict_cold_spans(frame);
+            crate::descriptor::metal::evict_unused_typed(frame);
         } else if super::texture::under_memory_pressure() {
             super::texture::evict_unused(frame);
         }
@@ -1818,7 +1817,7 @@ struct Removed {
     needs_wait: bool,
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
-    views: Vec<Handle>,
+    views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>>,
 }
 
 impl Removed {
@@ -1836,9 +1835,7 @@ fn finish_removed(removed: Removed) {
         wait_for_gpu();
     }
     super::pages::free_ids(&removed.ids);
-    for v in removed.views {
-        bury_view(v);
-    }
+    drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
@@ -1910,9 +1907,7 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
         super::pages::free_ids(&removed.ids);
         None
     };
-    for v in removed.views {
-        bury_view(v);
-    }
+    drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
