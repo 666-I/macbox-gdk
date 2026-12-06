@@ -4197,8 +4197,9 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:&nw length:sizeof(nw) atIndex:2];
                         [compute dispatchThreadgroups:MTLSizeMake((nw + 63) / 64, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
-                        compute_dirty |= 1;
+                        compute_dirty &= ~1;
                         compute_wrote_since_enc = 1;
                         break;
                     }
@@ -4224,8 +4225,9 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:args length:sizeof(args) atIndex:1];
                         [compute dispatchThreadgroups:MTLSizeMake((args[0] + 63) / 64, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
-                        compute_dirty |= 1;
+                        compute_dirty &= ~1;
                         compute_wrote_since_enc = 1;
                         break;
                     }

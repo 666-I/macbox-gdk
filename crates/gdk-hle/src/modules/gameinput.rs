@@ -139,8 +139,28 @@ trait Source: Send {
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
+    /// Virtual-gamepad input from the host mouse (right stick look + triggers).
+    fn mouse_pad(&mut self) -> PadState {
+        PadState::default()
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+}
+
+/// Pixels of mouse movement per poll tick (8 ms) that map to full right-stick
+/// deflection at `MACBOX_MOUSE_SENS=1.0`.
+#[cfg(any(windows, test))]
+const MOUSE_FULL_PX: f32 = 20.0;
+
+/// Converts screen-space mouse delta `(dx, dy)` into right-stick axes `[-1, 1]`
+/// (mouse up = negative `dy` = positive `right_y`, matching `I - K`).
+#[cfg(any(windows, test))]
+fn mouse_stick(dx: i32, dy: i32, sens: f32) -> (f32, f32) {
+    let scale = sens / MOUSE_FULL_PX;
+    (
+        (dx as f32 * scale).clamp(-1.0, 1.0),
+        (-(dy as f32) * scale).clamp(-1.0, 1.0),
+    )
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -165,8 +185,7 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
-/// Combines `extra` (from `MACBOX_KEYS`) onto `base` (a physical host pad).
-#[cfg(any(test, feature = "diagnostics"))]
+/// Combines `extra` (from mouse look or `MACBOX_KEYS`) onto `base`.
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -467,18 +486,20 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, mouse, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let keys = source.keys();
+            let mouse = source.mouse_pad();
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            (pads, keys, mouse, scripted)
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, &scripted);
         self.deliver(events);
     }
 
@@ -524,6 +545,7 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: PadState,
         scripted: &[KeyState],
     ) -> Vec<Event> {
         let now = now();
@@ -542,7 +564,7 @@ impl State {
         });
         self.mac.dead_zones(&mut pads);
         if one_pad {
-            return self.poll_one_pad(devices, pads, keys, scripted, now, events);
+            return self.poll_one_pad(devices, pads, keys, mouse, scripted, now, events);
         }
         #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
@@ -554,7 +576,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
+            let base = merge_pad(fallback(&keys), mouse);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -581,6 +603,7 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: PadState,
         scripted: &[KeyState],
         now: u64,
         mut events: Vec<Event>,
@@ -589,7 +612,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
+        let base = merge_pad(fallback(&keys), mouse);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -1253,6 +1276,8 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1266,7 +1291,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
     };
 
     use super::*;
@@ -1309,6 +1334,130 @@ mod host {
     }
 
     #[derive(Default)]
+    struct MousePad {
+        locked: bool,
+        toggle_held: bool,
+        last_pos: Option<(i32, i32)>,
+    }
+
+    impl MousePad {
+        fn enabled() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = !std::env::var("MACBOX_MOUSE_PAD")
+                    .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+                if on {
+                    tracing::info!(
+                        sens = Self::sensitivity(),
+                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): move mouse in window for right stick, LMB=RT, RMB=LT, F8 or Middle Click toggles 360 cursor lock"
+                    );
+                }
+                on
+            })
+        }
+
+        fn sensitivity() -> f32 {
+            static SENS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            *SENS.get_or_init(|| {
+                std::env::var("MACBOX_MOUSE_SENS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.clamp(0.05, 20.0))
+                    .unwrap_or(1.0)
+            })
+        }
+
+        fn poll(&mut self) -> PadState {
+            if !Self::enabled() {
+                return PadState::default();
+            }
+            let Some(hwnd) = focused_window() else {
+                self.locked = false;
+                self.toggle_held = false;
+                self.last_pos = None;
+                return PadState::default();
+            };
+            let mut rect = RECT::default();
+            let mut tl = POINT { x: 0, y: 0 };
+            let mut br = POINT { x: 0, y: 0 };
+            let mut pt = POINT { x: 0, y: 0 };
+            // SAFETY: plain Win32 window/cursor queries on valid pointers.
+            let ok = unsafe {
+                if GetClientRect(hwnd, &mut rect) == 0 {
+                    false
+                } else {
+                    br.x = rect.right;
+                    br.y = rect.bottom;
+                    ClientToScreen(hwnd, &mut tl) != 0
+                        && ClientToScreen(hwnd, &mut br) != 0
+                        && GetCursorPos(&mut pt) != 0
+                }
+            };
+            if !ok || br.x <= tl.x || br.y <= tl.y {
+                self.last_pos = None;
+                return PadState::default();
+            }
+            let in_client = pt.x >= tl.x && pt.x < br.x && pt.y >= tl.y && pt.y < br.y;
+            let cx = tl.x + (br.x - tl.x) / 2;
+            let cy = tl.y + (br.y - tl.y) / 2;
+
+            // SAFETY: plain key-state queries.
+            let key_down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+            let f8 = key_down(0x77); // VK_F8
+            let mbtn = in_client && key_down(0x04); // VK_MBUTTON
+            let esc = key_down(0x1B); // VK_ESCAPE
+
+            let toggle_now = f8 || mbtn;
+            if toggle_now && !self.toggle_held {
+                self.locked = !self.locked;
+                if self.locked {
+                    // SAFETY: centers cursor inside our focused client area.
+                    unsafe { SetCursorPos(cx, cy) };
+                    self.last_pos = Some((cx, cy));
+                } else {
+                    self.last_pos = None;
+                }
+            }
+            self.toggle_held = toggle_now;
+            if esc && self.locked {
+                self.locked = false;
+                self.last_pos = None;
+            }
+
+            let (dx, dy) = if self.locked {
+                let d = (pt.x - cx, pt.y - cy);
+                if d != (0, 0) {
+                    // SAFETY: re-centers cursor for continuous 360-degree look.
+                    unsafe { SetCursorPos(cx, cy) };
+                }
+                self.last_pos = Some((cx, cy));
+                d
+            } else if in_client {
+                let d = self
+                    .last_pos
+                    .map_or((0, 0), |(lx, ly)| (pt.x - lx, pt.y - ly));
+                self.last_pos = Some((pt.x, pt.y));
+                d
+            } else {
+                self.last_pos = None;
+                return PadState::default();
+            };
+
+            let (right_x, right_y) = mouse_stick(dx, dy, Self::sensitivity());
+            let right_trigger = if key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
+            let left_trigger = if key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
+            PadState {
+                left_trigger,
+                right_trigger,
+                right_x,
+                right_y,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         /// macOS port: `MACBOX_INPUT_REFOCUS`.
@@ -1317,6 +1466,8 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
+        /// Virtual-gamepad right stick and triggers from host mouse.
+        mouse: MousePad,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1396,6 +1547,10 @@ mod host {
             }
         }
 
+        fn mouse_pad(&mut self) -> PadState {
+            self.mouse.poll()
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.watch.rumble(slot, low, high, now());
             // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; not while
@@ -1448,14 +1603,23 @@ mod host {
             .collect()
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// Returns the foreground window if it belongs to our process.
+    fn focused_window() -> Option<HWND> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(hwnd, &mut process);
+            (process == GetCurrentProcessId()).then_some(hwnd)
         }
+    }
+
+    /// The foreground window is one of ours (the title's or our fallback).
+    fn focused() -> bool {
+        focused_window().is_some()
     }
 
     #[test]
@@ -2150,5 +2314,32 @@ mod tests {
         let back = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(back).buttons, A);
         release(back);
+    }
+
+    #[test]
+    fn mouse_stick_maps_deltas_and_merges_with_keyboard_fallback() {
+        // Right/up delta maps to positive right_x / positive right_y.
+        let (rx, ry) = mouse_stick(10, -10, 1.0);
+        assert!((rx - 0.5).abs() < 1e-6);
+        assert!((ry - 0.5).abs() < 1e-6);
+
+        // Large deltas clamp to [-1, 1] and respect sensitivity.
+        let (rx, ry) = mouse_stick(-100, 100, 2.0);
+        assert_eq!((rx, ry), (-1.0, -1.0));
+
+        // Merging mouse look + triggers onto keyboard fallback preserves WASD and combines triggers.
+        let kb = fallback(&[key(b'W'), key(b'Z')]);
+        let mouse = PadState {
+            right_trigger: 1.0,
+            right_x: 0.4,
+            right_y: -0.25,
+            ..Default::default()
+        };
+        let merged = merge_pad(kb, mouse);
+        assert_eq!(merged.left_y, 1.0);
+        assert_eq!(merged.left_trigger, 1.0);
+        assert_eq!(merged.right_trigger, 1.0);
+        assert!((merged.right_x - 0.4).abs() < 1e-6);
+        assert!((merged.right_y + 0.25).abs() < 1e-6);
     }
 }
