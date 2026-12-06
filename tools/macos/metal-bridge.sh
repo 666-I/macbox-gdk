@@ -3565,6 +3565,24 @@ static id<MTLTexture> ensure_mfx_exp(void)
     return mfx_exp;
 }
 
+static id<MTLTexture> mfx_exp_one;
+static id<MTLTexture> ensure_mfx_exp_one(void)
+{
+    if (mfx_exp_one) return mfx_exp_one;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                                 width:1 height:1 mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [device newTextureWithDescriptor:d];
+    if (t) {
+        uint16_t one = 0x3C00; // 1.0 in IEEE-754 binary16
+        [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+        make_resident(t);
+        mfx_exp_one = t;
+    }
+    return mfx_exp_one;
+}
+
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
@@ -5181,7 +5199,15 @@ static NTSTATUS submit(void *p)
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
                     && mfx_temporal_allowed()) {
-                    int auto_exp = ((uflags & 0x20ull) != 0) || !exp_tex;
+                    // MetalFX temporal auto-exposure blacks out or corrupts frames whenever
+                    // the HDR color buffer contains a +Inf texel; prefer an explicit 1x1
+                    // R16Float exposure texture (title's or constant 1.0) unless opted in.
+                    static int env_auto_exp = -1;
+                    if (env_auto_exp < 0) {
+                        const char *ae = getenv("MACBOX_METALFX_AUTO_EXP");
+                        env_auto_exp = (ae && strcmp(ae, "1") == 0) ? 1 : 0;
+                    }
+                    int auto_exp = env_auto_exp && (((uflags & 0x20ull) != 0) || !exp_tex);
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
@@ -5263,22 +5289,26 @@ static NTSTATUS submit(void *p)
                         id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
-                            if (!auto_exp && exp_tex) {
-                                if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
-                                    exp_r16 = exp_tex;
-                                } else {
-                                    exp_r16 = ensure_mfx_exp();
-                                    id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
-                                    if (exp_r16 && ep) {
-                                        COMPUTE
-                                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                        [compute setComputePipelineState:ep];
-                                        RESET_COMPUTE_CACHE();
-                                        [compute setTexture:exp_tex atIndex:0];
-                                        [compute setTexture:exp_r16 atIndex:1];
-                                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                                        compute_dirty = 1;
+                            if (!auto_exp) {
+                                if (exp_tex) {
+                                    if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
+                                        exp_r16 = exp_tex;
+                                    } else {
+                                        exp_r16 = ensure_mfx_exp();
+                                        id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
+                                        if (exp_r16 && ep) {
+                                            COMPUTE
+                                            if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                            [compute setComputePipelineState:ep];
+                                            RESET_COMPUTE_CACHE();
+                                            [compute setTexture:exp_tex atIndex:0];
+                                            [compute setTexture:exp_r16 atIndex:1];
+                                            [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                            compute_dirty = 1;
+                                        }
                                     }
+                                } else {
+                                    exp_r16 = ensure_mfx_exp_one();
                                 }
                             }
                             FLUSH_PRE_MFX();
