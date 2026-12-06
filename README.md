@@ -6,40 +6,56 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 
 ## Quick Start (macOS Apple Silicon)
 
-Requires an Apple Silicon Mac on macOS 15+ with Rosetta 2 (`softwareupdate --install-rosetta`), Xcode Command Line Tools, Homebrew, and Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) (provides `D3DMetal.framework` and `libmetalirconverter.dylib`).
+### Prerequisites
+- Apple Silicon Mac (M1/M2/M3/M4, 16 GiB+ RAM recommended; 24 GiB+ ideal for heavy titles) on **macOS 15+**
+- **Rosetta 2**: `softwareupdate --install-rosetta --agree-to-license`
+- **Xcode Command Line Tools**: `xcode-select --install`
+- **Homebrew**: https://brew.sh
+- **Apple Game Porting Toolkit (GPTK)** `.dmg` downloaded from [Apple Developer](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) (provides `D3DMetal.framework` and `libmetalirconverter.dylib`)
 
-### 1. Build the runtime and toolchain
+### 1. Clone and build everything (one command)
 
 ```bash
+git clone https://github.com/srt54558/macbox-gdk.git
+cd macbox-gdk
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```
 
-Installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` / `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
+`./setup.sh` automatically installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` and `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
-### 2. Run a title
+### 2. Run a title (recommended optimized Metal baseline)
 
-Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` directly. `run.sh` sets the full verified Apple Silicon configuration (`MACBOX_GPU=metal`, `WINEMSYNC=1`, Series S profile, MetalFX temporal upscaling, wave64-to-SIMD32 compute compatibility switches, write-watch tracking, and tuned DirectStorage workers) and converts POSIX paths to Wine `Z:\` paths. Running `gdk-run.exe` manually without those switches often causes visual artifacts, missing UI overlays, or poor frame pacing.
+Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` directly. `run.sh` applies the verified Apple Silicon Metal defaults (3-tier residency sets, `ComputeWave` per-resource barrier planning, paced texture eviction, clear-pass merging, `zlib-rs` DirectStorage worker reuse, MetalFX temporal upscaling, wave64-to-SIMD32 compute compatibility, and POSIX-to-Wine path conversion).
 
 ```bash
-tools/macos/run.sh run --execute /path/to/your/title/executable.exe
+MACBOX_GPU=metal \
+MACBOX_METAL_RETINA=0 \
+MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 \
+  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 ```
 
-Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The first launch compiles shaders and populates the on-disk DXIL and Metal binary archive caches, so frame times settle once the cache is warm.
+> **Tip — Shader warm-up:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The **first run** translates shaders and builds the on-disk DXIL + Metal binary archive caches; frame rate and pacing stabilize on the **second (warm) launch**.
 
-Useful overrides (prefix the command above):
+### 3. Optional overrides
+
+Prefix the launch command above with any of these switches:
 
 ```bash
-# Store caches and saves in custom directories
+# Store shader/pipeline caches and save data in custom directories (e.g. external SSD)
 MACBOX_CACHE_DIR=/path/to/cache \
 MACBOX_DATA_DIR=/path/to/saves \
 MACBOX_METAL_CACHE=/path/to/metal-cache \
   tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 
+# Optional MetalFX Frame Generation (experimental, doubles perceived FPS on macOS 15+)
+MACBOX_METALFX_FG=1
+
 # Common tuning / debug switches
 MACBOX_METAL_FPS_OVERLAY=0               # hide the FPS overlay
-MACBOX_WINDOW_MAX=1280x720               # cap window size
+MACBOX_WINDOW_MAX=1280x720               # cap window size (raise for sharper output)
 MACBOX_FIDELITYFX_METALFX=spatial        # temporal (default), spatial, or bilinear
-MACBOX_LOG=info MACBOX_METAL_STATS=1     # print per-frame GPU/CPU/memory stats
+MACBOX_LOG=info MACBOX_METAL_STATS=2     # print per-frame GPU/CPU/memory/HUD stats
 ```
 
 Add `--console series-x` after the executable path to report Series X instead of the default Series S profile (Series S is recommended for lower memory and GPU load). See [docs/macos.md](docs/macos.md) for the full list of switches and keyboard/controller mappings.
@@ -53,6 +69,10 @@ tools/macos/test-metal.sh     # 83 synthetic Metal GPU tests under Wine
 ```
 
 ## Changelog
+
+### 2026-12-06
+- `f12ab26` — Reused thread-local `zlib-rs` deflate decoders per DirectStorage worker and merged consecutive single-slice clear-only Metal render passes (`83/83` Metal tests).
+- `c6b97b8` — Native Metal optimization baseline: queue-attached 3-tier `MTLResidencySet`, `ComputeWave` per-resource compute barrier planner, render pass merging across barriers, paced texture detach (`PENDING_DETACH`) with tighter unified-memory eviction, and default-off read/write marks on Metal (`83/83` Metal tests).
 
 ### 2026-12-02
 - `67beea2` — Isolated MetalFX temporal/spatial encoding in dedicated retained command buffers with synchronous initialization, input usage checks, and transient `MTLCompilerService` XPC retries (`66/66` Metal tests).
