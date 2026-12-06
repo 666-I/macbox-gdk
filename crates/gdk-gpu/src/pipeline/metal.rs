@@ -449,7 +449,7 @@ impl MetalPipeline {
         let Some((inputs, vertex_slots, rect_elems)) = vertex_inputs(&g.inputs) else {
             return refuse(0, "an input layout Metal's vertex fetch cannot read", shaders);
         };
-        let rect_inputs = if !inputs.is_empty() && g.topology.0 == RECTANGLES { rect_elems } else { Vec::new() };
+        let rect_inputs = if !inputs.is_empty() { rect_elems } else { Vec::new() };
         // Rectangle lists without input layouts: the geometry shader that adds
         // each rectangle's fourth corner, as on the D3D12 path (which refuses
         // those whose pixel shader reads non-provoking vertex values too).

@@ -444,6 +444,10 @@ fn paired_waves_translates_multi_wave64_without_halves_local() {
     let shader_lds =
         run_emit(&lds_words, 128, 16, paired).expect("paired_waves with LDS should translate");
     assert!(!shader_lds.dxil.is_empty());
+    // Non-multiple-of-64 threadgroup (e.g. 100 threads = [10,10,1]) pads to 2 host waves.
+    let shader_100 =
+        run_emit(&words, 100, 0, paired).expect("paired_waves with 100 threads should translate");
+    assert!(!shader_100.dxil.is_empty());
 }
 
 #[cfg(windows)]

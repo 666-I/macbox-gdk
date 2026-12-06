@@ -887,7 +887,11 @@ impl<'a> Lower<'a> {
         let mut computed_alike: Option<HashSet<Value>> = None;
         if let StageIo::Cs(cs) = x.native.io {
             let group = cs.threads.iter().product::<u32>();
-            s.threads = Some(if paired { [group / 2, 1, 1] } else { cs.threads });
+            s.threads = Some(if paired {
+                [group.div_ceil(64) * 32, 1, 1]
+            } else {
+                cs.threads
+            });
             s.lds_dwords = cs.lds_bytes() / 4;
             let wave = if x.native.wave64 { 64 } else { 32 };
             // Code reading other lanes needs the console's wave size and

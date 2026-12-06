@@ -113,6 +113,10 @@ pub(crate) struct Plan {
     /// console wave (each host thread running console lanes `n` and `n + 32`,
     /// `lower::paired`).
     pub paired: bool,
+    /// In `paired` mode: `p.thread_counts` was enabled solely to mask padded
+    /// lanes (`flat >= threads`) for a non-multiple-of-64 thread group, not
+    /// for a thread-counted dispatch (`USER_DISPATCH_THREADS`).
+    pub padded_only: bool,
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -155,13 +159,13 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         if let Some(shader) = one_wave_exact(input, options, cs, threads) {
             return Some(shader);
         }
-        if options.paired_waves && threads == 64 {
+        if options.paired_waves {
             return paired_exact(input, options, threads);
         }
         return None;
     }
 
-    if options.paired_waves && threads.is_multiple_of(64) {
+    if options.paired_waves {
         if let Some(shader) = paired_exact(input, options, threads) {
             return Some(shader);
         }
@@ -215,6 +219,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         barriers: Set::default(),
         syncs_lds: false,
         paired: false,
+        padded_only: false,
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -499,6 +504,7 @@ fn one_wave_exact(
         barriers: Set::default(),
         syncs_lds: cs.lds_bytes() > 0,
         paired: false,
+        padded_only: false,
     };
 
     // Classify every reachable branch block.
@@ -579,7 +585,7 @@ fn one_wave_exact(
                     let def_name = p.blocks[db].insts[di].name();
                     // Ops that can set bits in non-dispatched lanes (`threads..64`)
                     // only match the console when all 64 lanes are dispatched.
-                    if threads < 64
+                    if !threads.is_multiple_of(64)
                         && matches!(
                             def_name,
                             "s_cmp_eq_u64"
@@ -673,7 +679,14 @@ fn paired_exact(
     options: Options,
     threads: u32,
 ) -> Option<HostShader> {
-    let p = input.p;
+    let mut padded;
+    let p = if !threads.is_multiple_of(64) && !input.p.thread_counts {
+        padded = input.p.clone();
+        padded.thread_counts = true;
+        &padded
+    } else {
+        input.p
+    };
     let n = p.blocks.len();
     if n == 0 {
         return None;
@@ -796,6 +809,7 @@ fn paired_exact(
         barriers: Set::default(),
         syncs_lds: true,
         paired: true,
+        padded_only: !threads.is_multiple_of(64) && !input.p.thread_counts,
     };
 
     for (b, &reaches) in reachable.iter().enumerate() {
@@ -869,7 +883,7 @@ fn paired_exact(
                 } else {
                     let &(db, di) = defs.get(&scc)?;
                     let def_name = p.blocks[db].insts[di].name();
-                    if threads < 64
+                    if !threads.is_multiple_of(64)
                         && matches!(
                             def_name,
                             "s_cmp_eq_u64"
