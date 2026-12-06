@@ -84,6 +84,7 @@ pub(crate) fn read_marks() -> ReadMarks {
         let env = std::env::var("MACBOX_READ_MARKS").ok();
         let mode = match env.as_deref() {
             Some(v) => read_rule(Some(v)),
+            #[cfg(windows)]
             None if crate::metal::on() => ReadMarks::Off,
             None => ReadMarks::Gpu,
         };
@@ -121,6 +122,7 @@ pub(crate) fn write_marks() -> bool {
         let env = std::env::var("MACBOX_WRITE_MARKS").ok();
         let on = match env.as_deref() {
             Some(v) => write_rule(Some(v)),
+            #[cfg(windows)]
             None if crate::metal::on() => false,
             None => true,
         };

@@ -230,10 +230,10 @@ const BUDGET: Duration = Duration::from_millis(500);
 /// - Compile burst (`waiting > BURST_QUEUE`) or subsequent frames of a slow
 ///   outlier shader: fall back to the tight floor so gameplay stays responsive
 ///   while background workers drain the queue.
-const GRAPHICS_QUIET_MS: u64 = 80;
-const COMPUTE_QUIET_MS: u64 = 100;
-const GRAPHICS_BURST_MS: u64 = 12;
-const COMPUTE_BURST_MS: u64 = 20;
+const GRAPHICS_QUIET_MS: u64 = 4;
+const COMPUTE_QUIET_MS: u64 = 6;
+const GRAPHICS_BURST_MS: u64 = 2;
+const COMPUTE_BURST_MS: u64 = 4;
 const BURST_QUEUE: u64 = 8;
 
 /// Optional user override for non-screen graphics pipelines during live
