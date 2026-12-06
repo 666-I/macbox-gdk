@@ -215,6 +215,24 @@ impl Lower<'_> {
                 });
             if same_reads {
                 self.inst(b, i)?;
+                // In paired mode, a mask-op's SCC is exact and wave-uniform across
+                // all 64 lanes, so populate `Val::Bit` for any `Reg::Scc` phi user.
+                if let Some(scc) = inst.write(Reg::Scc)
+                    && matches!(self.vals.get(&scc), Some(Val::Missing(_)) | None)
+                    && let Some(&(_, mask_v)) = inst
+                        .writes
+                        .iter()
+                        .find(|&&(r, w)| matches!(r, Reg::S(_)) && self.x.st.masks.contains_key(&w))
+                    && let Some(&m) = self.x.st.masks.get(&mask_v)
+                {
+                    let c = self.cur;
+                    if let Ok((lo, hi)) = self.paired_ballot(c, |l| l.boolean(m, c)) {
+                        let any = self.s.m.bin(c, Bin::Or, lo, hi);
+                        let zero = self.s.m.i32(0);
+                        let nz = self.s.m.cmp(c, pred::NE, any, zero);
+                        self.vals.insert(scc, Val::Bit(nz));
+                    }
+                }
                 self.mirror(inst);
                 return Ok(());
             }
@@ -281,6 +299,7 @@ impl Lower<'_> {
     /// `v_readlane_b32` and `v_readfirstlane_b32` in paired mode: console lane
     /// `k` is host lane `k & 31`'s lower value when `k < 32`, upper when `k >= 32`.
     fn paired_cross(&mut self, b: usize, i: usize, inst: &Inst) -> Result<(), Why> {
+        self.mask_ok = self.mask_data == MaskData::Console;
         let Fields::Valu(v) = &inst.fields else {
             return Err("paired cross-lane op");
         };
@@ -398,7 +417,78 @@ impl Lower<'_> {
                 let id = self.s.m.i32(ident);
                 Ok(self.s.m.select(c, on, x, id))
             }
-            Shape::ActiveF64(..) => Err("a 64-bit float wave reduction in paired mode"),
+            Shape::ActiveF64(lo, hi, mask, high) => {
+                let &m = self
+                    .x
+                    .st
+                    .masks
+                    .get(&mask)
+                    .ok_or("a wave reduction's untracked mask")?;
+                let (lo_v, hi_v) = (self.i32_of(lo)?, self.i32_of(hi)?);
+                if self.s.m.int_value(lo_v) == Some(0)
+                    && self.s.m.int_value(hi_v) == Some(0x3FF0_0000)
+                {
+                    if !high {
+                        return Ok(self.s.m.i32(0));
+                    }
+                    let (lo_b, hi_b) = self.paired_ballot(c, |l| l.boolean(m, c))?;
+                    let n_lo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[lo_b]);
+                    let n_hi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[hi_b]);
+                    let n = self.s.m.bin(c, Bin::Add, n_lo, n_hi);
+                    return Ok(f64_sum::count_f64_high(&mut self.s.m, c, n));
+                }
+                // General f64 wave sum on a host without DXIL doubles: narrow each
+                // lane's f64 to f32, sum across all 64 lanes, and widen back to f64.
+                let zero_i = self.s.m.i32(0);
+                let (k0, k_signed) = (self.s.m.i8(0), self.s.m.i8(0));
+                let [r_lo, r_hi] = self.both(|l| {
+                    let on = l.boolean(m, c)?;
+                    let (lv, hv) = (l.i32_of(lo)?, l.i32_of(hi)?);
+                    let f32_bits = l.f64_to_f32_bits(lv, hv);
+                    let masked = l.s.m.select(c, on, f32_bits, zero_i);
+                    let arg = l.as_float(masked);
+                    Ok(l.s.op(
+                        c,
+                        "waveActiveOp.f32",
+                        Attr::NoUnwind,
+                        f32t,
+                        119,
+                        &[arg, k0, k_signed],
+                    ))
+                })?;
+                self.s.flags |= flags::WAVE_OPS;
+                let sum_f32 = self.s.m.bin(c, Bin::Add, r_lo, r_hi);
+                let bits = self.as_int(sum_f32);
+                let sign_mask = self.s.m.i32(0x8000_0000);
+                let abs_mask = self.s.m.i32(0x7FFF_FFFF);
+                let frac_mask = self.s.m.i32(0x007F_FFFF);
+                let k23 = self.s.m.i32(23);
+                let k29 = self.s.m.i32(29);
+                let k3 = self.s.m.i32(3);
+                let k20 = self.s.m.i32(20);
+                let kff = self.s.m.i32(0xFF);
+                let k896 = self.s.m.i32(896);
+                let inf_exp = self.s.m.i32(0x7FF0_0000);
+                let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+                let abs_b = self.s.m.bin(c, Bin::And, bits, abs_mask);
+                let exp32 = self.s.m.bin(c, Bin::LShr, abs_b, k23);
+                let frac32 = self.s.m.bin(c, Bin::And, bits, frac_mask);
+                let is_zero = self.s.m.cmp(c, pred::EQ, exp32, zero_i);
+                let is_inf = self.s.m.cmp(c, pred::EQ, exp32, kff);
+                if !high {
+                    let lo_norm = self.s.m.bin(c, Bin::Shl, frac32, k29);
+                    return Ok(self.s.m.select(c, is_zero, zero_i, lo_norm));
+                }
+                let exp64 = self.s.m.bin(c, Bin::Add, exp32, k896);
+                let exp64_sh = self.s.m.bin(c, Bin::Shl, exp64, k20);
+                let frac_hi = self.s.m.bin(c, Bin::LShr, frac32, k3);
+                let norm_hi = self.s.m.bin(c, Bin::Or, sign, exp64_sh);
+                let norm_hi = self.s.m.bin(c, Bin::Or, norm_hi, frac_hi);
+                let inf_hi = self.s.m.bin(c, Bin::Or, sign, inf_exp);
+                let inf_hi = self.s.m.bin(c, Bin::Or, inf_hi, frac_hi);
+                let hi_nz = self.s.m.select(c, is_inf, inf_hi, norm_hi);
+                Ok(self.s.m.select(c, is_zero, sign, hi_nz))
+            }
             Shape::Half(_, src, mask, ident, hi_lane) => {
                 let &m = self
                     .x

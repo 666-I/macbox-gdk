@@ -714,7 +714,6 @@ fn paired_exact(
     }
 
     let mut per_lane_scalar: Set<Value> = res.waterfall.reads.iter().copied().collect();
-    let mut mask_scc: Set<Value> = Set::default();
     let mut mem_scalar: Set<Value> = Set::default();
     for (b, block) in p.blocks.iter().enumerate() {
         if !reachable[b] {
@@ -733,21 +732,11 @@ fn paired_exact(
                     mem_scalar.insert(w);
                 }
             }
-            if let Some(scc) = inst.write(Reg::Scc)
-                && matches!(inst.fields, Fields::Sop { .. })
-                && !matches!(
-                    inst.name(),
-                    "s_bcnt1_i32_b64" | "s_ff1_i32_b64" | "s_flbit_i32_b64"
-                )
-                && inst.reads.iter().any(|&(r, v)| {
-                    matches!(r, Reg::S(_)) && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
-                })
-            {
-                mask_scc.insert(scc);
-            }
         }
     }
-    let mut phi_unsafe: Set<Value> = per_lane_scalar.iter().chain(&mask_scc).copied().collect();
+    // In paired mode, mask-op SCCs are exact and wave-uniform across all 64 lanes,
+    // so only per-lane (waterfall) scalars are unsafe for scalar SCC branches.
+    let mut phi_unsafe: Set<Value> = per_lane_scalar.clone();
     loop {
         let mut changed = false;
         for (b, block) in p.blocks.iter().enumerate() {
