@@ -185,6 +185,7 @@ struct CachedMetalView {
     words: [u32; 4],
     stride_val: u32,
     null_view: u64,
+    tex_root: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
@@ -195,6 +196,7 @@ struct ResolvedCachedView {
     words: [u32; 4],
     stride_val: u32,
     null_view: u64,
+    tex_root: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
 }
@@ -251,6 +253,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         words: cached.words,
         stride_val: cached.stride_val,
         null_view: cached.null_view,
+        tex_root: cached.tex_root,
         texture,
         depth,
     })
@@ -380,6 +383,8 @@ pub(crate) struct MetalHeap {
     /// and the stand-in texture buffer id used if that wrap is forgotten.
     slot_wraps: Box<[AtomicU64]>,
     slot_nulls: Box<[AtomicU64]>,
+    /// Canonical root `MetalTexture::handle` for texture views in each slot (0 if none).
+    slot_tex_root: Box<[AtomicU64]>,
     /// Per-chunk 8-entry lock-free cache of `wrap_id`s already registered in
     /// [`USES`] for `(self, chunk)` (`Release`-stored only after `USES` insert).
     chunk_seen: Box<[[AtomicU64; 8]]>,
@@ -467,6 +472,7 @@ impl MetalHeap {
             keys,
             slot_wraps,
             slot_nulls,
+            slot_tex_root: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -546,6 +552,22 @@ impl MetalHeap {
     /// The Metal buffer of its entries, to bind at buffer 0 or 1.
     pub(crate) fn handle(&self) -> Handle {
         self.handle
+    }
+
+    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root)`.
+    /// Used by the compute barrier wave planner to detect buffer/texture hazards.
+    #[inline]
+    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64) {
+        let idx = index as usize;
+        if idx >= self.count as usize {
+            return (0, 0, 0);
+        }
+        let tex_root = self.slot_tex_root[idx].load(Ordering::Relaxed);
+        // SAFETY: `entries` holds `count` valid 24-byte `Entry` records for the lifetime of `self`.
+        let e = unsafe { self.entries.add(idx).read_volatile() };
+        let buf_size = e.metadata & 0xffff_ffff;
+        let tex = if tex_root != 0 { tex_root } else if e.gpu == 0 { e.view } else { 0 };
+        (e.gpu, buf_size, tex)
     }
 
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
@@ -1068,6 +1090,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
         self.set(index, unwritten_entry, false, old_tex.as_ref());
@@ -1141,8 +1164,10 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = if wrap_id == 0 || *last_chunk_wrap == (chunk, wrap_id) {
             None
@@ -1205,6 +1230,7 @@ impl MetalHeap {
         let mut old_depth = None;
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
+        self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
         let mut late = false;
         if hit.texture.is_some() || had_tex {
             let same_tex = match (if had_tex { stripe.get(&index) } else { None }, hit.texture.as_ref()) {
@@ -1242,6 +1268,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
+        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.set(index, hit.entry, late, old_tex.as_ref());
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -1316,6 +1343,7 @@ impl MetalHeap {
                 words,
                 stride_val,
                 null_view,
+                tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
@@ -1326,6 +1354,7 @@ impl MetalHeap {
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        self.slot_tex_root[idx_u].store(meta.cache_owner.as_ref().map_or(0, |t| t.handle), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         let mut late = false;
@@ -2118,10 +2147,21 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
 fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Option<Entry> {
     use crate::metal::format;
     // In the view's format where Metal views the texture's so, else the
-    // memory's texture in that format.
-    let t = match desc.map(|d| d[0]) {
-        Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi)?,
-        _ => crate::metal::texture::texture(resource)?,
+    // memory's texture in that format. Pass SRV `MostDetailedMip` so newly
+    // created CPU-fed textures can omit unviewed top mips until needed.
+    let srv_min_mip = if unordered {
+        0
+    } else {
+        match desc {
+            Some(d) if !matches!(d[1], 6 | 7) => d[4],
+            _ => 0,
+        }
+    };
+    let dxgi = desc.map_or(0, |d| d[0]);
+    let t = if dxgi != 0 || srv_min_mip > 0 {
+        crate::metal::texture::texture_for_srv(resource, dxgi, srv_min_mip)?
+    } else {
+        crate::metal::texture::texture(resource)?
     };
     meta.cache_owner = Some(t.clone());
     if !t.target {
@@ -2308,8 +2348,9 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             _ => 0,
         };
         let clamp = f32::from_bits(raw);
+        let eff_level = level.max(t.base_mip);
         if clamp.is_finite() && clamp > 0.0 {
-            (clamp - level as f32).max(0.0).to_bits()
+            (clamp - eff_level as f32).max(0.0).to_bits()
         } else {
             0
         }

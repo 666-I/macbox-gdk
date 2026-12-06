@@ -19,6 +19,29 @@ impl Ranges {
         self.0.iter().copied()
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Takes the whole queued ranges that intersect [`from`, `to`).
+    /// This keeps the original refresh boundaries for the ranges that go.
+    #[cfg(any(windows, test))]
+    pub(crate) fn take_overlapping(&mut self, from: usize, to: usize) -> Option<Self> {
+        if from >= to {
+            return None;
+        }
+        let first = self.0.partition_point(|&(_, end)| end <= from);
+        let last = first + self.0[first..].partition_point(|&(start, _)| start < to);
+        if first == last {
+            return None;
+        }
+        if first == 0 && last == self.0.len() {
+            return Some(std::mem::take(self));
+        }
+        Some(Self(self.0.drain(first..last).collect()))
+    }
+
     /// Adds `[from, to)`, joined with the ranges that overlap it or lie
     /// within `gap` bytes of it (the bytes between are then in the set).
     pub(crate) fn insert(&mut self, from: usize, to: usize, gap: usize) {
@@ -257,6 +280,21 @@ impl SmallReads {
 #[cfg(test)]
 mod tests {
     use super::{REFRESH_TOP, Ranges, RefreshSummary, SMALL_READ, SmallReads, copy_order_splits};
+
+    #[test]
+    fn take_overlapping_preserves_disjoint_ranges_and_refresh_boundaries() {
+        let mut queued = Ranges::default();
+        for (start, end) in [(0, 100), (200, 300), (400, 500)] {
+            queued.insert(start, end, 0);
+        }
+        assert_eq!(queued.take_overlapping(100, 200), None);
+        assert_eq!(queued.take_overlapping(250, 250), None);
+        let taken = queued.take_overlapping(250, 400).unwrap();
+        assert_eq!(taken.0, [(200, 300)]);
+        assert_eq!(queued.0, [(0, 100), (400, 500)]);
+        assert_eq!(queued.take_overlapping(0, 501).unwrap().0, [(0, 100), (400, 500)]);
+        assert!(queued.is_empty());
+    }
 
     #[test]
     fn overlaps_is_true_for_any_shared_byte() {

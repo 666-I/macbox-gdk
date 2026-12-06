@@ -5295,9 +5295,9 @@ impl Batch {
 
     /// macOS port (18f33b86, `MACBOX_FLUSH_OVERLAPPING`): before
     /// a title copy whose window (`touched`) is `[from, to)`, only the
-    /// pending refreshes of copies whose queued ranges reach into it are
-    /// made. The others read bytes the title copy does not change (memory
-    /// shown at two addresses never comes here), so they read the same
+    /// pending refresh ranges that reach into it are made. Disjoint ranges
+    /// can wait even when they belong to the same host copy. Memory shown
+    /// at two addresses never comes here, so those ranges read the same
     /// bytes later: they stay queued and join what later lists ask of the
     /// same copies, made together at the submission's flush (fewer, longer
     /// ranges, one take each, in parallel there). What the title's threads
@@ -5306,15 +5306,20 @@ impl Batch {
         let mut overlapping = Vec::new();
         let mut i = 0;
         while i < self.refreshes.len() {
-            let (shadow, ranges) = &self.refreshes[i];
+            let (shadow, pending) = &mut self.refreshes[i];
             let (start, len) = shadow.range();
-            let (start, end) = (start as usize, start.saturating_add(len) as usize);
-            let reaches = start < to && end > from && ranges.iter().any(|(a, b)| a < to && b > from);
-            if !reaches {
+            let from = from.max(start as usize);
+            let to = to.min(start.saturating_add(len) as usize);
+            let Some(ranges) = pending.take_overlapping(from, to) else {
+                i += 1;
+                continue;
+            };
+            if !pending.is_empty() {
+                overlapping.push((shadow.clone(), ranges));
                 i += 1;
                 continue;
             }
-            let (shadow, ranges) = self.refreshes.swap_remove(i);
+            let (shadow, _) = self.refreshes.swap_remove(i);
             self.pending.remove(&(std::sync::Arc::as_ptr(&shadow) as usize));
             // The last entry moved into `i`: its index changes.
             if let Some((moved, _)) = self.refreshes.get(i) {
@@ -7411,6 +7416,33 @@ mod batch {
         done(pa, Some(a));
         done(pb, Some(b));
         done(pc, Some(c));
+    }
+
+    #[test]
+    fn a_title_copy_defers_disjoint_refreshes_in_the_same_host_buffer() {
+        let Some((pa, a)) = plain(6) else {
+            return; // no host GPU here
+        };
+        let distant = pa + 4 * PAGE;
+        fill(pa, PAGE, 0x11);
+        fill(distant, PAGE, 0x22);
+        let mut batch = Batch { overlap_only: true, ..Batch::default() };
+        batch.add(&a, pa, PAGE);
+        batch.add(&a, distant, PAGE);
+
+        let src = [0xaau8; 64];
+        title_copy(&mut batch, pa, src.as_ptr() as usize, src.len());
+
+        assert_eq!(batch.pending[&(Arc::as_ptr(&a) as usize)], 0);
+        assert_eq!(batch.refreshes[0].1.iter().collect::<Vec<_>>(), [(distant, distant + PAGE)]);
+        assert_eq!(a.read_host(pa as u64, 1)[0], 0x1111_1111);
+        assert_eq!(a.read_host(distant as u64, 1)[0], 0);
+
+        batch.add(&a, pa, PAGE);
+        batch.flush();
+        assert_eq!(a.read_host(pa as u64, 1)[0], 0xaaaa_aaaa);
+        assert_eq!(a.read_host(distant as u64, 1)[0], 0x2222_2222);
+        done(pa, Some(a));
     }
 
     /// macOS port: a title copy into memory shown at two

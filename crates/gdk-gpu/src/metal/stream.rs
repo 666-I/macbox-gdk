@@ -224,6 +224,17 @@ impl Stream {
     /// Header flag on `Kind::Barrier`: texture-only barrier that cannot
     /// synchronize indirect argument buffers (`metal-bridge.sh::K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
+    /// Header flag on `Kind::Barrier`: narrow compute barrier scope to textures only.
+    pub(crate) const BARRIER_SCOPE_TEX_ONLY_BIT: u64 = 1u64 << 33;
+    /// Header flag on `Kind::Barrier`: narrow compute barrier scope to buffers only.
+    pub(crate) const BARRIER_SCOPE_BUF_ONLY_BIT: u64 = 1u64 << 34;
+    /// Header flag on `Kind::Barrier`: non-compute transition (no UAV/COMMON
+    /// involvement); skip compute-to-compute memoryBarrierWithScope.
+    pub(crate) const BARRIER_NO_COMPUTE_BIT: u64 = 1u64 << 35;
+    /// Header flag on `Kind::Barrier`: non-render transition (no render sync
+    /// involvement); skip render-pass memoryBarrierWithScope.
+    pub(crate) const BARRIER_NO_RENDER_BIT: u64 = 1u64 << 36;
+    #[cfg(test)]
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
@@ -249,8 +260,20 @@ impl Stream {
         at
     }
 
+    /// Header flags for `Kind::Dispatch` (upper 32 bits):
+    /// - `DISPATCH_NO_IMP_BARRIER_BIT`: wave planner proved this direct dispatch
+    ///   has no hazard with earlier dispatches in the active compute wave.
+    /// - `DISPATCH_WRITE_BUF_BIT` / `DISPATCH_WRITE_TEX_BIT` / `DISPATCH_HAS_WRITE_MASK_BIT`:
+    ///   exact domains this compute pipeline may write (so read-only or single-domain
+    ///   dispatches don't dirty untouched domains).
+    pub(crate) const DISPATCH_NO_IMP_BARRIER_BIT: u64 = 1u64 << 32;
+    pub(crate) const DISPATCH_WRITE_BUF_BIT: u64 = 1u64 << 33;
+    pub(crate) const DISPATCH_WRITE_TEX_BIT: u64 = 1u64 << 34;
+    pub(crate) const DISPATCH_HAS_WRITE_MASK_BIT: u64 = 1u64 << 35;
+
     /// A compute dispatch of `pipeline` (its thread-group size `threads`)
     /// with the heaps bound at buffers 0 and 1 and `arguments` at 2.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dispatch(
         &mut self,
         pipeline: Handle,
@@ -259,8 +282,21 @@ impl Stream {
         arguments: &[u8],
         groups: [u32; 3],
     ) {
+        self.dispatch_with_flags(pipeline, threads, heaps, arguments, groups, 0);
+    }
+
+    pub(crate) fn dispatch_with_flags(
+        &mut self,
+        pipeline: Handle,
+        threads: [u64; 3],
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        groups: [u32; 3],
+        header_flags: u64,
+    ) {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 4, at));
+        let head_idx = self.words.len();
         self.push(
             Kind::Dispatch,
             &[
@@ -277,26 +313,42 @@ impl Stream {
                 threads[2],
             ],
         );
+        if header_flags != 0 {
+            self.words[head_idx] |= header_flags;
+        }
     }
 
     pub(crate) fn barrier(&mut self) {
-        if !self.last_barrier {
-            self.push(Kind::Barrier, &[]);
-        } else if let Some(last) = self.words.last_mut() {
-            // Upgrade a preceding texture-only barrier to a full barrier.
-            *last &= !Self::BARRIER_NO_INDIRECT_BIT;
-        }
+        self.barrier_scoped(0);
     }
 
     /// Texture-only memory barrier: executes identically to [`Stream::barrier`]
     /// at its stream position, while signalling to the Metal encoder that
     /// indirect argument buffers are unaffected so clamp batches may span it.
+    #[cfg(test)]
     pub(crate) fn barrier_no_indirect(&mut self) {
+        self.barrier_scoped(Self::BARRIER_NO_INDIRECT_BIT);
+    }
+
+    /// Memory barrier with optional header scope/elision hint bits. When
+    /// coalescing with an immediately preceding barrier, keeps only hints that
+    /// remain valid for the union of both barriers.
+    pub(crate) fn barrier_scoped(&mut self, flags: u64) {
         if !self.last_barrier {
             self.last_barrier = true;
             self.last_op = self.words.len() + 1;
-            self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
+            self.words.push(Self::BARRIER_WORD | flags);
             self.commands += 1;
+        } else if let Some(last) = self.words.last_mut() {
+            let old = *last;
+            let no_ind = (old & flags) & Self::BARRIER_NO_INDIRECT_BIT;
+            let no_comp = (old & flags) & Self::BARRIER_NO_COMPUTE_BIT;
+            let no_rend = (old & flags) & Self::BARRIER_NO_RENDER_BIT;
+            let scope_mask = Self::BARRIER_SCOPE_TEX_ONLY_BIT | Self::BARRIER_SCOPE_BUF_ONLY_BIT;
+            let old_scope = old & scope_mask;
+            let new_scope = flags & scope_mask;
+            let scope = if old_scope == new_scope { old_scope } else { 0 };
+            *last = Self::BARRIER_WORD | no_ind | no_comp | no_rend | scope;
         }
     }
 

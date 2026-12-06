@@ -615,8 +615,8 @@ fn select_evictable_spans(
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
 /// without ever invalidating active descriptor slots.
 fn evict_cold_spans(frame: u64) {
-    const OWNED_BYTES_LIMIT: u64 = 64 << 20;
-    const OWNED_COUNT_LIMIT: usize = 32;
+    const OWNED_BYTES_LIMIT: u64 = 16 << 20;
+    const OWNED_COUNT_LIMIT: usize = 24;
     const MAX_EVICT: usize = 256;
     let candidates = {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
@@ -628,7 +628,7 @@ fn evict_cold_spans(frame: u64) {
             .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
             .collect();
         let owned_cnt = snap.iter().filter(|x| x.2).count();
-        let min_age = if owned_cnt > 256 { 90 } else { 180 };
+        let min_age = if owned_cnt > 128 { 30 } else { 60 };
         select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
     };
     if candidates.is_empty() {
@@ -1599,9 +1599,13 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame.is_multiple_of(30) && frame > 0 {
-        super::texture::evict_unused(frame);
-        evict_cold_spans(frame);
+    if frame > 0 {
+        if frame.is_multiple_of(30) {
+            super::texture::evict_unused(frame);
+            evict_cold_spans(frame);
+        } else if super::texture::under_memory_pressure() {
+            super::texture::evict_unused(frame);
+        }
     }
     let Some(m) = super::metal() else { return };
     let done = m.completed();

@@ -42,10 +42,87 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
 }
 
+/// Static compute-shader hazard summary computed once at pipeline creation.
+/// Bit 0 (`1`) = buffers, bit 1 (`2`) = textures.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ComputeAccess {
+    pub(crate) uav_write_mask: u8,
+    pub(crate) read_mask: u8,
+    pub(crate) unbounded_buf_read: bool,
+    pub(crate) unbounded_buf_write: bool,
+    pub(crate) unbounded_tex_read: bool,
+    pub(crate) unbounded_tex_write: bool,
+}
+
+impl ComputeAccess {
+    const CONSERVATIVE: Self = Self {
+        uav_write_mask: 3,
+        read_mask: 3,
+        unbounded_buf_read: true,
+        unbounded_buf_write: true,
+        unbounded_tex_read: true,
+        unbounded_tex_write: true,
+    };
+
+    fn from_used(used: &[gdk_shader::UsedResource]) -> Self {
+        use gdk_shader::{ResourceType, RootType};
+        if used.is_empty() {
+            return Self::CONSERVATIVE;
+        }
+        let mut out = Self {
+            uav_write_mask: 0,
+            read_mask: 0,
+            unbounded_buf_read: false,
+            unbounded_buf_write: false,
+            unbounded_tex_read: false,
+            unbounded_tex_write: false,
+        };
+        for u in used {
+            if u.root == RootType::ResourceHeap {
+                return Self::CONSERVATIVE;
+            }
+            if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
+                continue;
+            }
+            let is_uav = matches!(u.kind, ResourceType::Uav);
+            let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
+            let is_tex = u.dwords == 8;
+            let dynamic = u.stride != 0;
+            if is_buf || !is_tex {
+                out.read_mask |= 1;
+                if dynamic {
+                    out.unbounded_buf_read = true;
+                }
+                if is_uav {
+                    out.uav_write_mask |= 1;
+                    if dynamic {
+                        out.unbounded_buf_write = true;
+                    }
+                }
+            }
+            if is_tex || !is_buf {
+                out.read_mask |= 2;
+                if dynamic {
+                    out.unbounded_tex_read = true;
+                }
+                if is_uav {
+                    out.uav_write_mask |= 2;
+                    if dynamic {
+                        out.unbounded_tex_write = true;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// A title pipeline on Metal.
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
     pub(crate) mesh: bool,
+    /// Static compute-shader read/write domain & unbounded-access summary.
+    pub(crate) compute_access: ComputeAccess,
     /// The compute or render pipeline.
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
@@ -332,7 +409,7 @@ impl MetalPipeline {
         let container = |shader: &gdk_shader::emit::HostShader, v: Visibility| {
             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
         };
-        if compute.is_some() {
+        if let Some(cs) = compute {
             let c = match container(host[0].0, Visibility::All) {
                 Ok(c) => c,
                 Err(e) => {
@@ -340,11 +417,15 @@ impl MetalPipeline {
                     return refuse(2, "container", shaders);
                 }
             };
+            let compute_access = cs
+                .translated()
+                .map_or(ComputeAccess::CONSERVATIVE, |t| ComputeAccess::from_used(&t.used));
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             return match m.compute_pipeline(&c) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
+                    compute_access,
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
@@ -418,6 +499,7 @@ impl MetalPipeline {
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
+            compute_access: ComputeAccess::CONSERVATIVE,
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,

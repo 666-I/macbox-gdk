@@ -16,7 +16,7 @@
 //! misses (untracked memory) is not uploaded.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -84,6 +84,14 @@ pub(crate) struct MetalTexture {
     /// Depth of a 3D texture, else array slices.
     pub(crate) depth_or_layers: u32,
     pub(crate) mips: u32,
+    /// First logical mip level present in `handle` (non-zero when leading
+    /// unmapped or unviewed top mips were trimmed on a streamed CPU-fed texture).
+    pub(crate) base_mip: u32,
+    /// SRV `MostDetailedMip` lower bound used when `handle` was trimmed (0 if
+    /// trimming was solely due to unwrapped leading mips).
+    srv_base_mip: u32,
+    /// `super::memory::wrap_epoch()` last checked when `base_mip > 0`.
+    wrap_epoch: AtomicU64,
     pub(crate) samples: u32,
     /// The GPU writes it (render target, depth, unordered access): never
     /// uploaded from title memory.
@@ -215,7 +223,47 @@ pub(crate) fn forget_at(memory: u64) {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
     }
+    let mut evicted_b = 0u64;
+    for t in &evicted {
+        evicted_b = evicted_b.saturating_add(t.est_bytes);
+    }
+    if evicted_b > 0 {
+        TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(evicted_b))).ok();
+    }
     drop(evicted);
+}
+
+/// Detached write-watch trackers queued for paced `Tracked::drop_many` draining
+/// so freeing hundreds of evicted/unviewed `MetalTexture`s immediately releases
+/// their `MTLHeap` backing without holding `GUARDS` long enough to stall title
+/// write faults.
+static PENDING_DETACH: Mutex<VecDeque<crate::watch::Tracked>> = Mutex::new(VecDeque::new());
+
+fn enqueue_pending_detach(iter: impl IntoIterator<Item = crate::watch::Tracked>) {
+    let mut q = PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner());
+    q.extend(iter);
+}
+
+fn drain_pending_detach(max: usize) -> Vec<crate::watch::Tracked> {
+    let mut q = PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner());
+    let n = q.len().min(max);
+    q.drain(..n).collect()
+}
+
+/// Cached total estimated bytes of non-target textures in `TEXTURES` (updated
+/// on insert/evict/forget) for O(1) memory-pressure checks in `reap`.
+static TOTAL_TEX_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// True when wrapped title memory plus cached textures approach the host GPU's
+/// recommended working set (`>= 70%`), triggering frequent unused-texture eviction.
+pub(crate) fn under_memory_pressure() -> bool {
+    let ws = super::working_set();
+    if ws == 0 {
+        return false;
+    }
+    let (wrapped, ..) = super::memory::counts();
+    let tex = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
+    wrapped.saturating_add(tex) >= ws.saturating_mul(58) / 100
 }
 
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
@@ -227,6 +275,7 @@ pub(crate) fn evict_unused(frame: u64) {
     // yet bounded so long movement sessions never push wired Metal residency
     // into kernel memory pressure on top of wrapped title memory buffers.
     let ws = super::working_set();
+    let (wrapped_b, ..) = super::memory::counts();
     let console_ram: u64 = match crate::console::current() {
         crate::console::Console::SeriesX => 14 << 30,
         crate::console::Console::SeriesS => 8 << 30,
@@ -242,7 +291,7 @@ pub(crate) fn evict_unused(frame: u64) {
         let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
         (uh, uh / 2, th, th.saturating_add(2 << 30))
     };
-    let (live_b, unused_b, mut cands) = {
+    let (live_b, unused_b, pressure, mut cands) = {
         let (mut lb, mut ub) = (0u64, 0u64);
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -258,11 +307,20 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
-        if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
+        TOTAL_TEX_BYTES.store(lb.saturating_add(ub), Ordering::Relaxed);
+        let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub) >= ws.saturating_mul(58) / 100;
+        let over_hard = lb + ub > hard_high || pressure;
+        let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
+        if ub <= unused_floor || (!pressure && ub <= unused_high && lb + ub <= total_high) {
             return;
         }
-        let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
+        let min_age: u64 = if pressure {
+            4
+        } else if lb + ub > total_high {
+            60
+        } else {
+            300
+        };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -277,14 +335,20 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        (lb, ub, cands)
+        (lb, ub, pressure, cands)
     };
-    let over_hard = live_b + unused_b > hard_high;
+    let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
-    let min_age: u64 = if live_b + unused_b > total_high { 60 } else { 300 };
-    // Spread normal LRU trimming across calls so releasing thousands of cold
-    // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
-    let max_evict = if over_hard { usize::MAX } else { 256 };
+    let min_age: u64 = if pressure {
+        4
+    } else if live_b + unused_b > total_high {
+        60
+    } else {
+        300
+    };
+    // Spread normal LRU trimming across calls so releasing hundreds of cold
+    // Metal textures never stalls a gameplay frame or holds guard locks long.
+    let max_evict = if over_hard { 128 } else { 256 };
     if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
@@ -294,7 +358,7 @@ pub(crate) fn evict_unused(frame: u64) {
         for (_, k, mem, sz) in cands {
             if to_evict.len() >= max_evict
                 || rem_unused <= unused_floor
-                || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
+                || (!pressure && rem_unused <= unused_low && live_b + rem_unused <= total_high)
             {
                 break;
             }
@@ -339,6 +403,20 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
+        let mut evicted_b = 0u64;
+        let mut evicted_trackers = Vec::new();
+        for t in &evicted {
+            evicted_b = evicted_b.saturating_add(t.est_bytes);
+            if let Some(tr) = t.take_tracked() {
+                evicted_trackers.push(tr);
+            }
+        }
+        if evicted_b > 0 {
+            TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(evicted_b))).ok();
+        }
+        if !evicted_trackers.is_empty() {
+            enqueue_pending_detach(evicted_trackers);
+        }
         drop(evicted);
     }
 }
@@ -352,6 +430,7 @@ pub(crate) fn debug_stats() -> String {
     let (mut mm_cnt, mut mm_full, mut mm_need) = (0u64, 0u64, 0u64);
     let (mut un_cnt, mut un_b) = (0u64, 0u64);
     let (mut uploaded_b, mut h0_b, mut unmap_b, mut zero_sub_b, mut unwrapped_z_b, mut trim_save_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut trimmed_cnt, mut trimmed_saved_b) = (0u64, 0u64);
     let mut live_ranges: Vec<(usize, usize)> = Vec::new();
     for shard in &TEXTURES {
         let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -361,6 +440,11 @@ pub(crate) fn debug_stats() -> String {
                 t_cnt += 1;
                 t_b += t.est_bytes;
                 continue;
+            }
+            if t.base_mip > 0 {
+                trimmed_cnt += 1;
+                let full_b = t.spans.iter().map(|&(_, e)| e as u64).max().unwrap_or(t.est_bytes);
+                trimmed_saved_b += full_b.saturating_sub(t.est_bytes);
             }
             let is_live = t.live_slots.load(Ordering::Relaxed) > 0;
             if is_live {
@@ -400,8 +484,8 @@ pub(crate) fn debug_stats() -> String {
                             }
                         }
                     }
-                    if first_active > 0 && first_active < mips {
-                        let shift = (first_active * 2).min(30);
+                    if first_active > t.base_mip && first_active < mips {
+                        let shift = ((first_active - t.base_mip) * 2).min(30);
                         let need = (t.est_bytes >> shift).max(4096);
                         trim_save_b += t.est_bytes.saturating_sub(need);
                     }
@@ -430,8 +514,8 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M trimmed={trimmed_cnt}({}M)) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
+        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, trimmed_saved_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -875,19 +959,25 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         // Keep trackers attached briefly after `live_slots` hits 0 so textures
         // cycling in and out of the descriptor heap across adjacent frames do
         // not thrash `VirtualProtect` syscalls and `VIEWED.write` locks.
-        const DETACH_AGE: u64 = 30;
+        // Remove all dead/evicted entries from `VIEWED` immediately so evicted
+        // `Arc<MetalTexture>` handles return to `tex_heaps` right away; pace
+        // only the `Tracked::drop_many` guard teardown via `PENDING_DETACH`.
+        let detach_age: u64 = if under_memory_pressure() { 4 } else { 30 };
         let mut i = 0usize;
         while i < viewed.len() {
             let gpu_w = viewed[i].tex.gpu_written.load(Ordering::Relaxed);
+            let evicted = viewed[i].tex.evicted.load(Ordering::Relaxed);
             let live = viewed[i].tex.live_slots.load(Ordering::Relaxed);
             let dead = gpu_w
-                || (live == 0 && frame.saturating_sub(viewed[i].tex.last_used.load(Ordering::Relaxed)) >= DETACH_AGE);
+                || evicted
+                || (live == 0
+                    && frame.saturating_sub(viewed[i].tex.last_used.load(Ordering::Relaxed)) >= detach_age);
             if dead {
                 let entry = viewed.swap_remove(i);
                 let t = entry.tex;
                 t.listed.store(false, Ordering::Release);
                 // Re-check in case `add_slot` raced before `listed` cleared.
-                if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
+                if !evicted && t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Relaxed) {
                     if !t.listed.swap(true, Ordering::AcqRel) {
                         viewed.push(ViewedEntry { tex: t, bit: AtomicU32::new(u32::MAX) });
                     }
@@ -996,14 +1086,24 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if let Some(t0) = t_scan {
         UP_SCAN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    // Drop write-watch trackers for textures no longer viewed or now GPU-written
-    // in one batched `GUARDS` hold outside all descriptor/VIEWED locks.
+    // Extract write-watch trackers from dead textures (dropping their
+    // `Arc<MetalTexture>` immediately so `MTLHeap` memory is reclaimed) and
+    // drain at most `MAX_DETACH_PER_FRAME` trackers per frame so `GUARDS` is
+    // never held long enough to stall write-faulting title threads.
     if !to_detach.is_empty() {
+        let extracted: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
+        drop(to_detach);
+        if !extracted.is_empty() {
+            enqueue_pending_detach(extracted);
+        }
+    }
+    const MAX_DETACH_PER_FRAME: usize = 32;
+    let trackers = drain_pending_detach(MAX_DETACH_PER_FRAME);
+    if !trackers.is_empty() {
         if timed {
-            UP_DETACH_N.fetch_add(to_detach.len() as u64, Ordering::Relaxed);
+            UP_DETACH_N.fetch_add(trackers.len() as u64, Ordering::Relaxed);
         }
         let t_det = timed.then(std::time::Instant::now);
-        let trackers: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
         crate::watch::Tracked::drop_many(trackers);
         if let Some(t0) = t_det {
             UP_DETACH_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1139,24 +1239,130 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    texture_of(memory as usize, &desc)
+    texture_of(memory as usize, &desc, 0)
 }
 
 /// The Metal texture of title texture `resource` read in DXGI format
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.
 pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
+    texture_for_srv(resource, dxgi, 0)
+}
+
+/// Like [`texture_as`], with the SRV's `MostDetailedMip` (`min_mip`) so a
+/// newly allocated CPU-fed texture can omit mips finer than `min_mip` until a
+/// finer view is requested.
+pub(crate) fn texture_for_srv(resource: This, dxgi: u32, min_mip: u32) -> Option<Arc<MetalTexture>> {
     let (memory, mut desc) = crate::resource::texture_memory(resource)?;
-    let own = texture_of(memory as usize, &desc)?;
+    let own = texture_of(memory as usize, &desc, min_mip)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
     if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
         return Some(own);
     }
     desc.format = dxgi;
-    texture_of(memory as usize, &desc)
+    texture_of(memory as usize, &desc, min_mip)
 }
 
-fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+/// Whether leading unmapped top mips are trimmed on streamed CPU-fed textures
+/// (`MACBOX_METAL_TRIM_MIPS=0` disables).
+fn trim_mips_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_METAL_TRIM_MIPS").ok().as_deref() != Some("0");
+        if on {
+            tracing::info!("MACBOX_METAL_TRIM_MIPS=1: trimming unmapped leading top mips on streamed Metal textures");
+        }
+        on
+    })
+}
+
+/// Returns the first mip level that has any wrapped (mapped) bytes in title
+/// memory across all array slices, or `0` if trimming does not apply (single
+/// mip, or all mips currently unwrapped).
+fn first_wrapped_mip_with<F>(spans: &[(usize, usize)], slices: u32, mips: u32, mut is_unwrapped: F) -> u32
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if mips <= 1 || spans.len() < (slices as usize).saturating_mul(mips as usize) {
+        return 0;
+    }
+    for mip in 0..mips {
+        let all_unwrapped = (0..slices).all(|slice| {
+            let (a, b) = spans[slice as usize * mips as usize + mip as usize];
+            a < b && is_unwrapped(a, b)
+        });
+        if !all_unwrapped {
+            return mip;
+        }
+    }
+    0
+}
+
+fn first_wrapped_mip(memory: usize, spans: &[(usize, usize)], slices: u32, mips: u32) -> u32 {
+    first_wrapped_mip_with(spans, slices, mips, |a, b| super::memory::range_unwrapped(memory + a, memory + b))
+}
+
+/// Optional max dimension cap for streamed CPU-fed compressed mipmapped textures
+/// (`MACBOX_METAL_MAX_TEX_DIM=<px>`, `0` disables). Defaults to `512` on hosts
+/// with GPU working set `<= 20 GiB` (16–24 GiB Macs) so streamed texture heaps
+/// stay comfortably inside wired RAM without triggering macOS VM compression
+/// or `VirtualProtect` stalls.
+fn max_tex_dim() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = match std::env::var("MACBOX_METAL_MAX_TEX_DIM").ok() {
+            Some(v) if !v.is_empty() => v.parse::<u64>().unwrap_or(0),
+            _ => {
+                let ws = super::working_set();
+                if ws > 0 && ws <= (20 << 30) { 512 } else { 0 }
+            }
+        };
+        if cap > 0 {
+            tracing::info!(max_dim = cap, "MACBOX_METAL_MAX_TEX_DIM: capping streamed compressed mipmapped textures");
+        }
+        cap
+    })
+}
+
+fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
+    let cap = max_tex_dim();
+    if cap == 0 || !compressed || mips <= 1 {
+        return 0;
+    }
+    let mut mip = 0u32;
+    let mut w = width;
+    let mut h = height.max(1);
+    while mip + 1 < mips && (w > cap || h > cap) {
+        w = (w >> 1).max(1);
+        h = (h >> 1).max(1);
+        mip += 1;
+    }
+    mip
+}
+
+fn needs_mip_promotion(t: &MetalTexture, req_min_mip: u32) -> bool {
+    if t.base_mip == 0 {
+        return false;
+    }
+    let cap_mip = cap_mip_for_dims(u64::from(t.width), u64::from(t.height), t.mips, format::compressed(t.format));
+    if req_min_mip < t.srv_base_mip && req_min_mip.max(cap_mip) < t.base_mip {
+        return true;
+    }
+    let ep = super::memory::wrap_epoch();
+    if t.wrap_epoch.load(Ordering::Relaxed) == ep {
+        return false;
+    }
+    let slices = if t.kind == kind::THREE { 1 } else { t.depth_or_layers.max(1) };
+    let wrapped_first = first_wrapped_mip(t.memory, &t.spans, slices, t.mips);
+    let wanted_base = wrapped_first.max(t.srv_base_mip).max(cap_mip).min(t.mips.saturating_sub(1));
+    if wanted_base < t.base_mip {
+        return true;
+    }
+    t.wrap_epoch.store(ep, Ordering::Relaxed);
+    false
+}
+
+fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<MetalTexture>> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
@@ -1169,6 +1375,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         let map = shard.read().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = map.as_ref().and_then(|m| m.get(&key))
             && needed & !t.usage == 0
+            && !needs_mip_promotion(t, min_mip)
         {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
@@ -1183,6 +1390,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     let mut more = 0;
+    let mut eff_min_mip = min_mip;
     if let Some(t) = map.get(&key) {
         // Resources at the same memory share its texture, but Metal fixes
         // a texture's usage when it is made: a resource rendering into it
@@ -1190,7 +1398,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         // made with that usage too (rendering into one without faulted the
         // GPU). Its contents are the title's to set first, as for any
         // resource placed over others' memory.
-        if needed & !t.usage == 0 {
+        if needed & !t.usage == 0 && !needs_mip_promotion(t, min_mip) {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
@@ -1201,10 +1409,17 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return Some(t.clone());
         }
         more = t.usage;
+        eff_min_mip = eff_min_mip.min(t.srv_base_mip);
     }
-    let t = Arc::new(make(memory, desc, more)?);
+    let t = Arc::new(make(memory, desc, more, eff_min_mip)?);
     let inserted_new = map.insert(key, t.clone());
+    if !t.target {
+        TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
+    }
     if let Some(old) = inserted_new {
+        if !old.target {
+            TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(old.est_bytes))).ok();
+        }
         old.evicted.store(true, Ordering::Release);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -1251,7 +1466,7 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 }
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
-fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
+fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
@@ -1309,7 +1524,21 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
     let slices = if desc.dimension == TEXTURE_3D { 1 } else { layers };
     let spans = layout.as_ref().map(|l| subresource_spans(l, slices, mips)).unwrap_or_default();
-    let est_bytes = spans
+    let wrap_epoch = super::memory::wrap_epoch();
+    let (base_mip, srv_base_mip) = if !target
+        && trim_mips_on()
+        && mips > 1
+        && (kind == kind::TWO || kind == kind::TWO_ARRAY)
+        && !spans.is_empty()
+    {
+        let wrapped_first = first_wrapped_mip(memory, &spans, slices, mips);
+        let srv_clamped = min_mip.min(mips.saturating_sub(1));
+        let cap_mip = cap_mip_for_dims(desc.width, u64::from(desc.height.max(1)), mips, format::compressed(format));
+        (wrapped_first.max(srv_clamped).max(cap_mip).min(mips.saturating_sub(1)), srv_clamped)
+    } else {
+        (0, 0)
+    };
+    let full_est_bytes = spans
         .iter()
         .map(|&(_, e)| e as u64)
         .max()
@@ -1322,14 +1551,22 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
                 .saturating_mul(4)
         })
         .max(4096);
+    let est_bytes = if base_mip > 0 {
+        (full_est_bytes >> (base_mip * 2).min(30)).max(4096)
+    } else {
+        full_est_bytes
+    };
+    let alloc_width = (desc.width >> base_mip).max(1);
+    let alloc_height = (u64::from(desc.height.max(1)) >> base_mip).max(1);
+    let alloc_levels = u64::from(mips.saturating_sub(base_mip).max(1));
     let made = m.texture(TextureArgs {
         kind,
         format,
-        width: desc.width,
-        height: u64::from(desc.height.max(1)),
+        width: alloc_width,
+        height: alloc_height,
         depth: u64::from(depth),
         layers: u64::from(layers),
-        levels: u64::from(mips),
+        levels: alloc_levels,
         samples: u64::from(samples),
         usage,
         // Private: the GPU's memory only; uploads come by blit.
@@ -1346,6 +1583,9 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         height: desc.height.max(1),
         depth_or_layers: if desc.dimension == TEXTURE_3D { depth } else { layers },
         mips,
+        base_mip,
+        srv_base_mip,
+        wrap_epoch: AtomicU64::new(wrap_epoch),
         samples,
         target,
         gpu_written: AtomicBool::new(target),
@@ -1723,35 +1963,41 @@ impl MetalTexture {
             return None;
         }
         let full_slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };
+        let phys_mips = self.mips.saturating_sub(self.base_mip).max(1);
+        let phys_level = level.saturating_sub(self.base_mip).min(phys_mips - 1);
+        let end = level.saturating_add(levels).min(self.mips);
+        let phys_end = end.saturating_sub(self.base_mip).max(phys_level + 1).min(phys_mips);
+        let phys_levels = phys_end - phys_level;
         if format == self.format
             && kind == self.kind
-            && level == 0
-            && levels == self.mips
+            && phys_level == 0
+            && phys_levels == phys_mips
             && slice == 0
             && slices == full_slices
             && swizzle == 0
         {
             return Some(Object { handle: self.handle, resource_id: self.resource_id });
         }
-        if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        let phys_key = (format, kind, phys_level, phys_levels, slice, slices, swizzle);
+        if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&phys_key) {
             return Some(*v);
         }
         let mut views = self.views.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = views.get(&key) {
+        if let Some(v) = views.get(&phys_key) {
             return Some(*v);
         }
         let v = super::metal()?.texture_view(ViewArgs {
             texture: self.handle,
             format,
             kind,
-            level: u64::from(level),
-            levels: u64::from(levels),
+            level: u64::from(phys_level),
+            levels: u64::from(phys_levels),
             slice: u64::from(slice),
             slices: u64::from(slices),
             swizzle,
             ..Default::default()
         })?;
-        views.insert(key, v);
+        views.insert(phys_key, v);
         Some(v)
     }
 
@@ -1800,6 +2046,9 @@ impl MetalTexture {
                         height: self.height,
                         depth_or_layers: self.depth_or_layers,
                         mips: self.mips,
+                        base_mip: 0,
+                        srv_base_mip: 0,
+                        wrap_epoch: AtomicU64::new(0),
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
@@ -2092,7 +2341,8 @@ impl MetalTexture {
         let min_mip = {
             let v = self.min_viewed_mip.load(Ordering::Acquire);
             if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
-        };
+        }
+        .max(self.base_mip);
         let mut pre_dirty_pis: Vec<usize> = Vec::new();
         if is_tracked {
             for &(f, e) in copy {
@@ -2312,7 +2562,9 @@ impl MetalTexture {
                 return;
             }
             for sub in 0..sub_count {
-                plan.push((sub, None));
+                if (sub as u32 % mips) >= self.base_mip {
+                    plan.push((sub, None));
+                }
             }
         }
         if plan.is_empty() {
@@ -2411,7 +2663,7 @@ impl MetalTexture {
                             row,
                             image: band_bytes as u64,
                             tex: self.handle,
-                            mip,
+                            mip: mip - self.base_mip,
                             slice,
                             origin: [0, y_px, 0],
                             size: [mip_w, h_px, 1],
@@ -2482,7 +2734,7 @@ impl MetalTexture {
                     row,
                     image,
                     tex: self.handle,
-                    mip,
+                    mip: mip - self.base_mip,
                     slice,
                     origin: [0; 3],
                     size: [mip_w, mip_h, depth],
@@ -2587,7 +2839,7 @@ mod tests {
                     *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
                 }
             }
-            let tex = make(mem as usize, &desc, 0).expect("Metal BC texture");
+            let tex = make(mem as usize, &desc, 0, 0).expect("Metal BC texture");
             let mut stream = Stream::default();
             let before_fail = TEST_DETILE_FAILS.load(Ordering::Relaxed);
             let before_ok = TEST_UPLOADS.load(Ordering::Relaxed);
@@ -2624,7 +2876,7 @@ mod tests {
         // SAFETY: inside `mem`; written below only while nothing guards it.
         let texels = unsafe { std::slice::from_raw_parts_mut(mem, LEN) };
         texels.fill(0x11);
-        let tex = Arc::new(make(mem as usize, &desc, 0).expect("Metal texture"));
+        let tex = Arc::new(make(mem as usize, &desc, 0, 0).expect("Metal texture"));
         assert!(add_slot(&tex), "a slot viewing a copy never uploaded waits for its upload");
         let read_back = |stream: &mut Stream| -> Vec<u8> {
             // SAFETY: a fresh allocation of ours.

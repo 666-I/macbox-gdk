@@ -75,12 +75,18 @@ pub(crate) fn host_on() -> bool {
     matches!(read_marks(), ReadMarks::Host | ReadMarks::Verify)
 }
 
-/// `MACBOX_READ_MARKS`, read once; says so in the log when it changes
-/// anything.
+/// `MACBOX_READ_MARKS`, read once; defaults to [`ReadMarks::Off`] on native
+/// Metal (where descriptors mirror immediately and the scratch marks buffer is
+/// never read back) and [`ReadMarks::Gpu`] elsewhere.
 pub(crate) fn read_marks() -> ReadMarks {
     static MODE: OnceLock<ReadMarks> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = read_rule(std::env::var("MACBOX_READ_MARKS").ok().as_deref());
+        let env = std::env::var("MACBOX_READ_MARKS").ok();
+        let mode = match env.as_deref() {
+            Some(v) => read_rule(Some(v)),
+            None if crate::metal::on() => ReadMarks::Off,
+            None => ReadMarks::Gpu,
+        };
         match mode {
             ReadMarks::Off => tracing::warn!(
                 "MACBOX_READ_MARKS=0: shaders set no read marks (a measurement): texture views left null until a \
@@ -106,11 +112,18 @@ pub(crate) fn write_rule(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
-/// `MACBOX_WRITE_MARKS`, read once; says so in the log when it is off.
+/// `MACBOX_WRITE_MARKS`, read once; defaults to `false` on native Metal (where
+/// title buffers are zero-copy wrapped and `view_writes` marks are scratch)
+/// and `true` elsewhere.
 pub(crate) fn write_marks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = write_rule(std::env::var("MACBOX_WRITE_MARKS").ok().as_deref());
+        let env = std::env::var("MACBOX_WRITE_MARKS").ok();
+        let on = match env.as_deref() {
+            Some(v) => write_rule(Some(v)),
+            None if crate::metal::on() => false,
+            None => true,
+        };
         if !on {
             tracing::warn!(
                 "MACBOX_WRITE_MARKS=0: shaders set no write marks (a measurement): their writes through heap buffer \
