@@ -1111,13 +1111,33 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. Each worker thread keeps one `zlib_rs::Inflate`
+/// decoder and resets it per request (avoiding per-request decoder setup).
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
-        .map_err(|status| {
-            tracing::debug!(?status, "dstorage: zlib stream");
-            INVALID_DATA
-        })
+    thread_local! {
+        static INFLATER: std::cell::RefCell<Option<zlib_rs::Inflate>> = const { std::cell::RefCell::new(None) };
+    }
+    INFLATER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let decoder = match slot.as_mut() {
+            Some(d) => {
+                d.reset(true);
+                d
+            }
+            None => slot.insert(zlib_rs::Inflate::new(true, 15)),
+        };
+        match decoder.decompress(source, out, zlib_rs::InflateFlush::Finish) {
+            Ok(zlib_rs::Status::StreamEnd) => Ok(decoder.total_out() as usize),
+            Ok(status) => {
+                tracing::debug!(?status, "dstorage: zlib stream unfinished");
+                Err(INVALID_DATA)
+            }
+            Err(error) => {
+                tracing::debug!(?error, "dstorage: zlib stream");
+                Err(INVALID_DATA)
+            }
+        }
+    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If

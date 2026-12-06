@@ -920,10 +920,63 @@ impl Recording {
             return;
         }
         self.end_pass();
+        self.flush_compute_wave();
         let pending = std::mem::take(&mut self.pending_clears);
+        // Merge consecutive single-slice non-3D clears of the same extent and
+        // distinct textures into one Metal render encoder (up to 8 color + 1 depth),
+        // saving tile clear/store sweeps and encoder fence updates.
+        let mut colors: Vec<(Attachment, [f32; 4])> = Vec::new();
+        let mut depth: Option<(Attachment, f32)> = None;
+        let mut stencil: Option<(Attachment, u8)> = None;
+        let mut used_handles: Vec<Handle> = Vec::new();
+        let mut batch_size: Option<(u32, u32)> = None;
+        let flush_batch = |stream: &mut crate::metal::Stream,
+                           colors: &mut Vec<(Attachment, [f32; 4])>,
+                           depth: &mut Option<(Attachment, f32)>,
+                           stencil: &mut Option<(Attachment, u8)>,
+                           used_handles: &mut Vec<Handle>,
+                           batch_size: &mut Option<(u32, u32)>| {
+            if let Some(sz) = batch_size.take() {
+                stream.pass(colors, *depth, *stencil, sz, 1, 1);
+                stream.end_pass();
+                colors.clear();
+                *depth = None;
+                *stencil = None;
+                used_handles.clear();
+            }
+        };
         for c in pending {
-            self.emit_clear(c);
+            let mergeable = c.slice_count == 1
+                && c.tex.kind != crate::metal::texture::kind::THREE
+                && c.tex.samples <= 1;
+            if !mergeable {
+                flush_batch(&mut self.current.stream, &mut colors, &mut depth, &mut stencil, &mut used_handles, &mut batch_size);
+                self.emit_clear(c);
+                continue;
+            }
+            let fits_size = batch_size.is_none_or(|sz| sz == c.size);
+            let distinct = !used_handles.contains(&c.a.texture);
+            let fits_slot = if c.depth { depth.is_none() } else { colors.len() < 8 };
+            if !(fits_size && distinct && fits_slot) {
+                flush_batch(&mut self.current.stream, &mut colors, &mut depth, &mut stencil, &mut used_handles, &mut batch_size);
+            }
+            batch_size = Some(c.size);
+            used_handles.push(c.a.texture);
+            if c.depth {
+                let has_stencil = format::has_stencil(c.tex.format);
+                let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..c.a };
+                depth = Some((d, c.dval));
+                if has_stencil {
+                    let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..c.a };
+                    stencil = Some((s, c.sval));
+                }
+            } else {
+                let a = Attachment { load: 1, ..c.a };
+                colors.push((a, c.color));
+            }
+            self.current.keep.push(c.tex);
         }
+        flush_batch(&mut self.current.stream, &mut colors, &mut depth, &mut stencil, &mut used_handles, &mut batch_size);
     }
 
     fn flush_clears_for(&mut self, resource: This) {
