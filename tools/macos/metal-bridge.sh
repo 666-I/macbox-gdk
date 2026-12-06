@@ -845,7 +845,7 @@ static void maintain_residency_on_present(u64 frame)
     os_unfair_lock_lock(&residency_lock);
     u64 r0 = stats_enabled() ? now_ns() : 0;
     u64 n = 0;
-    if (residency_removed >= 16 || (residency_removed > 0 && (frame & 63) == 0)) {
+    if (residency_removed >= 4 || (residency_removed > 0 && (frame & 31) == 0)) {
         [residency commit];
         residency_added = 0;
         residency_removed = 0;
@@ -870,7 +870,7 @@ static void maintain_residency_on_present(u64 frame)
         residency_recent_removed = 0;
         n++;
     }
-    if (residency_wraps_removed >= 512) {
+    if (residency_wraps_removed >= 64 || (residency_wraps_removed > 0 && (frame & 63) == 0)) {
         [residency_wraps commit];
         residency_wraps_added = 0;
         residency_wraps_removed = 0;
@@ -5901,10 +5901,10 @@ static NSMutableArray<id<MTLHeap>> *rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
-static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
-static const NSUInteger TEX_SMALL_HEAP_BYTES = 8ull << 20;
+static const NSUInteger TEX_HEAP_BYTES = 8ull << 20;
+static const NSUInteger TEX_SMALL_HEAP_BYTES = 4ull << 20;
 static const NSUInteger TEX_SMALL_MAX_ALLOC = 512ull << 10;
-static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
+static const NSUInteger RT_HEAP_BYTES = 16ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
@@ -6160,7 +6160,7 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 32ull << 20;
+static const NSUInteger BUF_HEAP_BYTES = 8ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless

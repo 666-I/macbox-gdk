@@ -210,7 +210,7 @@ pub(crate) fn forget_at(memory: u64) {
         let mut map = texture_shard(memory as usize).write().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = map.as_mut() {
             for k in keys {
-                if m.get(&k).is_some_and(|t| t.target) {
+                if m.get(&k).is_some_and(|t| t.target && t.live_slots.load(Ordering::Acquire) > 0) {
                     kept.push(k);
                 } else if let Some(t) = m.remove(&k) {
                     t.evicted.store(true, Ordering::Release);
@@ -280,24 +280,26 @@ pub(crate) fn evict_unused(frame: u64) {
         crate::console::Console::SeriesX => 14 << 30,
         crate::console::Console::SeriesS => 8 << 30,
     };
-    let (unused_high, unused_low, total_high, hard_high) = if ws > 0 {
-        let uh = (console_ram / 4).min(ws / 8).clamp(1 << 30, 3 << 30);
+    let (unused_high, unused_low, total_high, hard_high, target_high) = if ws > 0 {
+        let uh = (ws / 16).clamp(128 << 20, 512 << 20);
         let ul = uh / 2;
-        let th = (console_ram * 3 / 4).min(ws / 4).clamp(4 << 30, 10 << 30);
-        let hh = th.saturating_add(2 << 30).min(ws * 3 / 8).max(th);
-        (uh, ul, th, hh)
+        let th = (console_ram / 4).min(ws / 6).clamp(512 << 20, 2 << 30);
+        let hh = (ws / 4).clamp(768 << 20, 3 << 30).max(th);
+        let rth = (ws / 16).clamp(512 << 20, 1024 << 20);
+        (uh, ul, th, hh, rth)
     } else {
-        let uh = (console_ram / 4).clamp(1 << 30, 3 << 30);
-        let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
-        (uh, uh / 2, th, th.saturating_add(2 << 30))
+        let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
+        let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
+        (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
-    let (live_b, unused_b, pressure, mut cands) = {
-        let (mut lb, mut ub) = (0u64, 0u64);
+    let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
+        let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for t in m.values() {
                 if t.target {
+                    tb += t.est_bytes;
                     continue;
                 }
                 if t.live_slots.load(Ordering::Acquire) > 0 {
@@ -308,43 +310,96 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         TOTAL_TEX_BYTES.store(lb.saturating_add(ub), Ordering::Relaxed);
-        let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub) >= ws.saturating_mul(58) / 100;
+        let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(50) / 100;
         let over_hard = lb + ub > hard_high || pressure;
-        let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
-        if ub <= unused_floor || (!pressure && ub <= unused_high && lb + ub <= total_high) {
+        let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
+        let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
+        let want_target = tb > target_high || pressure;
+        if !want_non_target && !want_target {
             return;
         }
         let min_age: u64 = if pressure {
             4
         } else if lb + ub > total_high {
-            60
+            30
         } else {
-            300
+            180
         };
+        let min_target_age: u64 = if pressure { 300 } else { 600 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
+        let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for (&k, t) in m {
-                if t.target || t.live_slots.load(Ordering::Acquire) > 0 {
-                    continue;
-                }
                 let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= min_age {
+                let ls = t.live_slots.load(Ordering::Acquire);
+                if t.target {
+                    if want_target {
+                        target_all.push((lu, k, t.memory, t.est_bytes, ls));
+                    }
+                } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
         }
-        (lb, ub, pressure, cands)
+        // Identify render targets that are safe to evict:
+        // 1. Unreferenced (`live_slots == 0`) targets older than `min_target_age`.
+        // 2. Aliased targets whose console memory `[mem, mem + est_bytes)` was
+        //    physically overwritten by a newer target (`newer.last_used > lu`)
+        //    and untouched for `>= 120` frames (mathematically dead even if a
+        //    stale bindless descriptor slot still names them).
+        // 3. Large (`>= 2 MiB`) cold targets untouched for `>= 600` frames
+        //    (menus, loading screens, previous scenes; small LUTs/probes stay).
+        let mut target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
+        if want_target && !target_all.is_empty() {
+            // Sort by console memory start for O(N log N) overlap detection.
+            let mut by_addr: Vec<(usize, usize, u64)> = target_all
+                .iter()
+                .filter(|&&(_, _, mem, sz, _)| mem != 0 && sz > 0)
+                .map(|&(lu, _, mem, sz, _)| (mem, mem.saturating_add(sz as usize), lu))
+                .collect();
+            by_addr.sort_unstable_by_key(|&(s, _, _)| s);
+            for &(lu, k, mem, sz, ls) in &target_all {
+                let age = frame.saturating_sub(lu);
+                if ls == 0 && age >= min_target_age {
+                    target_cands.push((lu, k, mem, sz));
+                    continue;
+                }
+                if sz >= (2 << 20) && age >= 600 {
+                    target_cands.push((lu, k, mem, sz));
+                    continue;
+                }
+                if mem != 0 && sz > 0 && age >= 120 {
+                    let end = mem.saturating_add(sz as usize);
+                    // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
+                    let upper = by_addr.partition_point(|&(s, _, _)| s < end);
+                    let mut overwritten = false;
+                    for &(os, oe, olu) in by_addr[..upper].iter().rev() {
+                        if oe <= mem && os.saturating_add(64 << 20) < mem {
+                            break;
+                        }
+                        if os < end && oe > mem && olu > lu {
+                            overwritten = true;
+                            break;
+                        }
+                    }
+                    if overwritten {
+                        target_cands.push((lu, k, mem, sz));
+                    }
+                }
+            }
+        }
+        (lb, ub, tb, pressure, cands, target_cands)
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
-    let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
+    let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
     let min_age: u64 = if pressure {
         4
     } else if live_b + unused_b > total_high {
-        60
+        30
     } else {
-        300
+        180
     };
     // Spread normal LRU trimming across calls so releasing hundreds of cold
     // Metal textures never stalls a gameplay frame or holds guard locks long.
@@ -416,6 +471,65 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         if !evicted_trackers.is_empty() {
             enqueue_pending_detach(evicted_trackers);
+        }
+        drop(evicted);
+    }
+    // Evict cold, unreferenced render/depth targets (`live_slots == 0`) that have
+    // not been rendered to or sampled for `min_target_age` frames, reclaiming
+    // `rt_heaps` memory from menus, loading screens, and dead aliased pools.
+    if !target_cands.is_empty() {
+        target_cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
+        let mut rem_target = target_b;
+        let target_floor = target_high / 2;
+        let mut evicted = Vec::new();
+        let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
+        let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
+        for (_, k, mem, sz) in target_cands {
+            if to_evict.len() >= 64 || (!pressure && rem_target <= target_floor) {
+                break;
+            }
+            rem_target = rem_target.saturating_sub(sz);
+            to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
+        }
+        to_evict.sort_unstable_by_key(|&(s, _, _)| s);
+        let mut i = 0;
+        while i < to_evict.len() {
+            let s = to_evict[i].0;
+            let mut j = i + 1;
+            while j < to_evict.len() && to_evict[j].0 == s {
+                j += 1;
+            }
+            let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = map.as_mut() {
+                for &(_, k, mem) in &to_evict[i..j] {
+                    let ok = m.get(&k).is_some_and(|t| {
+                        let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
+                        t.target && (age >= 120)
+                    });
+                    if ok && let Some(t) = m.remove(&k) {
+                        t.evicted.store(true, Ordering::Release);
+                        by_remove.push((mem, k));
+                        evicted.push(t);
+                    }
+                }
+            }
+            i = j;
+        }
+        if !by_remove.is_empty() {
+            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bm) = by.as_mut() {
+                for (mem, k) in by_remove {
+                    if let Some(v) = bm.get_mut(&mem) {
+                        v.retain(|x| *x != k);
+                        if v.is_empty() {
+                            bm.remove(&mem);
+                        }
+                    }
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            crate::descriptor::metal::evict_textures(&evicted);
         }
         drop(evicted);
     }
@@ -565,14 +679,14 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
 /// the frame's first pass passed it over), is uploaded before the next
 /// submission. Whether the slot waits for an upload ([`queue_upload`]).
 pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
-    if t.target {
-        return false;
-    }
     let f = crate::frame::current();
     if t.last_used.load(Ordering::Relaxed) != f {
         t.last_used.store(f, Ordering::Relaxed);
     }
     t.live_slots.fetch_add(1, Ordering::Relaxed);
+    if t.target {
+        return false;
+    }
     if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::Relaxed) {
         VIEWED
             .write()
@@ -612,13 +726,11 @@ pub(crate) fn queue_upload(t: &Arc<MetalTexture>) -> bool {
 
 /// Records that a live descriptor-heap slot stopped viewing `t`.
 pub(crate) fn remove_slot(t: &MetalTexture) {
-    if !t.target {
-        let f = crate::frame::current();
-        if t.last_used.load(Ordering::Relaxed) != f {
-            t.last_used.store(f, Ordering::Relaxed);
-        }
-        t.live_slots.fetch_sub(1, Ordering::Relaxed);
+    let f = crate::frame::current();
+    if t.last_used.load(Ordering::Relaxed) != f {
+        t.last_used.store(f, Ordering::Relaxed);
     }
+    t.live_slots.fetch_sub(1, Ordering::Relaxed);
 }
 
 struct UploadCmd {
@@ -1314,7 +1426,13 @@ fn max_tex_dim() -> u64 {
             Some(v) if !v.is_empty() => v.parse::<u64>().unwrap_or(0),
             _ => {
                 let ws = super::working_set();
-                if ws > 0 && ws <= (20 << 30) { 512 } else { 0 }
+                if ws > 0 && ws <= (14 << 30) {
+                    256
+                } else if ws > 0 && ws <= (20 << 30) {
+                    512
+                } else {
+                    0
+                }
             }
         };
         if cap > 0 {
@@ -1438,13 +1556,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
                 "metal: texture remade"
             );
         }
-        // Target heap slots do not hold `Arc<MetalTexture>`, so keep remade
-        // targets alive; non-target textures are already pinned per slot in
-        // `MetalHeap::slot_locks` and can be dropped safely.
-        if old.target {
-            REMADE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
-        }
-    } else if !t.target {
+        // All texture heap slots (including targets) are pinned per slot in
+        // `MetalHeap::slot_locks`, so remade textures drop safely once no slot
+        // or in-flight command buffer holds them.
+    } else {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
     }
@@ -1631,23 +1746,25 @@ impl MetalTexture {
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+    t.touch(crate::frame::current());
 }
 
 /// Marks `t` as GPU-written when a render pass targets it.
 pub(crate) fn note_target(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+    t.touch(crate::frame::current());
 }
 
-/// Standard pooled staging chunk size (8 MiB) and maximum chunks retained
-/// in the free pool (128 MiB across parallel detile workers). Chunks are
+/// Standard pooled staging chunk size (2 MiB) and maximum chunks retained
+/// in the free pool (16 MiB across parallel detile workers). Chunks are
 /// suballocated from Metal's shared `buf_heaps` (`make_buffer`), avoiding
 /// per-upload `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
-const CHUNK_BYTES: usize = 8 << 20;
-const MAX_POOLED_CHUNKS: usize = 32;
-/// [`stage`]'s chunks: late entries take a few KiB a submission, and an
-/// 8 MiB chunk each emptied the pool into new shared heaps.
+const CHUNK_BYTES: usize = 2 << 20;
+const MAX_POOLED_CHUNKS: usize = 8;
+/// [`stage`]'s chunks: late entries take a few KiB a submission, and a
+/// large chunk each emptied the pool into new shared heaps.
 const SMALL_CHUNK_BYTES: usize = 64 << 10;
-const MAX_POOLED_SMALL: usize = 256;
+const MAX_POOLED_SMALL: usize = 64;
 
 struct RawChunk {
     at: *mut u8,

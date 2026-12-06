@@ -2164,9 +2164,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         crate::metal::texture::texture(resource)?
     };
     meta.cache_owner = Some(t.clone());
-    if !t.target {
-        meta.texture = Some(t.clone());
-    }
+    meta.texture = Some(t.clone());
     if format::has_depth(t.format) || format::has_stencil(t.format) {
         meta.depth = Some((t.clone(), unordered));
     }
@@ -2702,6 +2700,53 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
         }
     }
     views
+}
+
+/// Evicts any descriptor-heap slots currently pinning one of `targets`, replacing
+/// each with its null stand-in texture and marking the slot forgotten so a later
+/// re-write or re-sync recreates it cleanly. Returns the dropped `Arc`s outside
+/// the heap locks.
+pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>]) {
+    if targets.is_empty() {
+        return;
+    }
+    let ptrs: std::collections::HashSet<usize> = targets.iter().map(|t| Arc::as_ptr(t) as usize).collect();
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(_, w)| w.upgrade()).collect()
+    };
+    let default_stand = stand_in(0).unwrap_or(0);
+    let mut dropped: Vec<Arc<crate::metal::texture::MetalTexture>> = Vec::new();
+    for h in heaps {
+        for stripe in h.slot_locks.iter() {
+            let mut map = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                continue;
+            }
+            let hits: Vec<u32> = map
+                .iter()
+                .filter_map(|(&idx, t)| ptrs.contains(&(Arc::as_ptr(t) as usize)).then_some(idx))
+                .collect();
+            for idx in hits {
+                if let Some(old) = map.remove(&idx) {
+                    let idx_u = idx as usize;
+                    let bit = 1u64 << (idx_u & 63);
+                    h.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+                    if (h.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+                        h.depth_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&idx);
+                        h.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+                    }
+                    crate::metal::texture::remove_slot(&old);
+                    h.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                    let null_view = h.slot_nulls[idx_u].load(Ordering::Relaxed);
+                    let view = if null_view != 0 { null_view } else { default_stand };
+                    h.set(idx, Entry { view, ..Entry::default() }, false, None);
+                    dropped.push(old);
+                }
+            }
+        }
+    }
+    drop(dropped);
 }
 
 /// A buffer entry for `size` bytes of title memory at `address`: its GPU

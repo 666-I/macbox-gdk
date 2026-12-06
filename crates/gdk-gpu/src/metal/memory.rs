@@ -53,6 +53,72 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+/// CPU-only committed title ranges (`flags & 3 == 1` or `PAGE_GRAPHICS_NOACCESS`)
+/// held back from eager `newBufferWithBytesNoCopy` wiring until GPU work actually
+/// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on).
+static DEFERRED_WRAPS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+static DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_PROMOTED: AtomicU64 = AtomicU64::new(0);
+
+fn lazy_cpu_wraps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("MACBOX_METAL_LAZY_CPU_WRAPS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if on {
+            tracing::info!("MACBOX_METAL_LAZY_CPU_WRAPS=1: deferring Metal wiring of CPU-only XMem commits until GPU access");
+        }
+        on
+    })
+}
+
+fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+    let end = at.saturating_add(len.max(1));
+    let mut keys = Vec::new();
+    if let Some((&s, &l)) = map.range(..at).next_back()
+        && s.saturating_add(l) > at
+    {
+        keys.push(s);
+    }
+    for (&s, _) in map.range(at..end) {
+        keys.push(s);
+    }
+    for k in keys {
+        map.remove(&k);
+    }
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+}
+
+fn take_deferred_covering(va: usize) -> Option<(usize, usize)> {
+    if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let (&s, &l) = map.range(..=va).next_back()?;
+    if va < s.saturating_add(l) {
+        map.remove(&s);
+        DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+        Some((s, l))
+    } else {
+        None
+    }
+}
+
+/// Records a CPU-only committed range `[at, at + len)` without wiring it into
+/// Metal unless GPU work actually translates an address inside it.
+pub(crate) fn defer_wrap(at: usize, len: usize) {
+    if super::metal().is_none() || len == 0 {
+        return;
+    }
+    if !lazy_cpu_wraps() {
+        wrap(at, len);
+        return;
+    }
+    let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    remove_deferred_in(&mut map, at, len);
+    map.insert(at, len);
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+}
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -848,14 +914,48 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize);
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut place = find(&map, va as usize);
+    // If the address lies in a deferred CPU-only commit, promote and wrap it on demand.
+    if place.is_none() && DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+        drop(map);
+        if let Some((ds, dl)) = take_deferred_covering(va as usize) {
+            DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            wrap(ds, dl);
+        }
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        place = find(&map, va as usize);
+    }
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
             Some(span) => {
                 is_single = false;
                 Some(span)
+            }
+            None if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 => {
+                let next_va = (va as usize).saturating_add(p.left);
+                drop(map);
+                if let Some((ds, dl)) = take_deferred_covering(next_va) {
+                    DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+                    wrap(ds, dl);
+                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                    match span(&map, va as usize, len as usize) {
+                        Some(span) => {
+                            is_single = false;
+                            Some(span)
+                        }
+                        None => {
+                            CROSSINGS.fetch_add(1, Ordering::Relaxed);
+                            note_miss();
+                            find(&map, va as usize)
+                        }
+                    }
+                } else {
+                    CROSSINGS.fetch_add(1, Ordering::Relaxed);
+                    note_miss();
+                    place
+                }
             }
             None => {
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
@@ -1747,6 +1847,10 @@ fn finish_removed(removed: Removed) {
 pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
+    }
+    if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+        let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        remove_deferred_in(&mut d, at, len);
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());

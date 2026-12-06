@@ -228,7 +228,9 @@ pub extern "system" fn XMemVirtualAlloc(
         gdk_gpu::metal_physical_reserved(at as usize, size);
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
-        gdk_gpu::title_memory_committed(at as usize, size);
+        // XMem flags bit 0..1: 1 = CPU-only, 3 = graphics; console protect 0x0800 = PAGE_GRAPHICS_NOACCESS.
+        let gpu_accessible = (flags & 3) != 1 && (asked & 0x7_F800) != 0x0800;
+        gdk_gpu::title_memory_committed_with(at as usize, size, gpu_accessible);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
