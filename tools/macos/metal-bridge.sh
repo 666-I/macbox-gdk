@@ -3787,6 +3787,62 @@ static float as_float(u64 bits)
     return f;
 }
 
+// Clamp a float clear channel to the target integer pixel format's exact
+// bounds in double precision (D3D12 ClearRenderTargetView saturation).
+// Under x86_64 Rosetta, Apple's Metal driver converts double MTLClearColor
+// channels to integer formats via unchecked x86 float-to-int conversion,
+// turning +inf or >= 2^32 into 0x00000000 on R32Uint (breaking 0xFFFFFFFF
+// depth sentinels) and 0x80000000 on R32Sint.
+static double clamp_int_clear(MTLPixelFormat fmt, int ch, float v)
+{
+    double d = (double)v;
+    double lo, hi;
+    switch (fmt) {
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatRG8Uint:
+    case MTLPixelFormatRGBA8Uint:
+        lo = 0.0; hi = 255.0; break;
+    case MTLPixelFormatR8Sint:
+    case MTLPixelFormatRG8Sint:
+    case MTLPixelFormatRGBA8Sint:
+        lo = -128.0; hi = 127.0; break;
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatRG16Uint:
+    case MTLPixelFormatRGBA16Uint:
+        lo = 0.0; hi = 65535.0; break;
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatRG16Sint:
+    case MTLPixelFormatRGBA16Sint:
+        lo = -32768.0; hi = 32767.0; break;
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRGBA32Uint:
+        lo = 0.0; hi = (double)UINT32_MAX; break;
+    case MTLPixelFormatR32Sint:
+    case MTLPixelFormatRG32Sint:
+    case MTLPixelFormatRGBA32Sint:
+        lo = (double)INT32_MIN; hi = (double)INT32_MAX; break;
+    case MTLPixelFormatRGB10A2Uint:
+        lo = 0.0; hi = (ch == 3) ? 3.0 : 1023.0; break;
+    default:
+        return d;
+    }
+    if (isnan(d)) return 0.0;
+    if (d <= lo) return lo;
+    if (d >= hi) return hi;
+    return trunc(d);
+}
+
+static MTLClearColor make_clear_color(MTLPixelFormat fmt, u64 w0, u64 w1)
+{
+    return MTLClearColorMake(
+        clamp_int_clear(fmt, 0, as_float(w0)),
+        clamp_int_clear(fmt, 1, as_float(w0 >> 32)),
+        clamp_int_clear(fmt, 2, as_float(w1)),
+        clamp_int_clear(fmt, 3, as_float(w1 >> 32))
+    );
+}
+
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
@@ -4625,7 +4681,7 @@ static NTSTATUS submit(void *p)
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
-                    d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
+                    d.clearColor = make_clear_color(ct.pixelFormat, c[3], c[4]);
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
