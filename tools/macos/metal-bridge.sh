@@ -2395,7 +2395,11 @@ static int fast_ir_mode(void)
     static int mode = -1;
     if (mode < 0) {
         const char *v = getenv("MACBOX_METAL_FAST_IR");
-        mode = (v && v[0]) ? atoi(v) : 1;
+        if (v && (!strcmp(v, "nan") || !strcmp(v, "safe"))) {
+            mode = 3;
+        } else {
+            mode = (v && v[0]) ? atoi(v) : 3;
+        }
     }
     return mode;
 }
@@ -2412,8 +2416,15 @@ static uint64_t ir_compat_flags(void)
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32;
     if (family < 1008) flags |= 0x100;
-    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
-    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    if (fast == 3) {
+        // NaN-safe fast IR: drop redundant bounds checks (bit 1) and loop yield
+        // while keeping sample-NaN-to-zero (bit 32) so HDR lighting/bloom never
+        // propagates NaNs on Apple 8/9 GPUs.
+        flags &= ~(uint64_t)1;
+    } else if (fast >= 1) {
+        flags &= ~(uint64_t)(1 | 32);
+    }
+    if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
     return flags;
 }
 
@@ -2429,8 +2440,8 @@ static void configure(IRCompiler *compiler)
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast >= 2 ? 0 : 1);
-    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast >= 2 ? 0 : 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
+    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast == 2 ? 0 : 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
@@ -4347,9 +4358,9 @@ static NTSTATUS submit(void *p)
                 break;
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
-                // Keep small 4-byte-aligned non-overlapping buffer copies inside an active
-                // compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
-                if (compute && o[4] > 0 && o[4] <= 65536 && ((o[1] | o[3] | o[4]) & 3) == 0
+                // Keep small/medium 4-byte-aligned non-overlapping buffer copies inside an
+                // active compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
+                if (compute && o[4] > 0 && o[4] <= 262144 && ((o[1] | o[3] | o[4]) & 3) == 0
                     && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
                     id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
                     if (cp) {
@@ -4362,8 +4373,8 @@ static NTSTATUS submit(void *p)
                         [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
                         [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
                         [compute setBytes:&nw length:sizeof(nw) atIndex:2];
-                        [compute dispatchThreadgroups:MTLSizeMake((nw + 63) / 64, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [compute dispatchThreadgroups:MTLSizeMake((nw + 255) / 256, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
                         compute_dirty &= ~1;
@@ -4377,8 +4388,8 @@ static NTSTATUS submit(void *p)
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
-                // Keep small 4-byte-aligned buffer fills inside an active compute encoder.
-                if (compute && o[2] > 0 && o[2] <= 65536 && ((o[1] | o[2]) & 3) == 0) {
+                // Keep small/medium 4-byte-aligned buffer fills inside an active compute encoder.
+                if (compute && o[2] > 0 && o[2] <= 262144 && ((o[1] | o[2]) & 3) == 0) {
                     id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
                     if (fp) {
                         if (compute_dirty & 1) {
@@ -4390,8 +4401,8 @@ static NTSTATUS submit(void *p)
                         [compute setComputePipelineState:fp];
                         [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
                         [compute setBytes:args length:sizeof(args) atIndex:1];
-                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 63) / 64, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 255) / 256, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
                         compute_dirty &= ~1;

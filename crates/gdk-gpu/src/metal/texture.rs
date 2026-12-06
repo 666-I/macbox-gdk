@@ -1366,12 +1366,19 @@ pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>>
 /// finer view is requested.
 pub(crate) fn texture_for_srv(resource: This, dxgi: u32, min_mip: u32) -> Option<Arc<MetalTexture>> {
     let (memory, mut desc) = crate::resource::texture_memory(resource)?;
-    let own = texture_of(memory as usize, &desc, min_mip)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
-    if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
-        return Some(own);
+    if dxgi != 0 && wanted != mtl::INVALID {
+        let base_raw = pixel(&desc);
+        let base_fmt = if base_raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1 {
+            mtl::R32_UINT
+        } else {
+            base_raw
+        };
+        if !format::view_compatible(base_fmt, wanted) {
+            desc.format = dxgi;
+            return texture_of(memory as usize, &desc, min_mip);
+        }
     }
-    desc.format = dxgi;
     texture_of(memory as usize, &desc, min_mip)
 }
 
