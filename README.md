@@ -25,44 +25,103 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### 2. Run a title (recommended optimized Metal baseline)
 
-Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` directly. `run.sh` applies the verified Apple Silicon Metal defaults (3-tier residency sets, `ComputeWave` per-resource barrier planning, paced texture eviction, clear-pass merging, `zlib-rs` DirectStorage worker reuse, MetalFX temporal upscaling, wave64-to-SIMD32 compute compatibility, and POSIX-to-Wine path conversion).
+Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` directly. `run.sh` automatically sets the verified Apple Silicon Metal defaults and converts POSIX paths to Wine `Z:\...` paths.
 
 ```bash
 MACBOX_GPU=metal \
 MACBOX_METAL_RETINA=0 \
 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 \
+MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 ```
 
-> **Tip — Pre-warming shaders:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). To avoid first-run shader compile stutters, you can pre-translate and pre-compile all created pipelines into your local SSD caches beforehand:
+> **Tip — Local SSD & pre-warming:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree) and on a **local SSD** rather than a network share (streaming titles rely heavily on random DirectStorage IOPS). To avoid first-run shader compile stutters, you can pre-warm pipelines into your local cache beforehand:
 > ```bash
 > tools/macos/prewarm.sh /path/to/your/title/executable.exe
 > ```
 > (Add `MACBOX_KEYS='30:Enter:0.6'` if the title waits on a title screen.)
 
-### 3. Optional overrides
+---
 
-Prefix the launch command above with any of these switches:
+## Launch Arguments & Environment Variables
+
+### CLI Arguments (`tools/macos/run.sh <subcommand> ...`)
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `run --execute <exe>` | — | Load and execute a PE32+ title executable. |
+| `--console series-x` | **default** | Report an Xbox Series X profile (52 CUs, ~13.5 GiB title RAM budget, higher quality/internal resolution). Best stability for heavy titles on 24 GiB+ Macs. |
+| `--console series-s` | off | Report an Xbox Series S profile (20 CUs, ~7.6 GiB title RAM budget, lighter GPU load & lower memory footprint). Recommended on 16 GiB Macs or when GPU-bound, though some heavy titles may run tighter on internal pools. |
+| `inspect <exe>` | — | Inspect PE headers, imports, and metadata without executing. |
+| `config` | — | Print resolved runtime configuration and paths. |
+
+### Most Useful Environment Variables (Display, Memory, Upscaling, Storage)
+
+| Variable | Values | Default (`run.sh`) | What it does / Recommendation |
+|---|---|---|---|
+| `MACBOX_GPU` | `metal`, `d3d12` | `metal` | GPU backend. **`metal`** is the native Apple Silicon backend (fastest & most complete); `d3d12` falls back to D3DMetal for A/B debugging. |
+| `MACBOX_WINDOW_MAX` | `WxH` (e.g. `1280x720`, `1920x1080`) | unset | Caps the presentation window size. `1280x720` is a strong balance of clarity and GPU cost. |
+| `MACBOX_METAL_RETINA` | `0`, `1` | `1` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
+| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | **`1`** omits speculative `ShaderWrite` usage on pure render targets so Apple Silicon enables lossless GPU render-target bandwidth compression. Recommended. |
+| `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
+| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
+| `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
+| `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / RAM HUD pill in the top-left corner (`0` hides it). |
+| `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Directory for translated DXIL/shader caches. Keep on a fast local SSD. |
+| `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Directory for Metal IR and sharded `MTLBinaryArchive` pipeline caches. Keep on a fast local SSD. |
+| `MACBOX_DATA_DIR` | path | external runtime dir | Directory for title save data and persistent storage (must be outside this repo). |
+
+### Advanced Performance, Shader & Memory Switches
+
+Most of these are **already set to their optimal values in `tools/macos/run.sh`** — you only need to override them when tuning or troubleshooting:
+
+| Variable | Values | Default (`run.sh`) | What it does |
+|---|---|---|---|
+| `MACBOX_PAIRED_WAVES` | `0`, `1` | `1` | Exact paired wave64-to-SIMD32 compute lowering (pairs console lanes `n` and `n+32` in one 32-lane Apple SIMD group). Fixes wave64 artifacts with zero refused shaders. |
+| `MACBOX_METAL_FAST_IR` | `nan`, `1`, `0` | `nan` | Metal IR converter optimization mode. **`nan`** sanitizes sampled NaNs to zero while keeping hardware bounds checks enabled (recommended). |
+| `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `4` (on Metal) | Pages written on `k` consecutive takes are left unguarded to avoid repeated write-fault overhead. Try **`2`** if dense scenes show high `guard_waits_ms` / write-fault counts. |
+| `MACBOX_FAULT_TRACKING` | `0`, `1` | `1` (macOS 27+), `0` (<27) | Page-guard write tracking for title memory. Auto-disabled below macOS 27 due to a Rosetta AVX fault-resume limitation. |
+| `MACBOX_NMT_PAGES` | `0`, `1` | `1` (Metal + fault tracking) | Enables picture-safe staged-copy page-guarding rules to cut streaming write-fault stutters. |
+| `MACBOX_METAL_SERIAL_COMPUTE` | `direct`, `pipeline`, `0`, `1` | `direct` | Compute encoder barrier mode: `direct` (concurrent + implicit barrier on direct compute pipeline switches), `pipeline` (also on indirect switches), `0` (explicit barriers only — fastest, experimental), `1` (strict serial — slowest, debugging). |
+| `MACBOX_METAL_WAVE_PLAN` | `0`, `1` | `1` | Per-resource `ComputeWave` barrier planner that narrows and elides redundant compute barriers. |
+| `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipelines TBDR render passes on Apple Silicon. |
+| `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merges consecutive compatible render passes to cut Metal encoder overhead. |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2` | `1` | Dispatches single-record uncounted indirect compute directly without GPU clamp/fence splits. |
+| `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Number of async DirectStorage I/O & decompression worker threads. |
+| `MACBOX_DSTORAGE_ORDER` | `0`, `1` | `1` | Preserves enqueue order for held DirectStorage reads into physical pages. |
+| `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Honors DirectStorage queues created with auto-submit disabled. |
+| `MACBOX_TEXTURE_BACK` | `0`, `1` | `1` | GPU-to-CPU tiled texture copy-back for titles that read back GPU-written textures. |
+| `MACBOX_SHADER_CLEAN` / `MACBOX_FAST_MATH` / `MACBOX_FAST_FLUSH` / `MACBOX_F16_HOST` | `0`, `1` | `1` | Shader IR cleanup, fast-math, flush-to-zero, and native FP16 lowering optimizations. |
+
+### Debugging & Profiling Switches
+
+| Variable | Values | Default | What it does |
+|---|---|---|---|
+| `MACBOX_LOG` | `error`, `warn`, `info`, `debug` | `warn` | Rust tracing log verbosity. |
+| `MACBOX_METAL_STATS` | `0`, `1`, `2` | `0` | `1`: prints per-frame Metal command/barrier/CPU/memory breakdowns every 5 s. **`2`**: also enables Apple Silicon hardware GPU pass timestamps (`gpu_ms/frame` and `gpu_hot/frame`). |
+| `MACBOX_KEYS` | `'sec:Key:hold,...'` | unset | Scripted keypresses for automated pre-warming / testing (e.g. `MACBOX_KEYS='30:Enter:0.6'`). |
+
+### Recommended Presets
 
 ```bash
-# Store shader/pipeline caches and save data in custom directories (e.g. external SSD)
-MACBOX_CACHE_DIR=/path/to/cache \
-MACBOX_DATA_DIR=/path/to/saves \
-MACBOX_METAL_CACHE=/path/to/metal-cache \
-  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
+# 16–24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_HOT_OPEN=2 \
+  tools/macos/run.sh run --execute /path/to/title.exe
 
-# Optional MetalFX Frame Generation (experimental, doubles perceived FPS on macOS 15+)
-MACBOX_METALFX_FG=1
+# 32 GiB+ Apple Silicon Mac (higher visual fidelity)
+MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
+  tools/macos/run.sh run --execute /path/to/title.exe
 
-# Common tuning / debug switches
-MACBOX_METAL_FPS_OVERLAY=0               # hide the FPS overlay
-MACBOX_WINDOW_MAX=1280x720               # cap window size (raise for sharper output)
-MACBOX_FIDELITYFX_METALFX=spatial        # temporal (default), spatial, or bilinear
-MACBOX_LOG=info MACBOX_METAL_STATS=2     # print per-frame GPU/CPU/memory/HUD stats
+# Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
+MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \
+MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_WINDOW_MAX=1280x720 \
+  tools/macos/run.sh run --execute /path/to/title.exe
 ```
 
-Add `--console series-x` after the executable path to report Series X instead of the default Series S profile (Series S is recommended for lower memory and GPU load). See [docs/macos.md](docs/macos.md) for the full list of switches and keyboard/controller mappings.
+See [docs/macos.md](docs/macos.md) for keyboard/controller mappings and deeper backend details.
 
 ## Testing
 
@@ -75,6 +134,14 @@ tools/macos/test-metal.sh     # 83 synthetic Metal GPU tests under Wine
 ## Changelog
 
 ### 2026-12-06
+- `2b1c40c` — Propagated indirect compute write masks (`indirect_with_flags`) and refined `RootType::ResourceHeap` barrier tracking via `host.heap_writes` (`83/83` Metal tests).
+- `6cb37af` — Refcounted and evicted unused typed buffer views (`Arc<TypedView>` + `evict_unused_typed`), eliminating unbounded `Malloc Tiny` (`MTLTexture` buffer view) growth over long sessions (`83/83` Metal tests).
+- `8b0bbd2` — Saturated integer `MTLClearColor` channels in double precision, fixing x86_64 Rosetta `+inf -> 0` overflow on `R32Uint`/`R32Sint`/`R16Uint`/`R8Uint` render-target clears (`83/83` Metal tests).
+- `9f6283e` — Lazily built `rectangle_gs` variants for no-input-layout `TRIANGLE` PSOs drawn as `RECTANGLE_LIST`, eliminating dropped indirect rectangle draws (`83/83` Metal tests).
+- `5cdc696` — Stopped waterfall `per_lane_scalar` taint from propagating through `EXEC` and lane masks in paired wave64 mode (`refused=0` across all compute pipelines).
+- `1e13414` — Used a constant `1.0` `R16Float` exposure texture for MetalFX temporal scaling to prevent `+Inf` HDR blackouts.
+- `dcef1a6` — Added native macOS `GCController` gamepad bridge (DualShock 4, DualSense, Xbox) and kept hardware IR bounds checks in `MACBOX_METAL_FAST_IR=nan`.
+- `5bc9f7e` / `976a74e` / `f4f1de4` — Added paired wave64-to-SIMD32 compute lowering (`MACBOX_PAIRED_WAVES=1`) with mask-op SCC phis, uniform joins, general f64 wave sums, and non-64-multiple groups.
 - `f12ab26` — Reused thread-local `zlib-rs` deflate decoders per DirectStorage worker and merged consecutive single-slice clear-only Metal render passes (`83/83` Metal tests).
 - `c6b97b8` — Native Metal optimization baseline: queue-attached 3-tier `MTLResidencySet`, `ComputeWave` per-resource compute barrier planner, render pass merging across barriers, paced texture detach (`PENDING_DETACH`) with tighter unified-memory eviction, and default-off read/write marks on Metal (`83/83` Metal tests).
 
