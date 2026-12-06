@@ -3143,6 +3143,12 @@ static const char *CLEAR_UAV_SOURCE =
     "kernel void clear_buf_u32(device uint *dst [[buffer(0)]], constant ClearUavArgs &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
     "    if (id < a.w) { uint ch = max(a.channels, 1u); dst[id] = a.v[id % ch]; }\n"
     "}\n"
+    "kernel void inline_copy_u32(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint &n [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < n) dst[id] = src[id];\n"
+    "}\n"
+    "kernel void inline_fill_u32(device uint *dst [[buffer(0)]], constant uint2 &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < a.x) dst[id] = a.y;\n"
+    "}\n"
     "kernel void clear_tex2d_f(texture2d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h) d.write(as_type<float4>(a.v), uint2(a.x0 + p.x, a.y0 + p.y));\n"
     "}\n"
@@ -3381,25 +3387,26 @@ struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, 
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
-    static id<MTLComputePipelineState> made[11];
+    static id<MTLComputePipelineState> made[13];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:nil error:&e];
-        static NSString *names[11] = {
+        static NSString *names[13] = {
             @"clear_buf_u32",
             @"clear_tex2d_f", @"clear_tex2d_u", @"clear_tex2d_i",
             @"clear_tex2da_f", @"clear_tex2da_u", @"clear_tex2da_i",
             @"clear_tex3d_f", @"clear_tex3d_u", @"clear_tex3d_i",
-            @"scale_tex3d_f"
+            @"scale_tex3d_f",
+            @"inline_copy_u32", @"inline_fill_u32"
         };
-        for (int i = 0; i < 11; i++) {
+        for (int i = 0; i < 13; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "macbox_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return mode < 11 ? made[mode] : nil;
+    return mode < 13 ? made[mode] : nil;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -4170,12 +4177,56 @@ static NTSTATUS submit(void *p)
                 break;
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
+                // Keep small 4-byte-aligned non-overlapping buffer copies inside an active
+                // compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
+                if (compute && o[4] > 0 && o[4] <= 65536 && ((o[1] | o[3] | o[4]) & 3) == 0
+                    && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
+                    id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
+                    if (cp) {
+                        if (compute_dirty & 1) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
+                        }
+                        uint32_t nw = (uint32_t)(o[4] >> 2);
+                        [compute setComputePipelineState:cp];
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
+                        [compute setBytes:&nw length:sizeof(nw) atIndex:2];
+                        [compute dispatchThreadgroups:MTLSizeMake((nw + 63) / 64, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty |= 1;
+                        compute_wrote_since_enc = 1;
+                        break;
+                    }
+                }
                 BLIT
                 GPROF_TAG(2);
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
+                // Keep small 4-byte-aligned buffer fills inside an active compute encoder.
+                if (compute && o[2] > 0 && o[2] <= 65536 && ((o[1] | o[2]) & 3) == 0) {
+                    id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
+                    if (fp) {
+                        if (compute_dirty & 1) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
+                        }
+                        uint32_t b = (uint32_t)(o[3] & 0xffu);
+                        uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
+                        [compute setComputePipelineState:fp];
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBytes:args length:sizeof(args) atIndex:1];
+                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 63) / 64, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty |= 1;
+                        compute_wrote_since_enc = 1;
+                        break;
+                    }
+                }
                 BLIT
                 GPROF_TAG(2);
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];

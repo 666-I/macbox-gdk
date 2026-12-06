@@ -363,11 +363,23 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
 }
 
+/// `MACBOX_PREWARM_ALL=1`: queue every created pipeline for background
+/// translation and Metal binary-archive compilation at creation time (used by
+/// `tools/macos/prewarm.sh` to populate the on-disk caches before playing).
+fn prewarm_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_PREWARM_ALL").is_ok_and(|v| v == "1"))
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// or whenever `MACBOX_PREWARM_ALL=1` is set.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none()
+        && !p.shaders.is_empty()
+        && (prewarm_all() || super::library::wanted_early(&p.key))
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
     }

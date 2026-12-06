@@ -35,7 +35,11 @@ MACBOX_WINDOW_MAX=1280x720 \
   tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 ```
 
-> **Tip — Shader warm-up:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The **first run** translates shaders and builds the on-disk DXIL + Metal binary archive caches; frame rate and pacing stabilize on the **second (warm) launch**.
+> **Tip — Pre-warming shaders:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). To avoid first-run shader compile stutters, you can pre-translate and pre-compile all created pipelines into your local SSD caches beforehand:
+> ```bash
+> tools/macos/prewarm.sh /path/to/your/title/executable.exe
+> ```
+> (Add `MACBOX_KEYS='30:Enter:0.6'` if the title waits on a title screen.)
 
 ### 3. Optional overrides
 
