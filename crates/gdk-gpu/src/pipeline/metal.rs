@@ -64,22 +64,37 @@ impl ComputeAccess {
         unbounded_tex_write: true,
     };
 
-    fn from_used(used: &[gdk_shader::UsedResource]) -> Self {
+    fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
+        let used = &t.used;
         if used.is_empty() {
             return Self::CONSERVATIVE;
         }
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
-            unbounded_buf_read: false,
-            unbounded_buf_write: false,
+            unbounded_buf_read: t.host.memory,
+            unbounded_buf_write: t.host.memory_writes,
             unbounded_tex_read: false,
             unbounded_tex_write: false,
         };
+        if t.host.memory {
+            out.read_mask |= 1;
+        }
+        if t.host.memory_writes {
+            out.uav_write_mask |= 1;
+        }
         for u in used {
             if u.root == RootType::ResourceHeap {
-                return Self::CONSERVATIVE;
+                out.read_mask |= 3;
+                out.unbounded_buf_read = true;
+                out.unbounded_tex_read = true;
+                if t.host.heap_writes {
+                    out.uav_write_mask |= 3;
+                    out.unbounded_buf_write = true;
+                    out.unbounded_tex_write = true;
+                }
+                continue;
             }
             if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
                 continue;
@@ -456,7 +471,7 @@ impl MetalPipeline {
             };
             let compute_access = cs
                 .translated()
-                .map_or(ComputeAccess::CONSERVATIVE, |t| ComputeAccess::from_used(&t.used));
+                .map_or(ComputeAccess::CONSERVATIVE, |t| ComputeAccess::from_translated(&t));
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             return match m.compute_pipeline(&c) {
                 Ok(p) => Some(count_made(0, MetalPipeline {

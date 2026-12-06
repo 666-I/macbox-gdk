@@ -1091,10 +1091,11 @@ impl Recording {
                 match u.root {
                     RootType::ResourceHeap => {
                         acc.unk_buf_r = true;
-                        acc.unk_buf_w = true;
                         acc.unk_tex_r = true;
-                        acc.unk_tex_w = true;
-                        break;
+                        if translated.host.heap_writes {
+                            acc.unk_buf_w = true;
+                            acc.unk_tex_w = true;
+                        }
                     }
                     RootType::Descriptor => {
                         let va = match self.roots[1].get(usize::from(u.slot)) {
@@ -3427,9 +3428,9 @@ impl Recording {
                 ind_bufs[1] = (cva, 4);
                 n_ind = 2;
             }
-            let _ = self.prepare_compute_dispatch(p, &ind_bufs[..n_ind]);
+            let hflags = self.prepare_compute_dispatch(p, &ind_bufs[..n_ind]);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
-            self.current.stream.indirect(what, at, stride, max, counted, widest);
+            self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             self.arg_buf = arguments;

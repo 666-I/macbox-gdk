@@ -369,6 +369,19 @@ impl Stream {
         count: Option<(Handle, u64)>,
         widest: u32,
     ) {
+        self.indirect_with_flags(what, at, stride, records, count, widest, 0);
+    }
+
+    pub(crate) fn indirect_with_flags(
+        &mut self,
+        what: Indirect<'_>,
+        at: (Handle, u64),
+        stride: u32,
+        records: u32,
+        count: Option<(Handle, u64)>,
+        widest: u32,
+        header_flags: u64,
+    ) {
         let (kind, rest) = match what {
             Indirect::Draw { primitive } => (0, [primitive, 0, 0, 0, 0, 0, 0, 0]),
             Indirect::Indexed { primitive, wide, index } => (1, [primitive, u64::from(wide), index.0, index.1, 0, 0, 0, 0]),
@@ -403,7 +416,9 @@ impl Stream {
             rest[6],
             rest[7],
         ];
+        let head_idx = self.words.len();
         self.push(Kind::Indirect, &words);
+        self.words[head_idx] |= header_flags;
     }
 
     /// Binds vertex buffers for a pipeline with an input layout: per title

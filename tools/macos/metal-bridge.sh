@@ -4194,8 +4194,15 @@ static NTSTATUS submit(void *p)
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
                         st_icc += 1;
-                        compute_dirty = 3;
-                        compute_wrote_since_enc = 1;
+                        if (header & K_DISPATCH_HAS_WRITE_MASK) {
+                            int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
+                                      | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                            compute_dirty |= wmask;
+                            if (wmask) compute_wrote_since_enc = 1;
+                        } else {
+                            compute_dirty = 3;
+                            compute_wrote_since_enc = 1;
+                        }
                         break;
                     }
                     if (clamped_at && clamped_at[k]) {
@@ -4302,8 +4309,15 @@ static NTSTATUS submit(void *p)
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
                     st_icc += records;
-                    compute_dirty = 3;
-                    compute_wrote_since_enc = 1;
+                    if (header & K_DISPATCH_HAS_WRITE_MASK) {
+                        int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
+                                  | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                        compute_dirty |= wmask;
+                        if (wmask) compute_wrote_since_enc = 1;
+                    } else {
+                        compute_dirty = 3;
+                        compute_wrote_since_enc = 1;
+                    }
                     break;
                 }
                 if (!render) { ok = 0; break; }
