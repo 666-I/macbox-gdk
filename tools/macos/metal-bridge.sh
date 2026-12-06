@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1027,6 +1027,172 @@ static CGSize fit_layer(void)
     return size;
 }
 
+// Native AppKit relative mouse-look capture (`MACBOX_MOUSE_PAD`, on unless 0):
+// clicking inside the game window hides the cursor and disassociates cursor
+// position so `event.deltaX/deltaY` deliver true sub-pixel relative motion
+// without screen-edge clamping; Esc, F8, or losing window focus releases it.
+static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
+static double mouse_dx, mouse_dy, mouse_scroll_y;
+static uint32_t mouse_held, mouse_pressed;
+static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
+static __weak NSWindow *mouse_window;
+
+static int mouse_pad_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MACBOX_MOUSE_PAD");
+        on = !(v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false")));
+    }
+    return on;
+}
+
+static void set_mouse_captured_main(int on)
+{
+    if (on && !mouse_captured) {
+        mouse_captured = 1;
+        CGAssociateMouseAndMouseCursorPosition(false);
+        if (!mouse_cursor_hidden) {
+            [NSCursor hide];
+            mouse_cursor_hidden = 1;
+        }
+    } else if (!on && mouse_captured) {
+        mouse_captured = 0;
+        CGAssociateMouseAndMouseCursorPosition(true);
+        if (mouse_cursor_hidden) {
+            [NSCursor unhide];
+            mouse_cursor_hidden = 0;
+        }
+        os_unfair_lock_lock(&mouse_lock);
+        mouse_dx = 0.0;
+        mouse_dy = 0.0;
+        mouse_scroll_y = 0.0;
+        mouse_held = 0;
+        mouse_pressed = 0;
+        os_unfair_lock_unlock(&mouse_lock);
+    }
+}
+
+static void install_mouse_monitor_main(void)
+{
+    if (mouse_monitor_installed) return;
+    mouse_monitor_installed = 1;
+    NSView *view = (__bridge NSView *)metal_view;
+    NSWindow *win = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    mouse_window = win;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    set_mouse_captured_main(0);
+                }];
+    if (win) {
+        [nc addObserverForName:NSWindowDidResignKeyNotification
+                        object:win
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        set_mouse_captured_main(0);
+                    }];
+    }
+    NSEventMask mask = NSEventMaskMouseMoved
+        | NSEventMaskLeftMouseDragged
+        | NSEventMaskRightMouseDragged
+        | NSEventMaskOtherMouseDragged
+        | NSEventMaskLeftMouseDown
+        | NSEventMaskLeftMouseUp
+        | NSEventMaskRightMouseDown
+        | NSEventMaskRightMouseUp
+        | NSEventMaskScrollWheel
+        | NSEventMaskKeyDown;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        if (!mouse_pad_enabled()) return event;
+        NSWindow *gw = mouse_window;
+        if (!gw && metal_view) {
+            NSView *v = (__bridge NSView *)metal_view;
+            if ([v isKindOfClass:[NSView class]]) {
+                gw = v.window;
+                mouse_window = gw;
+            }
+        }
+        NSEventType type = event.type;
+        if (type == NSEventTypeKeyDown) {
+            unsigned short kc = event.keyCode;
+            if (kc == 53) { // Escape releases capture
+                if (mouse_captured) set_mouse_captured_main(0);
+            } else if (kc == 100) { // F8 toggles capture
+                if (mouse_captured) {
+                    set_mouse_captured_main(0);
+                } else if (gw && gw.isKeyWindow && NSApp.isActive) {
+                    set_mouse_captured_main(1);
+                }
+            }
+            return event;
+        }
+        if (type == NSEventTypeLeftMouseUp) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_held &= ~1u;
+            os_unfair_lock_unlock(&mouse_lock);
+            return event;
+        }
+        if (type == NSEventTypeRightMouseUp) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_held &= ~2u;
+            os_unfair_lock_unlock(&mouse_lock);
+            return event;
+        }
+        if (type == NSEventTypeLeftMouseDown) {
+            if (mouse_captured) {
+                os_unfair_lock_lock(&mouse_lock);
+                mouse_held |= 1u;
+                mouse_pressed |= 1u;
+                os_unfair_lock_unlock(&mouse_lock);
+            } else if (gw && event.window == gw && gw.isKeyWindow && NSApp.isActive) {
+                NSView *cv = gw.contentView;
+                NSPoint pt = cv ? [cv convertPoint:event.locationInWindow fromView:nil] : NSZeroPoint;
+                if (cv && NSPointInRect(pt, cv.bounds)) {
+                    set_mouse_captured_main(1);
+                }
+            }
+            return event;
+        }
+        if (type == NSEventTypeRightMouseDown) {
+            if (mouse_captured) {
+                os_unfair_lock_lock(&mouse_lock);
+                mouse_held |= 2u;
+                mouse_pressed |= 2u;
+                os_unfair_lock_unlock(&mouse_lock);
+            }
+            return event;
+        }
+        if (!mouse_captured) return event;
+        if (gw && (!gw.isKeyWindow || !NSApp.isActive)) {
+            set_mouse_captured_main(0);
+            return event;
+        }
+        if (type == NSEventTypeScrollWheel) {
+            if (event.momentumPhase == NSEventPhaseNone) {
+                double sy = event.scrollingDeltaY;
+                if (isfinite(sy) && sy != 0.0) {
+                    os_unfair_lock_lock(&mouse_lock);
+                    mouse_scroll_y += sy;
+                    os_unfair_lock_unlock(&mouse_lock);
+                }
+            }
+            return event;
+        }
+        double dx = event.deltaX;
+        double dy = event.deltaY;
+        if (isfinite(dx) && isfinite(dy) && (dx != 0.0 || dy != 0.0)) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_dx += dx;
+            mouse_dy += dy;
+            os_unfair_lock_unlock(&mouse_lock);
+        }
+        return event;
+    }];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -1058,6 +1224,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                install_mouse_monitor_main();
             });
             app_nap_suppress(0);
         }
@@ -6263,6 +6430,27 @@ static NTSTATUS archive_stats(void *p)
     return 0;
 }
 
+// 18: polls accumulated native AppKit relative mouse motion, scroll wheel,
+// and latched mouse buttons (LMB=bit0, RMB=bit1).
+struct poll_mouse_args { double dx, dy, scroll_y; u64 buttons, captured, ok; };
+static NTSTATUS poll_mouse(void *p)
+{
+    struct poll_mouse_args *a = p;
+    os_unfair_lock_lock(&mouse_lock);
+    a->dx = mouse_dx;
+    a->dy = mouse_dy;
+    a->scroll_y = mouse_scroll_y;
+    a->buttons = (u64)(mouse_held | mouse_pressed);
+    a->captured = (u64)mouse_captured;
+    mouse_dx = 0.0;
+    mouse_dy = 0.0;
+    mouse_scroll_y = 0.0;
+    mouse_pressed = 0;
+    os_unfair_lock_unlock(&mouse_lock);
+    a->ok = mouse_monitor_installed ? 1 : 0;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6282,6 +6470,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    poll_mouse,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

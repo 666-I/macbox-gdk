@@ -85,11 +85,13 @@ const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
 /// lists it under Controls.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
+/// Sticks: W/A/S/D left, I/J/K/L (or mouse) right; triggers Z/RMB and C/LMB.
+const FALLBACK_BUTTONS: [(u8, u32); 16] = [
+    (0x09, MENU), // Tab
+    (b'V', VIEW),
     (0x0D, A),    // Enter
+    (0x20, A),    // Space
+    (0x1B, B),    // Esc
     (0x08, B),    // Backspace
     (b'X', X),
     (b'Y', Y),
@@ -147,20 +149,35 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-/// Pixels of mouse movement per poll tick (8 ms) that map to full right-stick
-/// deflection at `MACBOX_MOUSE_SENS=1.0`.
+/// Default right-stick deflection per unit of mouse delta (`MACBOX_MOUSE_SENS`;
+/// `0.025` = 40 px per poll tick for full deflection).
 #[cfg(any(windows, test))]
-const MOUSE_FULL_PX: f32 = 20.0;
+const DEFAULT_MOUSE_SENS: f64 = 0.025;
 
-/// Converts screen-space mouse delta `(dx, dy)` into right-stick axes `[-1, 1]`
+/// Converts relative mouse delta `(dx, dy)` into right-stick axes `[-1, 1]`
 /// (mouse up = negative `dy` = positive `right_y`, matching `I - K`).
 #[cfg(any(windows, test))]
-fn mouse_stick(dx: i32, dy: i32, sens: f32) -> (f32, f32) {
-    let scale = sens / MOUSE_FULL_PX;
+fn mouse_stick(dx: f64, dy: f64, sens: f64) -> (f32, f32) {
     (
-        (dx as f32 * scale).clamp(-1.0, 1.0),
-        (-(dy as f32) * scale).clamp(-1.0, 1.0),
+        (dx * sens).clamp(-1.0, 1.0) as f32,
+        (-dy * sens).clamp(-1.0, 1.0) as f32,
     )
+}
+
+/// Maps vertical scroll wheel deltas to `LEFT_SHOULDER` (up) / `RIGHT_SHOULDER`
+/// (down), inserting a released poll between repeated presses so each scroll
+/// notch registers cleanly.
+#[cfg(any(windows, test))]
+fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32) -> u32 {
+    if scroll_y > 0.0 {
+        *pending |= LEFT_SHOULDER;
+    } else if scroll_y < 0.0 {
+        *pending |= RIGHT_SHOULDER;
+    }
+    let out = *pending & !*last;
+    *pending &= !out;
+    *last = out;
+    out
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -1338,6 +1355,8 @@ mod host {
         locked: bool,
         toggle_held: bool,
         last_pos: Option<(i32, i32)>,
+        wheel: u32,
+        last_wheel: u32,
     }
 
     impl MousePad {
@@ -1349,28 +1368,47 @@ mod host {
                 if on {
                     tracing::info!(
                         sens = Self::sensitivity(),
-                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): move mouse in window for right stick, LMB=RT, RMB=LT, F8 or Middle Click toggles 360 cursor lock"
+                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): click game window to capture cursor for right stick, LMB=RT, RMB=LT, Scroll=LB/RB, Esc or F8 releases"
                     );
                 }
                 on
             })
         }
 
-        fn sensitivity() -> f32 {
-            static SENS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        fn sensitivity() -> f64 {
+            static SENS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
             *SENS.get_or_init(|| {
                 std::env::var("MACBOX_MOUSE_SENS")
                     .ok()
-                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .and_then(|v| v.trim().parse::<f64>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.clamp(0.05, 20.0))
-                    .unwrap_or(1.0)
+                    .map(|v| v.clamp(0.001, 1.0))
+                    .unwrap_or(DEFAULT_MOUSE_SENS)
             })
         }
 
         fn poll(&mut self) -> PadState {
             if !Self::enabled() {
                 return PadState::default();
+            }
+            // Prefer native macOS AppKit relative mouse deltas + click-to-capture
+            // + scroll wheel via the Metal bridge when active.
+            if let Some((dx, dy, scroll_y, buttons, captured)) = gdk_gpu::metal_poll_mouse() {
+                if !captured {
+                    self.wheel = 0;
+                    self.last_wheel = 0;
+                    return PadState::default();
+                }
+                let (right_x, right_y) = mouse_stick(dx, dy, Self::sensitivity());
+                let wheel_btns = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
+                return PadState {
+                    buttons: wheel_btns,
+                    right_trigger: f32::from(u8::from(buttons & 1 != 0)), // LMB -> RT
+                    left_trigger: f32::from(u8::from(buttons & 2 != 0)),  // RMB -> LT
+                    right_x,
+                    right_y,
+                    ..Default::default()
+                };
             }
             let Some(hwnd) = focused_window() else {
                 self.locked = false;
@@ -1444,7 +1482,7 @@ mod host {
                 return PadState::default();
             };
 
-            let (right_x, right_y) = mouse_stick(dx, dy, Self::sensitivity());
+            let (right_x, right_y) = mouse_stick(f64::from(dx), f64::from(dy), Self::sensitivity());
             let right_trigger = if key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
             let left_trigger = if key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
             PadState {
@@ -2318,24 +2356,34 @@ mod tests {
 
     #[test]
     fn mouse_stick_maps_deltas_and_merges_with_keyboard_fallback() {
-        // Right/up delta maps to positive right_x / positive right_y.
-        let (rx, ry) = mouse_stick(10, -10, 1.0);
+        // Right/up delta maps to positive right_x / positive right_y at default 0.025 sensitivity.
+        let (rx, ry) = mouse_stick(20.0, -20.0, DEFAULT_MOUSE_SENS);
         assert!((rx - 0.5).abs() < 1e-6);
         assert!((ry - 0.5).abs() < 1e-6);
 
-        // Large deltas clamp to [-1, 1] and respect sensitivity.
-        let (rx, ry) = mouse_stick(-100, 100, 2.0);
+        // Large deltas clamp to [-1, 1].
+        let (rx, ry) = mouse_stick(-100.0, 100.0, 0.05);
         assert_eq!((rx, ry), (-1.0, -1.0));
 
-        // Merging mouse look + triggers onto keyboard fallback preserves WASD and combines triggers.
-        let kb = fallback(&[key(b'W'), key(b'Z')]);
+        // Scroll wheel pulses LB/RB with a release poll between repeats.
+        let (mut pending, mut last) = (0, 0);
+        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), LEFT_SHOULDER);
+        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), 0);
+        assert_eq!(scroll_pulse(0.0, &mut pending, &mut last), LEFT_SHOULDER);
+        assert_eq!(scroll_pulse(-1.0, &mut pending, &mut last), RIGHT_SHOULDER);
+
+        // Merging mouse look + triggers onto keyboard fallback preserves WASD + Space=A and combines triggers.
+        let kb = fallback(&[key(b'W'), key(0x20), key(b'Z')]);
+        assert_eq!(kb.buttons, A);
         let mouse = PadState {
+            buttons: LEFT_SHOULDER,
             right_trigger: 1.0,
             right_x: 0.4,
             right_y: -0.25,
             ..Default::default()
         };
         let merged = merge_pad(kb, mouse);
+        assert_eq!(merged.buttons, A | LEFT_SHOULDER);
         assert_eq!(merged.left_y, 1.0);
         assert_eq!(merged.left_trigger, 1.0);
         assert_eq!(merged.right_trigger, 1.0);

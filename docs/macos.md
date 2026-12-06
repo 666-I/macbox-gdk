@@ -76,8 +76,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
 | `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_MOUSE_PAD=0\|1` | Map mouse movement in the focused window to the fallback gamepad's right stick (`LMB` = RT, `RMB` = LT, `F8` or Middle Click toggles 360° cursor lock; default `1`) |
-| `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity multiplier (default `1.0`, range `0.05`–`20.0`) |
+| `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
+| `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
@@ -88,9 +88,10 @@ Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers
 
 When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
 - **Left stick:** `W` / `A` / `S` / `D`
-- **Right stick (camera/aim):** Mouse movement inside the game window (press `F8` or Middle Click to toggle 360° cursor lock; `Esc` unlocks), or `I` / `J` / `K` / `L`
+- **Right stick (camera/aim):** Click inside the game window to capture & hide the cursor for native relative mouse-look (`Esc`, `F8`, or losing focus releases), or `I` / `J` / `K` / `L`
 - **Triggers:** `Right Click` / `Z` (LT), `Left Click` / `C` (RT)
-- **Buttons:** `Enter` (A), `Backspace` (B), `X` (X), `Y` (Y), `Q` / `E` (LB / RB), `F` / `H` (LS / RS), `Esc` (Menu), `Tab` (View), Arrow keys (D-pad)
+- **Shoulders:** `Scroll Up` / `Q` (LB), `Scroll Down` / `E` (RB)
+- **Buttons:** `Space` / `Enter` (A), `Esc` / `Backspace` (B), `X` (X), `Y` (Y), `F` / `H` (LS / RS), `Tab` (Menu), `V` (View), Arrow keys (D-pad)
 
 ## Running Tests Under Wine
 

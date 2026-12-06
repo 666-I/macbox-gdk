@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,19 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    PollMouse = 18,
+}
+
+/// Accumulated native AppKit relative mouse input (`poll_mouse`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PollMouseArgs {
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) scroll_y: f64,
+    pub(crate) buttons: u64,
+    pub(crate) captured: u64,
+    pub(crate) ok: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

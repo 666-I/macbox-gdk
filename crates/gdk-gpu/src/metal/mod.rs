@@ -238,6 +238,16 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
+    /// latched button state (`LMB=bit0, RMB=bit1`), returning `None` until the
+    /// Metal window's mouse monitor is installed.
+    pub(crate) fn poll_mouse(&self) -> Option<(f64, f64, f64, u32, bool)> {
+        let mut a = bridge::PollMouseArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::PollMouse, &mut a) };
+        (a.ok != 0).then_some((a.dx, a.dy, a.scroll_y, a.buttons as u32, a.captured != 0))
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
