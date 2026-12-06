@@ -595,6 +595,14 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    let key = if options.paired_waves {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired waves");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -684,6 +692,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        paired_waves: crate::mac_switches::paired_waves(),
     }
 }
 

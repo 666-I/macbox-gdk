@@ -1021,6 +1021,13 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Multi-wave64 compute shaders on a 32-lane host (`host_wave32`): run
+    /// each 64-lane console wave in one 32-thread host SIMD group, with each
+    /// host thread executing console lanes `n` and `n + 32` (`lower::paired`).
+    /// Makes cross-half ballots, lane reads, reductions and intra-wave LDS
+    /// exact with zero threadgroup barriers or shared-memory hand-overs.
+    /// The shader cache keys on it.
+    pub paired_waves: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;

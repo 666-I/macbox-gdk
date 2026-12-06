@@ -28,9 +28,17 @@ impl Lower<'_> {
     /// puts every lane on (the host passes none: a dispatch of groups).
     pub(super) fn launched(&mut self) {
         let p = self.x.p;
+        let threads = if self.paired {
+            match self.x.native.io {
+                StageIo::Cs(cs) => Some(cs.threads),
+                _ => self.s.threads,
+            }
+        } else {
+            self.s.threads
+        };
         let (Some(&(_, exec)), Some(threads)) = (
             p.inputs.iter().find(|i| i.0 == Reg::S(EXEC)),
-            self.s.threads,
+            threads,
         ) else {
             return;
         };
