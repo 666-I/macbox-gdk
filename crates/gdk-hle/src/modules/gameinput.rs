@@ -1506,6 +1506,10 @@ mod host {
         rearm: super::mac::PadRearm,
         /// Virtual-gamepad right stick and triggers from host mouse.
         mouse: MousePad,
+        /// Monotonic packet counters and previous states for native macOS
+        /// `GameController.framework` controllers.
+        native_packet: [u32; PADS],
+        native_last: [Option<PadState>; PADS],
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1529,6 +1533,29 @@ mod host {
             if !*HOST_PADS.get_or_init(|| std::env::var("MACBOX_HOST_PADS").as_deref() != Ok("0")) {
                 return self.rearm.pad(slot, Some(None), now());
             }
+            // Native macOS GameController.framework (DualShock 4, DualSense,
+            // Xbox over Bluetooth or USB) via the Metal bridge.
+            if let Some((buttons, lt, rt, lx, ly, rx, ry)) = gdk_gpu::metal_poll_gamepad(slot) {
+                let dead = |v: f32| if v.abs() < 0.06 { 0.0 } else { v.clamp(-1.0, 1.0) };
+                let pad = PadState {
+                    buttons,
+                    left_trigger: lt.clamp(0.0, 1.0),
+                    right_trigger: rt.clamp(0.0, 1.0),
+                    left_x: dead(lx),
+                    left_y: dead(ly),
+                    right_x: dead(rx),
+                    right_y: dead(ry),
+                };
+                if self.native_last[slot] != Some(pad) {
+                    self.native_packet[slot] = self.native_packet[slot].wrapping_add(1);
+                    self.native_last[slot] = Some(pad);
+                }
+                let packet = self.native_packet[slot];
+                self.empty_until[slot] = None;
+                self.watch.pad(slot, Some((pad, packet)), now());
+                return self.rearm.pad(slot, Some(Some((pad, packet))), now());
+            }
+            self.native_last[slot] = None;
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 self.watch.pad(slot, None, now());
                 return self.rearm.pad(slot, Some(None), now());

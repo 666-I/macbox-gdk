@@ -239,6 +239,13 @@ pub fn metal_poll_mouse() -> Option<(f64, f64, f64, u32, bool)> {
     metal::metal()?.poll_mouse()
 }
 
+/// Polls a native macOS GameController.framework gamepad (DualShock 4,
+/// DualSense, Xbox) at `slot` when running on the Metal backend.
+#[cfg(windows)]
+pub fn metal_poll_gamepad(slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
+    metal::metal()?.poll_gamepad(slot)
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {

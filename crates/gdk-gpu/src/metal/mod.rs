@@ -248,6 +248,26 @@ impl Metal {
         (a.ok != 0).then_some((a.dx, a.dy, a.scroll_y, a.buttons as u32, a.captured != 0))
     }
 
+    /// Polls a native macOS GameController.framework controller (DualShock 4,
+    /// DualSense, Xbox) at `slot`, returning `(buttons, lt, rt, lx, ly, rx, ry)`.
+    pub(crate) fn poll_gamepad(&self, slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
+        let mut a = bridge::PollGamepadArgs {
+            slot: slot as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::PollGamepad, &mut a) };
+        (a.connected != 0).then_some((
+            a.buttons as u32,
+            a.lt as f32,
+            a.rt as f32,
+            a.lx as f32,
+            a.ly as f32,
+            a.rx as f32,
+            a.ry as f32,
+        ))
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {

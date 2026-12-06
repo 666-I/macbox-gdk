@@ -26,7 +26,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
 // gdk-run.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -47,6 +47,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
+#import <GameController/GameController.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -70,7 +71,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 19
+#define ABI 20
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2417,10 +2418,10 @@ static uint64_t ir_compat_flags(void)
     if (family < 1010) flags |= 8 | 32;
     if (family < 1008) flags |= 0x100;
     if (fast == 3) {
-        // NaN-safe fast IR: drop redundant bounds checks (bit 1) and loop yield
-        // while keeping sample-NaN-to-zero (bit 32) so HDR lighting/bloom never
-        // propagates NaNs on Apple 8/9 GPUs.
-        flags &= ~(uint64_t)1;
+        // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
+        // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
+        // so out-of-bounds tile/edge reads never inject garbage/Inf into HDR
+        // bloom or DOF tile classification.
     } else if (fast >= 1) {
         flags &= ~(uint64_t)(1 | 32);
     }
@@ -6462,6 +6463,66 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// Polls native macOS GameController.framework (DualShock 4, DualSense, Xbox)
+// over Bluetooth or USB for slot `a->slot`.
+struct poll_gamepad_args {
+    u64 slot, buttons, connected;
+    double lt, rt, lx, ly, rx, ry;
+};
+static int gc_inited = 0;
+static NTSTATUS poll_gamepad(void *p)
+{
+    struct poll_gamepad_args *a = p;
+    a->connected = 0;
+    a->buttons = 0;
+    a->lt = a->rt = a->lx = a->ly = a->rx = a->ry = 0.0;
+    @autoreleasepool {
+        if (!gc_inited) {
+            gc_inited = 1;
+            if ([GCController respondsToSelector:@selector(setShouldMonitorBackgroundEvents:)]) {
+                GCController.shouldMonitorBackgroundEvents = YES;
+            }
+        }
+        NSArray<GCController *> *list = [GCController controllers];
+        u64 idx = 0;
+        for (GCController *ctrl in list) {
+            GCExtendedGamepad *gp = ctrl.extendedGamepad;
+            if (!gp) continue;
+            if (idx++ != a->slot) continue;
+            u64 b = 0;
+            if (gp.buttonMenu.pressed) b |= 0x1;
+            if (gp.buttonOptions.pressed) b |= 0x2;
+            if ([gp isKindOfClass:[GCDualShockGamepad class]]) {
+                if (((GCDualShockGamepad *)gp).touchpadButton.pressed) b |= 0x2;
+            } else if ([gp isKindOfClass:[GCDualSenseGamepad class]]) {
+                if (((GCDualSenseGamepad *)gp).touchpadButton.pressed) b |= 0x2;
+            }
+            if (gp.buttonA.pressed) b |= 0x4;
+            if (gp.buttonB.pressed) b |= 0x8;
+            if (gp.buttonX.pressed) b |= 0x10;
+            if (gp.buttonY.pressed) b |= 0x20;
+            if (gp.dpad.up.pressed) b |= 0x40;
+            if (gp.dpad.down.pressed) b |= 0x80;
+            if (gp.dpad.left.pressed) b |= 0x100;
+            if (gp.dpad.right.pressed) b |= 0x200;
+            if (gp.leftShoulder.pressed) b |= 0x400;
+            if (gp.rightShoulder.pressed) b |= 0x800;
+            if (gp.leftThumbstickButton.pressed) b |= 0x1000;
+            if (gp.rightThumbstickButton.pressed) b |= 0x2000;
+            a->buttons = b;
+            a->lt = (double)gp.leftTrigger.value;
+            a->rt = (double)gp.rightTrigger.value;
+            a->lx = (double)gp.leftThumbstick.xAxis.value;
+            a->ly = (double)gp.leftThumbstick.yAxis.value;
+            a->rx = (double)gp.rightThumbstick.xAxis.value;
+            a->ry = (double)gp.rightThumbstick.yAxis.value;
+            a->connected = 1;
+            break;
+        }
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6482,6 +6543,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer,
     archive_stats,
     poll_mouse,
+    poll_gamepad,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

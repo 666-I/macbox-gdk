@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 19;
+pub(crate) const ABI: u64 = 20;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,22 @@ pub(crate) enum Call {
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
     PollMouse = 18,
+    PollGamepad = 19,
+}
+
+/// Native macOS GameController.framework reading (`poll_gamepad`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct PollGamepadArgs {
+    pub(crate) slot: u64,
+    pub(crate) buttons: u64,
+    pub(crate) connected: u64,
+    pub(crate) lt: f64,
+    pub(crate) rt: f64,
+    pub(crate) lx: f64,
+    pub(crate) ly: f64,
+    pub(crate) rx: f64,
+    pub(crate) ry: f64,
 }
 
 /// Accumulated native AppKit relative mouse input (`poll_mouse`).
