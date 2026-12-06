@@ -2583,7 +2583,10 @@ static dispatch_semaphore_t compiler_xpc_sem(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *v = getenv("MACBOX_METAL_COMPILER_JOBS");
-        long n = (v && v[0]) ? strtol(v, NULL, 10) : 6;
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        long def_jobs = (ncpu > 4) ? (ncpu - 2) : 4;
+        if (def_jobs > 12) def_jobs = 12;
+        long n = (v && v[0]) ? strtol(v, NULL, 10) : def_jobs;
         if (n < 1) n = 1;
         if (n > 16) n = 16;
         sem = dispatch_semaphore_create(n);

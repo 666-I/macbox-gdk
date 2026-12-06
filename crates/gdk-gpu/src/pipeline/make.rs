@@ -481,8 +481,13 @@ fn queue(p: Arc<Pending>, now: bool) {
             );
             screen::WORKERS
         } else {
-            let max_workers = if crate::metal::on() { 12 } else { 8 };
-            std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
+            // Below-normal background workers yield automatically to gameplay threads,
+            // so on Metal scale up to all free cores (n - 1, capped at 16) for fast async shader compiles.
+            let max_workers = if crate::metal::on() { 16 } else { 8 };
+            std::thread::available_parallelism().map_or(2, |n| {
+                let want = if crate::metal::on() { n.get().saturating_sub(1) } else { n.get() * 2 / 3 };
+                want.clamp(2, max_workers)
+            })
         };
         let name = if p.screen { "gdk-pipelines-screen" } else { "gdk-pipelines" };
         (0..n)
