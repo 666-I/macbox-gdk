@@ -40,9 +40,10 @@ uint clamped(uint at) {
         cost = g.x * g.y * g.z * 64;
         dest.Store3(at, g);
     } else {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches: the console's are one-dimensional, so only x
+        // counts; a title's (x, 0, 0) record is x groups, not none.
         uint3 g = args.Load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(min(g.x, 65535u), 1u, 1u);
         cost = g.x * g.y * g.z * 128;
         dest.Store3(at, g);
     }

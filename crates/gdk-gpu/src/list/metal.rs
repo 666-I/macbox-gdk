@@ -368,6 +368,9 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// True when a barrier that may synchronize indirect argument buffers
+    /// (without `BARRIER_NO_INDIRECT_BIT`) was emitted inside the open pass.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -901,6 +904,16 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Closes an open render pass before an indirect draw if a barrier that
+    /// blocks `K_PASS` indirect-clamp hoisting ran inside the pass, so the
+    /// reopened pass clamps the indirect arguments after the barrier.
+    fn prepare_render_indirect(&mut self) {
+        if self.pass_saw_ind_barrier {
+            self.end_pass();
+        }
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
@@ -1167,6 +1180,9 @@ impl Recording {
     }
 
     fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+        if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
+            self.pass_saw_ind_barrier = true;
+        }
         if !res.is_empty() && res.len() <= 8 {
             let mut handles = [0u64; 8];
             for (i, &(h, _)) in res.iter().enumerate() {
@@ -3419,7 +3435,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             } else {
                 r.flush_compute_wave();
-                r.current.stream.barrier_scoped(flags);
+                r.emit_barrier_with_res(flags, &[]);
             }
         }
         if !syncs.is_empty() {
@@ -3727,6 +3743,7 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             return true;
         }
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)
