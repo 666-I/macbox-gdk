@@ -43,6 +43,51 @@ static TLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 static BLAS_MAP: OnceLock<Mutex<HashMap<u64, Blas>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, Tlas>>> = OnceLock::new();
 
+/// Single 16 MiB ring staging buffer for decoded format 53 indices, format 16
+/// vertices, and TLAS instance descriptors — eliminates per-geometry buffer
+/// allocations and residency-set churn during streaming/load.
+const RT_STAGING_SIZE: usize = 16 << 20;
+struct StagingRing {
+    handle: u64,
+    cpu: *mut u8,
+    cap: usize,
+    head: usize,
+}
+// SAFETY: `cpu` points into a shared Metal buffer valid for the process lifetime,
+// and all accesses are serialized under `RT_STAGING`'s mutex.
+unsafe impl Send for StagingRing {}
+
+static RT_STAGING: OnceLock<Mutex<Option<StagingRing>>> = OnceLock::new();
+
+fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> {
+    let need = (bytes.max(16) + 15) & !15;
+    if need > RT_STAGING_SIZE {
+        return None;
+    }
+    let cell = RT_STAGING.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = match guard.as_mut() {
+        Some(r) => r,
+        None => {
+            let buf = m.new_buffer(RT_STAGING_SIZE)?;
+            guard.insert(StagingRing {
+                handle: buf.handle,
+                cpu: buf.cpu as *mut u8,
+                cap: RT_STAGING_SIZE,
+                head: 0,
+            })
+        }
+    };
+    if ring.head + need > ring.cap {
+        ring.head = 0;
+    }
+    let off = ring.head;
+    ring.head += need;
+    // SAFETY: `off + need <= ring.cap`.
+    let ptr = unsafe { ring.cpu.add(off) };
+    Some((ring.handle, off as u64, ptr))
+}
+
 fn blas_map() -> &'static Mutex<HashMap<u64, Blas>> {
     BLAS_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -302,7 +347,6 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     }
     let n = d.inputs.num_descs as usize;
     let mut geoms = Vec::with_capacity(n);
-    let mut temp_bufs: Vec<u64> = Vec::new();
     for i in 0..n {
         let g = unsafe {
             if d.inputs.descs_layout == 1 {
@@ -316,9 +360,6 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             }
         };
         if g.ty != 0 || g.tris.vertex_buffer_va == 0 {
-            for h in temp_bufs {
-                m.release(h);
-            }
             return;
         }
         let swap_corners = (g.tris.vertex_stride & 0x8000) != 0;
@@ -328,9 +369,6 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         let (vhandle, voff, vstride) = if g.tris.vertex_format == 6 {
             let vbytes = u64::from(g.tris.vertex_count).saturating_mul(stride.max(12)).max(12);
             let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) else {
-                for h in temp_bufs {
-                    m.release(h);
-                }
                 return;
             };
             (vplace.handle, vplace.offset, stride.max(12))
@@ -346,32 +384,24 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             };
             let decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
             let bytes = (decoded.len() * 12).max(16);
-            let Some(vb) = m.new_buffer(bytes) else {
-                for h in temp_bufs {
-                    m.release(h);
-                }
+            let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                 return;
             };
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     decoded.as_ptr().cast::<u8>(),
-                    vb.cpu as *mut u8,
+                    sptr,
                     decoded.len() * 12,
                 );
             }
-            temp_bufs.push(vb.handle);
-            (vb.handle, 0, 12)
+            (sh, soff, 12)
         } else {
-            for h in temp_bufs {
-                m.release(h);
-            }
             return;
         };
 
         let (ihandle, ioff, itype, icount) = if g.tris.index_buffer_va != 0 && g.tris.index_count > 0 {
             if g.tris.index_format == 53 {
                 let tris = (g.tris.index_count as usize) / 3;
-                // Read header to bound slice safely.
                 let hdr = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, 12)
                 };
@@ -382,43 +412,28 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
                 };
                 let Some(decoded) = decode_format53_indices(isrc, tris, swap_corners) else {
-                    for h in temp_bufs {
-                        m.release(h);
-                    }
                     return;
                 };
                 let bytes = (decoded.len() * 2).max(16);
-                let Some(ib) = m.new_buffer(bytes) else {
-                    for h in temp_bufs {
-                        m.release(h);
-                    }
+                let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                     return;
                 };
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         decoded.as_ptr().cast::<u8>(),
-                        ib.cpu as *mut u8,
+                        sptr,
                         decoded.len() * 2,
                     );
                 }
-                temp_bufs.push(ib.handle);
-                (ib.handle, 0, 1u64, decoded.len() as u64)
+                (sh, soff, 1u64, decoded.len() as u64)
             } else {
                 let (it, esz) = match g.tris.index_format {
                     57 => (1u64, 2u64), // R16_UINT
                     42 => (2u64, 4u64), // R32_UINT
-                    _ => {
-                        for h in temp_bufs {
-                            m.release(h);
-                        }
-                        return;
-                    }
+                    _ => return,
                 };
                 let ibytes = u64::from(g.tris.index_count).saturating_mul(esz).max(esz);
                 let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) else {
-                    for h in temp_bufs {
-                        m.release(h);
-                    }
                     return;
                 };
                 (iplace.handle, iplace.offset, it, u64::from(g.tris.index_count))
@@ -441,17 +456,10 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         });
     }
     if geoms.is_empty() {
-        for h in temp_bufs {
-            m.release(h);
-        }
         return;
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    let built = m.rt_build_blas(&geoms, false, allow_refit);
-    for h in temp_bufs {
-        super::memory::bury_view(h);
-    }
-    if let Some(blas) = built {
+    if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit) {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
         if let Some(old) = blas_map()
             .lock()
@@ -502,18 +510,18 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         return;
     }
     let byte_len = (metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>()).max(64);
-    let Some(ibuf) = m.new_buffer(byte_len) else {
+    let Some((sh, soff, sptr)) = alloc_staging(m, byte_len) else {
         return;
     };
     unsafe {
         std::ptr::copy_nonoverlapping(
             metal_insts.as_ptr().cast::<u8>(),
-            ibuf.cpu as *mut u8,
+            sptr,
             metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>(),
         );
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    if let Some(tlas) = m.rt_build_tlas(ibuf.handle, 0, metal_insts.len() as u64, &blas_handles, false, allow_refit) {
+    if let Some(tlas) = m.rt_build_tlas(sh, soff, metal_insts.len() as u64, &blas_handles, false, allow_refit) {
         TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
         rt::register_tlas_header(d.dest_va, tlas.header_gpu_va);
         if let Some(old) = tlas_map()
@@ -525,7 +533,6 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             super::memory::bury_view(old.handle);
         }
     }
-    super::memory::bury_view(ibuf.handle);
 }
 
 #[cfg(test)]

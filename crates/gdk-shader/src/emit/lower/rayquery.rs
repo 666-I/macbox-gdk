@@ -48,6 +48,7 @@ impl Lower<'_> {
         let voidt = self.s.t.void;
 
         // AllocateRayQuery(constFlags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)
+        self.s.flags |= super::flags::RAY_QUERY;
         let cf = self.s.m.i32(const_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let q = self.s.op(self.cur, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[cf]);
 
