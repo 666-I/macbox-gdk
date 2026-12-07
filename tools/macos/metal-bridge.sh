@@ -6972,18 +6972,26 @@ static NTSTATUS rt_build(void *p)
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
+            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
         }
-        commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
 
-        pthread_mutex_lock(&submit_lock);
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
-        if (fence) [enc waitForFence:fence];
-        [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
-        if (fence) [enc updateFence:fence];
-        [enc endEncoding];
-        [cb commit];
-        pthread_mutex_unlock(&submit_lock);
+        id<MTLCommandBuffer> cb = nil;
+        if (a->kind == 1) {
+            pthread_mutex_lock(&submit_lock);
+            cb = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+            if (fence) [enc updateFence:fence];
+            [enc endEncoding];
+            [cb commit];
+            pthread_mutex_unlock(&submit_lock);
+        } else {
+            cb = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+            [enc endEncoding];
+            [cb commit];
+        }
         if (a->flags & 1) {
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError) return 0;

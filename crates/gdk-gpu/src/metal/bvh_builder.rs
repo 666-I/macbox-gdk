@@ -55,6 +55,8 @@ static TLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 
 static BLAS_MAP: OnceLock<Mutex<HashMap<u64, Blas>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, Tlas>>> = OnceLock::new();
+static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
+static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
 
 /// Single 32 MiB ring staging buffer for decoded format 53 indices, format 16
 /// vertices, and TLAS instance descriptors — eliminates per-geometry buffer
@@ -529,12 +531,20 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     let allow_refit = (d.inputs.flags & 1) != 0;
     if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit) {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
-        // Keep replaced BLAS handles alive until TLASes are rebuilt so no
-        // active TLAS references a freed BLAS (`Invalid Resource`).
-        let _old = blas_map()
+        // Defer freeing replaced BLAS handles until after two TLAS rebuilds so
+        // no active TLAS references a freed BLAS (`Invalid Resource`) while
+        // preventing unbounded residency growth.
+        if let Some(old) = blas_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(d.dest_va, blas);
+            .insert(d.dest_va, blas)
+        {
+            RETIRED_BLAS_CURR
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(old.handle);
+        }
     }
 }
 
@@ -604,6 +614,20 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         {
             super::memory::bury_view(old.header_handle);
             super::memory::bury_view(old.handle);
+        }
+        // Advance the two-generation BLAS retirement ring now that a new TLAS
+        // has been built against the current BLAS_MAP.
+        let prev = RETIRED_BLAS_PREV.get_or_init(|| Mutex::new(Vec::new()));
+        let curr = RETIRED_BLAS_CURR.get_or_init(|| Mutex::new(Vec::new()));
+        let mut to_bury = Vec::new();
+        {
+            let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
+            let mut c = curr.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *p, &mut to_bury);
+            std::mem::swap(&mut *p, &mut *c);
+        }
+        for h in to_bury {
+            super::memory::bury_view(h);
         }
     }
 }
