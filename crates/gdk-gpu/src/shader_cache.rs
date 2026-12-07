@@ -27,15 +27,40 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+fn prune_old_shader_caches(parent: PathBuf, keep: String) {
+    let _ = std::thread::Builder::new()
+        .name("macbox-cache-prune".into())
+        .spawn(move || {
+            let Ok(entries) = std::fs::read_dir(&parent) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name != keep
+                    && name.len() == 16
+                    && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        });
+}
+
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
-    match Cache::open(&dir) {
+    let keep = blake3::Hash::from(*build()).to_hex()[..16].to_owned();
+    let sub = dir.join(&keep);
+    match Cache::open(&sub) {
         Ok(cache) => {
-            tracing::info!(dir = %dir.display(), "shader cache");
+            tracing::info!(dir = %sub.display(), "shader cache");
             let _ = CACHE.set(cache);
-            Some(dir)
+            prune_old_shader_caches(dir, keep);
+            Some(sub)
         }
         Err(e) => {
             tracing::warn!(error = %e, "no shader cache");
