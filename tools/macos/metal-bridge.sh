@@ -6881,8 +6881,32 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
     }
     MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = arr;
-    if (flags & 2) desc.usage = MTLAccelerationStructureUsageRefit;
+    MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsageNone;
+    if (flags & 2) usage |= MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild;
+    desc.usage = usage;
     return desc;
+}
+
+static id<MTLCommandQueue> rt_queue = nil;
+static id<MTLEvent> rt_event = nil;
+static _Atomic u64 rt_event_val = 0;
+static os_unfair_lock rt_queue_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock rt_scratch_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLBuffer> rt_blas_scratch = nil;
+static id<MTLBuffer> rt_tlas_scratch = nil;
+
+static id<MTLBuffer> ensure_rt_scratch(int is_tlas, u64 need)
+{
+    if (need < 256) need = 256;
+    os_unfair_lock_lock(&rt_scratch_lock);
+    __strong id<MTLBuffer> *slot = is_tlas ? &rt_tlas_scratch : &rt_blas_scratch;
+    if (!*slot || (*slot).length < (NSUInteger)need) {
+        u64 alloc = need < (4ULL << 20) ? (4ULL << 20) : ((need + ((1ULL << 20) - 1)) & ~((1ULL << 20) - 1));
+        *slot = [device newBufferWithLength:(NSUInteger)alloc options:MTLResourceStorageModePrivate];
+    }
+    id<MTLBuffer> out = *slot;
+    os_unfair_lock_unlock(&rt_scratch_lock);
+    return out;
 }
 
 static NTSTATUS rt_prebuild(void *p)
@@ -6941,7 +6965,8 @@ static NTSTATUS rt_build(void *p)
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            if (a->flags & 2) inst_desc.usage = MTLAccelerationStructureUsageRefit;
+            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild
+                | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -6951,7 +6976,7 @@ static NTSTATUS rt_build(void *p)
         if (!as) return 0;
         u64 scratch_sz = (u64)sz.buildScratchBufferSize;
         if (scratch_sz == 0) scratch_sz = 256;
-        id<MTLBuffer> scratch = [device newBufferWithLength:(NSUInteger)scratch_sz options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> scratch = ensure_rt_scratch(a->kind == 1, scratch_sz);
         if (!scratch) return 0;
 
         make_resident(as);
@@ -6975,10 +7000,19 @@ static NTSTATUS rt_build(void *p)
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
         }
 
+        if (!rt_queue) {
+            pthread_mutex_lock(&submit_lock);
+            if (!rt_queue) rt_queue = [device newCommandQueue];
+            if (!rt_event) rt_event = [device newEvent];
+            pthread_mutex_unlock(&submit_lock);
+        }
+
         id<MTLCommandBuffer> cb = nil;
         if (a->kind == 1) {
+            u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
             pthread_mutex_lock(&submit_lock);
             cb = [queue commandBuffer];
+            if (rt_event && wait_val > 0) [cb encodeWaitForEvent:rt_event value:wait_val];
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
             [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
             if (fence) [enc updateFence:fence];
@@ -6986,11 +7020,18 @@ static NTSTATUS rt_build(void *p)
             [cb commit];
             pthread_mutex_unlock(&submit_lock);
         } else {
-            cb = [queue commandBuffer];
+            os_unfair_lock_lock(&rt_queue_lock);
+            id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
+            cb = [bq commandBuffer];
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
             [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
             [enc endEncoding];
+            if (rt_event) {
+                u64 sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_event value:sig];
+            }
             [cb commit];
+            os_unfair_lock_unlock(&rt_queue_lock);
         }
         if (a->flags & 1) {
             [cb waitUntilCompleted];
