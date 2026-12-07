@@ -209,6 +209,28 @@ impl Lower<'_> {
         Ok(out)
     }
 
+    fn buffer_atomic_op(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
+        let i32t = self.s.t.i32;
+        if op == u32::MAX {
+            let mut args = vec![h];
+            args.extend(coords);
+            args.extend([vals[1], vals[0]]);
+            self.s.op(
+                self.cur,
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                79,
+                &args,
+            )
+        } else {
+            let mut args = vec![h, self.s.m.i32(op)];
+            args.extend(coords);
+            args.push(vals[0]);
+            self.atomic_bin_op(self.cur, &args)
+        }
+    }
+
     pub(super) fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Buffer {
             data,
@@ -438,29 +460,64 @@ impl Lower<'_> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
+            let typed_view = if index.is_none() {
+                if let Some(&view_idx) = self.s.view_index.get(&h) {
+                    let word = self.view_word(view_idx);
+                    let c = self.cur;
+                    let zero = self.s.m.i32(0);
+                    let int_bit = self.s.m.i32(VIEW_INTEGER);
+                    let sgn_bit = self.s.m.i32(VIEW_SIGNED);
+                    let stride_mask = self.s.m.i32(VIEW_STRIDE_BITS);
+                    let four = self.s.m.i32(4);
+                    let two = self.s.m.i32(2);
+                    let int_masked = self.s.m.bin(c, Bin::And, word, int_bit);
+                    let int = self.s.m.cmp(c, pred::NE, int_masked, zero);
+                    let sgn_masked = self.s.m.bin(c, Bin::And, word, sgn_bit);
+                    let signed = self.s.m.cmp(c, pred::NE, sgn_masked, zero);
+                    let stride = self.s.m.bin(c, Bin::And, word, stride_mask);
+                    let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                    let is_typed = self.s.m.bin(c, Bin::And, int, by_four);
+                    let element = self.s.m.bin(c, Bin::LShr, byte, two);
+                    Some((is_typed, signed, element))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let at = self.begin_guarded(guard);
             if self.device_sync && returns {
                 self.barrier_with(self.cur, 2);
             }
-            let i32t = self.s.t.i32;
-            let r = if op == u32::MAX {
-                // cmpswap: data is (new, compare).
-                let mut args = vec![h];
-                args.extend(coords);
-                args.extend([vals[1], vals[0]]);
-                self.s.op(
-                    self.cur,
-                    "atomicCompareExchange.i32",
-                    Attr::NoUnwind,
-                    i32t,
-                    79,
-                    &args,
-                )
-            } else {
-                let mut args = vec![h, self.s.m.i32(op)];
-                args.extend(coords);
-                args.push(vals[0]);
-                self.atomic_bin_op(self.cur, &args)
+            let r = match typed_view {
+                None => self.buffer_atomic_op(op, h, coords, &vals),
+                Some((is_typed, signed, element)) => {
+                    let [on_typed, on_uint, on_sint, on_raw, join] =
+                        [(); 5].map(|()| self.s.m.new_block());
+                    self.s
+                        .m
+                        .terminate(self.cur, Term::CondBr(is_typed, on_typed, on_raw));
+                    self.s
+                        .m
+                        .terminate(on_typed, Term::CondBr(signed, on_sint, on_uint));
+                    let mut ends = Vec::with_capacity(3);
+                    for (block, component) in [(on_uint, 0x105), (on_sint, 0x104)] {
+                        self.cur = block;
+                        let th = self.handle(site, src, false, (10 | u, component))?;
+                        let r = self.buffer_atomic_op(op, th, [element, iu, iu], &vals);
+                        ends.push((r, self.cur));
+                        self.s.m.terminate(self.cur, Term::Br(join));
+                    }
+                    self.cur = on_raw;
+                    let r = self.buffer_atomic_op(op, h, coords, &vals);
+                    ends.push((r, self.cur));
+                    self.s.m.terminate(self.cur, Term::Br(join));
+                    self.cur = join;
+                    let i32t = self.s.t.i32;
+                    let phi = self.s.m.phi(join, i32t);
+                    self.s.m.set_phi(phi, ends);
+                    phi
+                }
             };
             if self.device_sync && returns {
                 self.barrier_with(self.cur, 2);
