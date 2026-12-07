@@ -4528,7 +4528,7 @@ static NTSTATUS submit(void *p)
                         render_dirty = 0;
                     }
                 }
-                if (rfence_armed && (header & K_BARRIER_NO_RENDER) == 0) render_barrier_pending = 1;
+                if (rfence_armed) render_barrier_pending = 1;
                 END_BLIT
                 break;
             }
