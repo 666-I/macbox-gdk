@@ -21,8 +21,9 @@
 //! view heap's twin has none (root views read through the heap, title
 //! memory).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -183,7 +184,13 @@ pub(crate) struct Segment {
     /// List upload allocations (0x4a0) kept alive until this segment finishes on the GPU.
     uploads: Vec<Arc<super::Upload>>,
     /// The wraps and spans its commands name, kept alive while it lives.
-    pub(crate) pins: crate::metal::memory::Pins,
+    /// Guarded by a mutex so idle closed segments holding buried wraps can
+    /// release their pins and force re-resolution on any future re-execution.
+    pub(crate) pins: Mutex<crate::metal::memory::Pins>,
+    /// Number of active submissions (`SubmittedSegment` guards) referencing
+    /// this segment in the queue or on the GPU. While `> 0`, `pins` must never
+    /// be cleared.
+    in_flight: AtomicU32,
     /// `memory::epochs()` captured before the first command in this segment
     /// was recorded (`unmap_epoch == 0`: no commands yet). Checked via
     /// `memory::segment_valid` at submission so unrelated streaming maps/unmaps
@@ -746,17 +753,87 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     }
     // Pin directly into `r.current.pins` so wraps already pinned by this
     // segment never touch `PIN_STATE` again.
-    let mut pins = std::mem::take(&mut r.current.pins);
+    let mut pins = std::mem::take(r.current.pins.get_mut().unwrap_or_else(|e| e.into_inner()));
     crate::metal::memory::collecting_into(&mut pins, || f(&mut *r));
-    r.current.pins = pins;
+    *r.current.pins.get_mut().unwrap_or_else(|e| e.into_inner()) = pins;
+}
+
+/// RAII guard for a `Segment` handed to the Metal submission queue: keeps
+/// `Segment::in_flight > 0` until the GPU completes the submission so
+/// [`release_buried_segment_pins`] never unpins handles in use by the GPU.
+pub(crate) struct SubmittedSegment(Arc<Segment>);
+
+impl SubmittedSegment {
+    pub(crate) fn new(segment: Arc<Segment>) -> Self {
+        segment.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(segment)
+    }
+}
+
+impl Deref for SubmittedSegment {
+    type Target = Segment;
+    fn deref(&self) -> &Segment {
+        &self.0
+    }
+}
+
+impl Drop for SubmittedSegment {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Closed segments that still hold `Pins`, tracked weakly so `memory::reap`
+/// can unpin idle segments whose referenced wraps have already been buried.
+static CLOSED_SEGMENTS: Mutex<Vec<Weak<Segment>>> = Mutex::new(Vec::new());
+
+/// Releases `Pins` on closed, non-in-flight segments that hold already-buried
+/// handles, marking them for re-resolution if the title ever re-executes them.
+pub(crate) fn release_buried_segment_pins() {
+    let entries = {
+        let mut list = CLOSED_SEGMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *list)
+    };
+    let mut keep = Vec::with_capacity(entries.len());
+    for w in entries {
+        let Some(seg) = w.upgrade() else { continue };
+        if seg.in_flight.load(Ordering::Acquire) != 0 {
+            keep.push(w);
+            continue;
+        }
+        let mut pins = seg.pins.lock().unwrap_or_else(|e| e.into_inner());
+        if pins.is_empty() {
+            continue;
+        }
+        if seg.in_flight.load(Ordering::Acquire) != 0 {
+            drop(pins);
+            keep.push(w);
+            continue;
+        }
+        if crate::metal::memory::pins_have_buried(&pins) {
+            pins.release_for_reresolve();
+            continue;
+        }
+        drop(pins);
+        keep.push(w);
+    }
+    if !keep.is_empty() {
+        let mut list = CLOSED_SEGMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.extend(keep);
+    }
 }
 
 /// The list's segments to submit: those it closed, in order.
-pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
+pub(crate) fn segments(this: This) -> Vec<SubmittedSegment> {
     // SAFETY: the queue passes lists the title submits.
     let list = unsafe { &*this.cast::<List>() };
     let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    r.as_ref().map(|r| r.done.clone()).unwrap_or_default()
+    r.as_ref()
+        .map(|r| r.done.iter().cloned().map(SubmittedSegment::new).collect())
+        .unwrap_or_default()
 }
 
 impl Recording {
@@ -1259,8 +1336,13 @@ impl Recording {
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
+        let has_pins = !segment.pins.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty();
         segment.stream.sealed();
-        self.done.push(Arc::new(segment));
+        let seg = Arc::new(segment);
+        if has_pins {
+            CLOSED_SEGMENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&seg));
+        }
+        self.done.push(seg);
     }
 
     /// Tracks a use of depth/stencil texture `t` on `side` (`DEPTH` or `TWIN`),
@@ -4662,5 +4744,34 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn release_buried_segment_pins_skips_in_flight_and_unpins_idle() {
+        use crate::metal::memory;
+        let fake_handle: Handle = 0xDEAD_BEEF_1234_5678;
+        let ((), pins) = memory::collecting(|| memory::test_pin_handle(fake_handle));
+        assert!(!pins.is_empty());
+        let seg = Arc::new(Segment { pins: Mutex::new(pins), unmap_epoch: 1, ..Default::default() });
+        CLOSED_SEGMENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&seg));
+
+        // Bury the handle while pinned: it stays in `PIN_STATE.buried`.
+        memory::bury(fake_handle);
+        assert!(memory::pins_have_buried(&seg.pins.lock().unwrap()));
+
+        // While the segment is in-flight (`SubmittedSegment` alive), it MUST NOT be unpinned.
+        let inflight = SubmittedSegment::new(seg.clone());
+        release_buried_segment_pins();
+        assert!(!seg.pins.lock().unwrap().is_empty(), "in-flight segment must keep its pins");
+        assert!(memory::pins_have_buried(&seg.pins.lock().unwrap()));
+
+        // Once the in-flight guard drops, the idle segment releases its buried pins
+        // and marks `had_miss = true` so any future re-execution re-resolves.
+        drop(inflight);
+        release_buried_segment_pins();
+        let pins = seg.pins.lock().unwrap();
+        assert!(pins.is_empty(), "idle segment with buried handle should unpin");
+        assert!(pins.had_miss, "released segment must force re-resolution");
+        assert!(!memory::segment_valid(&pins, 1, 0));
     }
 }

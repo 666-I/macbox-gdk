@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::hold::{Held, Item, World};
-use crate::list::metal::Segment;
+use crate::list::metal::SubmittedSegment;
 use crate::object::This;
 use crate::queue::Written;
 
@@ -32,7 +32,7 @@ struct Owed {
     pending_ids: Vec<u64>,
     /// The segments, kept until then (their streams' argument bytes and
     /// textures).
-    segments: Vec<Arc<Segment>>,
+    segments: Vec<SubmittedSegment>,
     /// Wraps resolved anew at submission time, pinned until the GPU finishes.
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
@@ -95,7 +95,7 @@ fn pending_fence_value(f: usize) -> u64 {
 struct State {
     /// The frame whose viewed textures were brought up to date.
     refreshed: u64,
-    held: Held<Arc<Segment>>,
+    held: Held<SubmittedSegment>,
 }
 
 /// Jobs handed from `execute` / `pump` / `upload_viewed` / `signal` to the
@@ -368,7 +368,7 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -406,11 +406,11 @@ fn pump(s: &mut State) -> u32 {
                 // skip re-resolution when none of this segment's pinned wraps
                 // were unmapped since recording (and no clipped root view saw
                 // an adjacent wrap arrive).
-                let resolved = if super::memory::segment_valid(
-                    &segment.pins,
-                    segment.unmap_epoch,
-                    segment.grow_epoch,
-                ) {
+                let valid = {
+                    let pins = segment.pins.lock().unwrap_or_else(|e| e.into_inner());
+                    super::memory::segment_valid(&pins, segment.unmap_epoch, segment.grow_epoch)
+                };
+                let resolved = if valid {
                     None
                 } else {
                     let t0 = stats_timing_on().then(std::time::Instant::now);
@@ -446,12 +446,12 @@ fn pump(s: &mut State) -> u32 {
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_batch = |items: Vec<(SubmittedSegment, bool)>| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
         const NEXT_MAX_WORDS: usize = 56_000;
-        let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
+        let mut chunk: Vec<(SubmittedSegment, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
@@ -474,16 +474,16 @@ fn pump(s: &mut State) -> u32 {
             submit_chunk(chunk);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
+    let mut run = |_queue: usize, segments: Vec<SubmittedSegment>| {
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
         submit_batch(segments.into_iter().map(|s| (s, true)).collect());
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+    let mut run_joined = |_queue: Option<usize>, segments: Vec<(SubmittedSegment, bool)>| {
         submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect());
     };
-    let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
+    let leaves = |s: &SubmittedSegment, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
         Some(match what {
             Written::Value(v) if at == wait.address && bytes >= usize::from(wait.bytes) => wait.holds_for(v),
@@ -491,14 +491,14 @@ fn pump(s: &mut State) -> u32 {
         })
     };
     let cap = crate::hold::joined::cap();
-    let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
+    let can_join = |piece: &[(SubmittedSegment, bool)], _next: &SubmittedSegment| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
-    let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
+    let mut finished = |_: &[crate::hold::ValueWait], _: &[&SubmittedSegment]| false;
     let pumped = held.pump(&mut World {
         read: &read,
         fence: &fence,
@@ -715,11 +715,11 @@ pub(crate) fn run_ready_if_free() {
 
 /// Tests: `segment` held on `queue` behind its waits, then a pump.
 #[cfg(test)]
-pub(crate) fn hold(queue: usize, segment: Arc<Segment>) {
+pub(crate) fn hold(queue: usize, segment: Arc<crate::list::metal::Segment>) {
     workers();
     let mut s = state();
     let waits = segment.waits.clone();
-    s.held.push(queue, Item::Segment(segment, waits));
+    s.held.push(queue, Item::Segment(SubmittedSegment::new(segment), waits));
     pump(&mut s);
 }
 

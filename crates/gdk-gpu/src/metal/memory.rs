@@ -1554,6 +1554,22 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    /// Returns `true` when no handles are currently pinned by this set.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Drops all pinned handles from an idle, non-in-flight segment and marks
+    /// it `had_miss` so any future re-execution re-resolves from live memory.
+    pub(crate) fn release_for_reresolve(&mut self) {
+        self.had_miss = true;
+        self.wrap_ids.clear();
+        self.short_root_ends.clear();
+        if !self.handles.is_empty() {
+            unpin_handles(self.handles.drain());
+        }
+    }
+
     /// Merges pins already acquired in `other` into `self`, releasing
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
@@ -1600,6 +1616,22 @@ fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
     for h in to_grave {
         grave.push_back((frame, Gone::Object(h)));
     }
+}
+
+/// Returns `true` when at least one already-buried handle is still held alive
+/// by an active `Pins` refcount.
+pub(crate) fn has_buried_pins() -> bool {
+    let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().is_some_and(|s| !s.buried.is_empty())
+}
+
+/// Returns `true` if `pins` holds any handle that has already been buried.
+pub(crate) fn pins_have_buried(pins: &Pins) -> bool {
+    if pins.handles.is_empty() {
+        return false;
+    }
+    let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().is_some_and(|s| !s.buried.is_empty() && pins.handles.iter().any(|h| s.buried.contains(h)))
 }
 
 impl Drop for Pins {
@@ -1731,6 +1763,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             if frame.is_multiple_of(10) {
                 evict_cold_spans(frame);
             }
+        }
+        if frame.is_multiple_of(4) && has_buried_pins() {
+            crate::list::metal::release_buried_segment_pins();
         }
     }
     let Some(m) = super::metal() else { return };
@@ -2478,4 +2513,9 @@ mod tests {
         note_removed_wraps(&[202]);
         assert!(!segment_valid(&pins, u1, g1), "removing a pinned wrap invalidates segment");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pin_handle(handle: super::Handle) {
+    collect(handle, 0);
 }
