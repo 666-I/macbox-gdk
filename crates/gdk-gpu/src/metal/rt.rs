@@ -29,7 +29,7 @@ impl MetalInstanceDesc {
         m: [[f32; 4]; 3],
         mask: u8,
         blas_index: u32,
-        opaque: bool,
+        d3d12_flags: u32,
     ) -> Self {
         Self {
             transform: [
@@ -38,8 +38,9 @@ impl MetalInstanceDesc {
                 [m[0][2], m[1][2], m[2][2]],
                 [m[0][3], m[1][3], m[2][3]],
             ],
-            // MTLAccelerationStructureInstanceOptionOpaque = 4
-            options: if opaque { 4 } else { 0 },
+            // D3D12 instance flags bits 0..3 match Metal MTLAccelerationStructureInstanceOptions:
+            // bit 0: DisableTriangleCulling, bit 1: FrontFacingCCW, bit 2: Opaque, bit 3: NonOpaque.
+            options: d3d12_flags & 0xF,
             mask: u32::from(mask),
             intersection_function_table_offset: 0,
             acceleration_structure_index: blas_index,
@@ -304,7 +305,7 @@ mod tests {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
         ];
-        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, true);
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 4);
         let ibuf = m.new_buffer(64).expect("instance buffer");
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -366,7 +367,7 @@ mod tests {
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
         ];
-        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, true);
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 4);
         let ibuf = m.new_buffer(64).expect("instance buffer");
         unsafe {
             std::ptr::copy_nonoverlapping(

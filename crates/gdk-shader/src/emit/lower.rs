@@ -383,6 +383,7 @@ struct Lower<'a> {
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
     ray_queries: Map<u32, rayquery::OpenQuery>,
+    ray_query_pool: Map<u32, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1091,6 +1092,7 @@ impl<'a> Lower<'a> {
             floats: Map::default(),
             known: Default::default(),
             ray_queries: Map::default(),
+            ray_query_pool: Map::default(),
             low16: Map::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,

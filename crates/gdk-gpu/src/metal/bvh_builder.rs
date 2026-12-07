@@ -644,12 +644,12 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 blas_handles.push(blas.handle);
                 id
             });
-            let opaque = ((inst.contrib_and_flags >> 24) & 4) != 0;
+            let inst_flags = (inst.contrib_and_flags >> 24) & 0xF;
             metal_insts.push(MetalInstanceDesc::from_d3d12_row_major(
                 inst.transform,
                 mask,
                 idx,
-                opaque,
+                inst_flags,
             ));
         }
         // Evict stale BLASes unreferenced for >600 TLAS builds (~30s) when the

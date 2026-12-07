@@ -47,6 +47,14 @@ impl Lower<'_> {
                 for k in 0..SPARES {
                     self.write(inst, Reg::V(s.spare + k), zero, None);
                 }
+                let raw_flags = site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+                if !self.ray_query_pool.contains_key(&raw_flags) {
+                    self.s.flags |= super::flags::RAY_QUERY;
+                    let i32t = self.s.t.i32;
+                    let flags = self.s.m.i32(raw_flags);
+                    let rq = self.s.op(self.cur, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+                    self.ray_query_pool.insert(raw_flags, rq);
+                }
                 Ok(())
             }
             Kind::Query => {
@@ -233,8 +241,12 @@ impl Lower<'_> {
         self.s.flags |= super::flags::RAY_QUERY;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let raw_flags = site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+        let flags = self.s.m.i32(raw_flags);
+        let rq = match self.ray_query_pool.get(&raw_flags).copied() {
+            Some(rq) => rq,
+            None => self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]),
+        };
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
