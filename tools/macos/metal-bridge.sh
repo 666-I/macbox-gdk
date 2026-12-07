@@ -6970,21 +6970,30 @@ static NTSTATUS rt_build(void *p)
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
+        int do_refit = ((a->flags & 4) != 0) && (a->handle != 0);
+        id<MTLAccelerationStructure> as = nil;
         u64 need = (u64)sz.accelerationStructureSize;
         if (need == 0) need = 256;
-        id<MTLAccelerationStructure> as = [device newAccelerationStructureWithSize:(NSUInteger)need];
-        if (!as) return 0;
-        u64 scratch_sz = (u64)sz.buildScratchBufferSize;
+        u64 scratch_sz = do_refit ? (u64)sz.refitScratchBufferSize : (u64)sz.buildScratchBufferSize;
         if (scratch_sz == 0) scratch_sz = 256;
         id<MTLBuffer> scratch = ensure_rt_scratch(a->kind == 1, scratch_sz);
         if (!scratch) return 0;
 
-        make_resident(as);
-        a->handle = (u64)(uintptr_t)(__bridge_retained void *)as;
-        a->gpu_resource_id = as.gpuResourceID._impl;
-        a->as_size = need;
+        if (do_refit) {
+            as = OBJ(a->handle);
+            if (!as) return 0;
+            a->gpu_resource_id = as.gpuResourceID._impl;
+            a->as_size = need;
+        } else {
+            as = [device newAccelerationStructureWithSize:(NSUInteger)need];
+            if (!as) return 0;
+            make_resident(as);
+            a->handle = (u64)(uintptr_t)(__bridge_retained void *)as;
+            a->gpu_resource_id = as.gpuResourceID._impl;
+            a->as_size = need;
+        }
 
-        if (a->kind == 1) {
+        if (a->kind == 1 && !do_refit) {
             // Allocate 64-byte IRRaytracingAccelerationStructureGPUHeader for metal-shaderconverter.
             id<MTLBuffer> hdr = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
             if (!hdr) return 0;
@@ -7014,7 +7023,11 @@ static NTSTATUS rt_build(void *p)
             cb = [queue commandBuffer];
             if (rt_event && wait_val > 0) [cb encodeWaitForEvent:rt_event value:wait_val];
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
-            [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+            if (do_refit) {
+                [enc refitAccelerationStructure:as descriptor:desc destination:as scratchBuffer:scratch scratchBufferOffset:0];
+            } else {
+                [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+            }
             if (fence) [enc updateFence:fence];
             [enc endEncoding];
             [cb commit];
@@ -7024,7 +7037,11 @@ static NTSTATUS rt_build(void *p)
             id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
             cb = [bq commandBuffer];
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
-            [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+            if (do_refit) {
+                [enc refitAccelerationStructure:as descriptor:desc destination:as scratchBuffer:scratch scratchBufferOffset:0];
+            } else {
+                [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+            }
             [enc endEncoding];
             if (rt_event) {
                 u64 sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;

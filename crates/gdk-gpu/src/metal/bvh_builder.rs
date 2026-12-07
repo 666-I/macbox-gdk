@@ -52,8 +52,12 @@ static ORIG_COPY: AtomicUsize = AtomicUsize::new(0);
 
 static BLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 static TLAS_BUILT: AtomicU64 = AtomicU64::new(0);
+static BLAS_CPU_US: AtomicU64 = AtomicU64::new(0);
+static TLAS_CPU_US: AtomicU64 = AtomicU64::new(0);
+static TLAS_INSTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TLAS_MATCHED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-static BLAS_MAP: OnceLock<Mutex<HashMap<u64, Blas>>> = OnceLock::new();
+static BLAS_MAP: OnceLock<Mutex<HashMap<u64, (Blas, bool)>>> = OnceLock::new();
 static BLAS_ALIAS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, Tlas>>> = OnceLock::new();
 static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
@@ -140,7 +144,7 @@ fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> 
     Some((ring.handle, off as u64, ptr))
 }
 
-fn blas_map() -> &'static Mutex<HashMap<u64, Blas>> {
+fn blas_map() -> &'static Mutex<HashMap<u64, (Blas, bool)>> {
     BLAS_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -232,12 +236,16 @@ pub fn hook_symbol(symbol: &str, original: usize) -> Option<usize> {
     None
 }
 
-/// Returns `(blas_built, tlas_built)` counters for telemetry.
-pub fn stats() -> (u64, u64) {
-    (
-        BLAS_BUILT.load(Ordering::Relaxed),
-        TLAS_BUILT.load(Ordering::Relaxed),
-    )
+/// Returns `(blas_built, tlas_built, blas_cpu_ms, tlas_cpu_ms, avg_insts, avg_matched)` for telemetry.
+pub fn stats() -> (u64, u64, u64, u64, u64, u64) {
+    let b = BLAS_BUILT.load(Ordering::Relaxed);
+    let t = TLAS_BUILT.load(Ordering::Relaxed);
+    let bus = BLAS_CPU_US.swap(0, Ordering::Relaxed) / 1000;
+    let tus = TLAS_CPU_US.swap(0, Ordering::Relaxed) / 1000;
+    let insts = TLAS_INSTS_TOTAL.load(Ordering::Relaxed);
+    let matched = TLAS_MATCHED_TOTAL.load(Ordering::Relaxed);
+    let denom = t.max(1);
+    (b, t, bus, tus, insts / denom, matched / denom)
 }
 
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
@@ -408,6 +416,7 @@ pub(crate) fn decode_format16_vertices(
 }
 
 fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
+    let t0 = std::time::Instant::now();
     if d.inputs.data == 0 {
         return;
     }
@@ -540,15 +549,30 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         return;
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit) {
+    let perform_update = (d.inputs.flags & 2) != 0;
+    if perform_update {
+        let existing_handle = blas_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&d.dest_va)
+            .and_then(|(b, refittable)| refittable.then_some(b.handle));
+        if let Some(h) = existing_handle
+            && m.rt_refit_blas(h, &geoms, false)
+        {
+            BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
+            BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return;
+        }
+    }
+    if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit || perform_update) {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
         // Defer freeing replaced BLAS handles until after two TLAS rebuilds so
         // no active TLAS references a freed BLAS (`Invalid Resource`) while
         // preventing unbounded residency growth.
-        if let Some(old) = blas_map()
+        if let Some((old, _)) = blas_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(d.dest_va, blas)
+            .insert(d.dest_va, (blas, allow_refit || perform_update))
         {
             RETIRED_BLAS_CURR
                 .get_or_init(|| Mutex::new(Vec::new()))
@@ -557,9 +581,11 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 .push(old.handle);
         }
     }
+    BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
+    let t0 = std::time::Instant::now();
     if d.inputs.data == 0 {
         return;
     }
@@ -574,6 +600,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
     let mut blas_handles: Vec<u64> = Vec::new();
     let mut blas_index: HashMap<u64, u32> = HashMap::new();
     let mut metal_insts: Vec<MetalInstanceDesc> = Vec::with_capacity(n);
+    let mut matched_insts = 0u64;
     {
         let map = blas_map().lock().unwrap_or_else(|e| e.into_inner());
         let aliases = BLAS_ALIAS
@@ -587,10 +614,11 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 continue;
             }
             let resolved_va = aliases.get(&inst.blas_va).copied().unwrap_or(inst.blas_va);
-            let Some(blas) = map.get(&resolved_va) else {
+            let Some((blas, _)) = map.get(&resolved_va) else {
                 metal_insts.push(MetalInstanceDesc::default());
                 continue;
             };
+            matched_insts += 1;
             let idx = *blas_index.entry(blas.handle).or_insert_with(|| {
                 let id = blas_handles.len() as u32;
                 blas_handles.push(blas.handle);
@@ -622,6 +650,8 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
     let allow_refit = (d.inputs.flags & 1) != 0;
     if let Some(tlas) = m.rt_build_tlas(sh, soff, metal_insts.len() as u64, &blas_handles, false, allow_refit) {
         TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
+        TLAS_INSTS_TOTAL.fetch_add(n as u64, Ordering::Relaxed);
+        TLAS_MATCHED_TOTAL.fetch_add(matched_insts, Ordering::Relaxed);
         rt::register_tlas_header(d.dest_va, tlas.header_gpu_va);
         if let Some(old) = tlas_map()
             .lock()
@@ -646,6 +676,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             super::memory::bury_view(h);
         }
     }
+    TLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 #[cfg(test)]

@@ -203,6 +203,23 @@ impl Metal {
         })
     }
 
+    pub(crate) fn rt_refit_blas(
+        &self,
+        handle: u64,
+        geoms: &[RtGeomDesc],
+        sync: bool,
+    ) -> bool {
+        let mut a = RtBuildArgs {
+            kind: 0,
+            count: geoms.len() as u64,
+            geoms_ptr: geoms.as_ptr() as u64,
+            flags: u64::from(sync) | 2 | 4,
+            handle,
+            ..Default::default()
+        };
+        unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
+    }
+
     pub(crate) fn rt_build_tlas(
         &self,
         instance_buf: Handle,
