@@ -23,19 +23,20 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 `./setup.sh` automatically installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` and `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
-### 2. Run a title (using `./macbox.sh` CLI)
+### 2. Run a title (one command — auto-tuned for your Mac)
 
-Use `./macbox.sh` so you never have to prefix `MACBOX_*` environment variables by hand. It supports presets (`low-ram`, `balanced`, `quality`, `bench`), clean `--flag` / `--no-flag` overrides, `--dry-run`, and `./macbox.sh test`:
+`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB), enables native Apple Metal + PC keyboard/mouse controls, and keeps your shader cache cleanly pruned on your main SSD:
 
 ```bash
-# 24 GiB Mac (Series S, 1280x720, RT compress, 256px tex cap, MetalFX FG on)
-./macbox.sh run --preset balanced /path/to/your/title/executable.exe
+# Easiest: opens a macOS file picker (and remembers your last title next time!)
+./macbox.sh
 
-# 16 GiB MacBook (lowest RAM footprint, 128px tex cap, FG off)
-./macbox.sh run --preset low-ram /path/to/your/title/executable.exe
+# Or pass the executable directly (auto-selects the best preset for your Mac)
+./macbox.sh /path/to/your/title/executable.exe
 
-# Override any flag on top of a preset (or inspect with --dry-run)
-./macbox.sh run --preset balanced --no-fg --quiet --data-dir /path/to/data /path/to/your/title/executable.exe
+# Optional: override preset or individual flags
+./macbox.sh --preset low-ram /path/to/your/title/executable.exe
+./macbox.sh --preset balanced --no-fg --data-dir /path/to/data /path/to/your/title/executable.exe
 
 # Full flag reference
 ./macbox.sh --help

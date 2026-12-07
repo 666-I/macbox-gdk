@@ -10,6 +10,8 @@ usage() {
 MacBox GDK macOS CLI
 
 Usage:
+  ./macbox.sh                                  Auto-detect Mac RAM & launch last title (or pick .exe)
+  ./macbox.sh <title.exe>                      Auto-detect Mac RAM & launch <title.exe>
   ./macbox.sh run [OPTIONS] <title.exe> [-- <title-args>...]
   ./macbox.sh precompile [--jobs N] [--no-paired-waves] <game-dir>
   ./macbox.sh inspect <title.exe>
@@ -17,11 +19,11 @@ Usage:
   ./macbox.sh test
   ./macbox.sh --help
 
-Presets (--preset <name>, explicit flags always override):
-  low-ram     16 GiB MacBook: Series S, 1280x720, no retina, RT compress, max tex 128, FG off
-  balanced    24 GiB Mac:     Series S, 1280x720, no retina, RT compress, max tex 256, FG on
-  quality     32+ GiB Mac:    Series X, 1920x1080, retina, RT compress, full textures, FG on
-  bench       Benchmark:      Series S, 1280x720, no retina, RT compress, max tex 256, FG off, stats=2, log=info
+Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
+  low-ram     <=16 GiB Mac:  Series S, 1280x720, no retina, RT compress, max tex 128, FG off
+  balanced    24 GiB Mac:    Series S, 1280x720, no retina, RT compress, max tex 256, FG on
+  quality     32+ GiB Mac:   Series X, 1920x1080, retina, RT compress, full textures, FG on
+  bench       Benchmark:     Series S, 1280x720, no retina, RT compress, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
   --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
@@ -69,8 +71,7 @@ Logging & Debugging:
 EOF
 }
 
-[ $# -gt 0 ] || { usage; exit 1; }
-
+if [ $# -gt 0 ]; then
 case "$1" in
     -h|--help|help)
         usage
@@ -124,12 +125,19 @@ case "$1" in
     run)
         shift
         ;;
+    -*)
+        # Treat leading flags (e.g. `./macbox.sh --preset balanced game.exe`) as `run`.
+        ;;
     *)
-        echo "macbox: unknown command '$1' (expected: run, inspect, config, test)" >&2
-        echo "Run './macbox.sh --help' for usage." >&2
-        exit 1
+        # Treat a direct executable path (e.g. `./macbox.sh /path/to/title.exe`) as `run`.
+        if [ ! -f "$1" ]; then
+            echo "macbox: unknown command or missing file '$1'" >&2
+            echo "Usage: ./macbox.sh [title.exe]  (run './macbox.sh --help' for all options)" >&2
+            exit 1
+        fi
         ;;
 esac
+fi
 
 # Defaults (empty = let run.sh / host auto-tuning decide)
 PRESET=""
@@ -177,6 +185,7 @@ apply_preset() {
             ENV_RT_COMPRESS="1"
             ENV_MAX_TEX_DIM="128"
             ENV_FG="0"
+            ENV_PAIRED_WAVES="0"
             ;;
         balanced)
             CONSOLE="series-s"
@@ -185,6 +194,7 @@ apply_preset() {
             ENV_RT_COMPRESS="1"
             ENV_MAX_TEX_DIM="256"
             ENV_FG="1"
+            ENV_PAIRED_WAVES="0"
             ;;
         quality)
             CONSOLE="series-x"
@@ -193,6 +203,7 @@ apply_preset() {
             ENV_RT_COMPRESS="1"
             ENV_MAX_TEX_DIM="0"
             ENV_FG="1"
+            ENV_PAIRED_WAVES="0"
             ;;
         bench)
             CONSOLE="series-s"
@@ -201,6 +212,7 @@ apply_preset() {
             ENV_RT_COMPRESS="1"
             ENV_MAX_TEX_DIM="256"
             ENV_FG="0"
+            ENV_PAIRED_WAVES="0"
             ENV_STATS="2"
             ENV_LOG="info"
             ;;
@@ -209,6 +221,20 @@ apply_preset() {
             exit 1
             ;;
     esac
+}
+
+DETECTED_GIB=0
+detect_preset() {
+    MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    DETECTED_GIB=$((MEM_BYTES / 1073741824))
+    if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
+        PRESET="low-ram"
+    elif [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
+        PRESET="balanced"
+    else
+        PRESET="quality"
+    fi
+    apply_preset "$PRESET"
 }
 
 # Pass 1: find --preset first so explicit flags always override it regardless of order.
@@ -230,6 +256,12 @@ while [ "$i" -le "$#" ]; do
     fi
     i=$((i + 1))
 done
+
+AUTO_PRESET=0
+if [ -z "$PRESET" ]; then
+    detect_preset
+    AUTO_PRESET=1
+fi
 
 # Pass 2: parse all flags and collect positional args (title.exe + optional -- title-args).
 POS_ARGS=""
@@ -373,11 +405,36 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+LAST_TITLE_FILE="$HOME/.config/macbox-gdk/last-title.txt"
+if [ -z "$TARGET_EXE" ]; then
+    if [ -f "$LAST_TITLE_FILE" ]; then
+        SAVED_EXE="$(cat "$LAST_TITLE_FILE" 2>/dev/null || true)"
+        if [ -n "$SAVED_EXE" ] && [ -f "$SAVED_EXE" ]; then
+            TARGET_EXE="$SAVED_EXE"
+            echo "macbox: resuming last title: $TARGET_EXE"
+        fi
+    fi
+fi
+if [ -z "$TARGET_EXE" ] && command -v osascript >/dev/null 2>&1; then
+    TARGET_EXE="$(osascript -e 'POSIX path of (choose file with prompt "Select Xbox Series executable (.exe) to run with MacBox GDK" of type {"exe"})' 2>/dev/null || true)"
+fi
 [ -n "$TARGET_EXE" ] || {
     echo "macbox: missing <title.exe> argument" >&2
-    echo "Example: ./macbox.sh run --preset balanced /path/to/title.exe" >&2
+    echo "Example: ./macbox.sh /path/to/title.exe" >&2
     exit 1
 }
+
+if [ "$DRY_RUN" -eq 0 ] && [ -f "$TARGET_EXE" ]; then
+    mkdir -p "$HOME/.config/macbox-gdk" 2>/dev/null || true
+    printf '%s\n' "$TARGET_EXE" > "$LAST_TITLE_FILE" 2>/dev/null || true
+fi
+
+if [ "$AUTO_PRESET" -eq 1 ]; then
+    echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|quality|bench)"
+else
+    echo "macbox: using preset '$PRESET'"
+fi
+echo "macbox: controls: click window to capture mouse, F8 to release, WASD move, Space jump, Shift sprint"
 
 export_if_set() {
     if [ -n "$2" ]; then
