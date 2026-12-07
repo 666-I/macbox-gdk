@@ -238,10 +238,37 @@ impl Bits<'_> {
     }
 }
 
+/// One entry of a [`Vlc`]'s lookup table.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// A code's symbol (stored as `i32 as u32`), or the index of the first
+    /// entry of a sub-table.
+    value: u32,
+    /// A code's length, 0 where the primary table holds a sub-table (or an
+    /// unpopulated slot in an incomplete table).
+    len: u8,
+    /// A sub-table's width in bits, 0 for a code or an empty slot.
+    bits: u8,
+}
+
+impl Entry {
+    const EMPTY: Entry = Entry {
+        value: 0,
+        len: 0,
+        bits: 0,
+    };
+}
+
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length.
+/// handed out in table order, each the next free one of its length. Decoding
+/// is an O(1) 2-level lookup: the top `bits` bits of the stream index the
+/// primary table, and longer codes index a secondary sub-table.
 struct Vlc {
-    /// Left-aligned code, length, symbol; sorted by code.
+    /// The 2^`bits` entries of the primary table, then each sub-table.
+    table: Vec<Entry>,
+    /// The primary table's width in bits.
+    bits: u32,
+    #[cfg(test)]
     codes: Vec<(u32, u8, i32)>,
 }
 
@@ -253,16 +280,94 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap_or(1));
+        let bits = (1..=longest)
+            .min_by_key(|&bits| entry_count(&codes, bits) + (1usize << bits))
+            .unwrap_or(1);
+        Vlc {
+            table: lookup_table(&codes, bits),
+            bits,
+            #[cfg(test)]
+            codes,
+        }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
-        bits.pos += len as usize;
-        symbol
+        let mut e = self.table[(v >> (32 - self.bits)) as usize];
+        if e.len == 0 && e.bits > 0 {
+            let shift = 32 - self.bits - u32::from(e.bits);
+            let index = (v >> shift) & ((1 << e.bits) - 1);
+            e = self.table[e.value as usize + index as usize];
+        }
+        if e.len == 0 {
+            bits.pos = bits.end.saturating_add(1);
+            return 0;
+        }
+        bits.pos += usize::from(e.len);
+        e.value as i32
     }
+}
+
+fn sub_tables(codes: &[(u32, u8, i32)], bits: u32) -> Vec<(usize, u8)> {
+    let mut roots: Vec<(usize, u8)> = Vec::new();
+    for &(code, len, _) in codes {
+        if u32::from(len) <= bits {
+            continue;
+        }
+        let index = (code >> (32 - bits)) as usize;
+        match roots.last_mut() {
+            Some(root) if root.0 == index => root.1 = root.1.max(len),
+            _ => roots.push((index, len)),
+        }
+    }
+    roots
+}
+
+fn entry_count(codes: &[(u32, u8, i32)], bits: u32) -> usize {
+    (1usize << bits)
+        + sub_tables(codes, bits)
+            .iter()
+            .map(|&(_, longest)| 1usize << (u32::from(longest) - bits))
+            .sum::<usize>()
+}
+
+fn lookup_table(codes: &[(u32, u8, i32)], bits: u32) -> Vec<Entry> {
+    let answer = |v: u64| codes.partition_point(|c| u64::from(c.0) <= v) - 1;
+    let entry = |i: usize| Entry {
+        value: codes[i].2 as u32,
+        len: codes[i].1,
+        bits: 0,
+    };
+    let mut table = vec![Entry::EMPTY; 1usize << bits];
+    let width = 32 - bits;
+    let mut roots = sub_tables(codes, bits).into_iter().peekable();
+    for index in 0..1usize << bits {
+        let start = (index as u64) << width;
+        let sub_width = match roots.peek().copied() {
+            Some((root, longest)) if root == index => {
+                roots.next();
+                u32::from(longest) - bits
+            }
+            _ => {
+                debug_assert_eq!(answer(start), answer(start + (1u64 << width) - 1));
+                table[index] = entry(answer(start));
+                continue;
+            }
+        };
+        let at = table.len();
+        let base = u32::try_from(at).expect("sub-table index overflows u32");
+        table[index] = Entry {
+            value: base,
+            len: 0,
+            bits: sub_width as u8,
+        };
+        table.resize(at + (1usize << sub_width), Entry::EMPTY);
+        for sub in 0..1usize << sub_width {
+            table[at + sub] = entry(answer(start + ((sub as u64) << (width - sub_width))));
+        }
+    }
+    table
 }
 
 struct Codes {
@@ -555,13 +660,81 @@ impl Channel {
     }
 }
 
+/// Scale factor layout depends only on the normalized sample rate.
+struct ScaleFactorBands {
+    num_sfb: [usize; BLOCK_SIZES],
+    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
+    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+}
+
+impl ScaleFactorBands {
+    const fn new(rate: usize) -> Self {
+        let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
+        let mut num_sfb = [0usize; BLOCK_SIZES];
+        let mut i = 0;
+        while i < BLOCK_SIZES {
+            let subframe_len = FRAME_SAMPLES >> i;
+            let offsets = &mut sfb_offsets[i];
+            let mut band = 1;
+            let mut f = 0;
+            while f < CRITICAL_FREQ.len() && f < MAX_BANDS - 1 {
+                let freq = CRITICAL_FREQ[f];
+                f += 1;
+                if offsets[band - 1] >= subframe_len {
+                    break;
+                }
+                let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
+                if offset > offsets[band - 1] {
+                    offsets[band] = offset;
+                    band += 1;
+                }
+                if offset >= subframe_len {
+                    break;
+                }
+            }
+            offsets[band - 1] = subframe_len;
+            num_sfb[i] = band - 1;
+            i += 1;
+        }
+        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
+        i = 0;
+        while i < BLOCK_SIZES {
+            let mut b = 0;
+            while b < num_sfb[i] {
+                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
+                let mut x = 0;
+                while x < BLOCK_SIZES {
+                    let mut v = 0;
+                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
+                        v += 1;
+                    }
+                    sf_offsets[i][x][b] = v;
+                    x += 1;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        Self {
+            num_sfb,
+            sfb_offsets,
+            sf_offsets,
+        }
+    }
+}
+
+static SCALE_FACTOR_BANDS: [ScaleFactorBands; 4] = [
+    ScaleFactorBands::new(24_000),
+    ScaleFactorBands::new(32_000),
+    ScaleFactorBands::new(44_100),
+    ScaleFactorBands::new(48_000),
+];
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
     channels: usize,
-    num_sfb: [usize; BLOCK_SIZES],
-    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
-    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+    bands: &'static ScaleFactorBands,
     ch: [Channel; 2],
     // Per subframe.
     subframe_len: usize,
@@ -581,52 +754,15 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
         let channels = channels.clamp(1, 2);
-        let rate = match sample_rate {
-            r if r > 44_100 => 48_000,
-            r if r > 32_000 => 44_100,
-            r if r > 24_000 => 32_000,
-            _ => 24_000,
+        let rate_index = match sample_rate {
+            r if r > 44_100 => 3,
+            r if r > 32_000 => 2,
+            r if r > 24_000 => 1,
+            _ => 0,
         };
-        let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
-        let mut num_sfb = [0usize; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            let subframe_len = FRAME_SAMPLES >> i;
-            let offsets = &mut sfb_offsets[i];
-            let mut band = 1;
-            for &freq in CRITICAL_FREQ.iter().take(MAX_BANDS - 1) {
-                if offsets[band - 1] >= subframe_len {
-                    break;
-                }
-                let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
-                if offset > offsets[band - 1] {
-                    offsets[band] = offset;
-                    band += 1;
-                }
-                if offset >= subframe_len {
-                    break;
-                }
-            }
-            offsets[band - 1] = subframe_len;
-            num_sfb[i] = band - 1;
-        }
-        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            for b in 0..num_sfb[i] {
-                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
-                for x in 0..BLOCK_SIZES {
-                    let mut v = 0;
-                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
-                        v += 1;
-                    }
-                    sf_offsets[i][x][b] = v;
-                }
-            }
-        }
         Decoder {
             channels,
-            num_sfb,
-            sfb_offsets,
-            sf_offsets,
+            bands: &SCALE_FACTOR_BANDS[rate_index],
             ch: [Channel::new(), Channel::new()],
             subframe_len: FRAME_SAMPLES,
             channels_for_cur_subframe: 0,
@@ -917,7 +1053,7 @@ impl Decoder {
         let codes = codes();
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = self.sf_offsets[self.table_idx][self.ch[c].table_idx];
+            let sf_offsets = &self.bands.sf_offsets[self.table_idx][self.ch[c].table_idx];
             let ch = &mut self.ch[c];
             let target = 1 - ch.scale_factor_idx;
             ch.scale_factors = target;
@@ -925,7 +1061,7 @@ impl Decoder {
                 let from = ch.saved_scale_factors[ch.scale_factor_idx];
                 for (sf, &offset) in ch.saved_scale_factors[target]
                     .iter_mut()
-                    .zip(&sf_offsets)
+                    .zip(sf_offsets)
                     .take(self.num_bands)
                 {
                     *sf = from[offset];
@@ -1005,7 +1141,7 @@ impl Decoder {
             self.parsed_all_subframes = true;
         }
         self.table_idx = (FRAME_SAMPLES / subframe_len).max(1).ilog2() as usize;
-        self.num_bands = self.num_sfb[self.table_idx];
+        self.num_bands = self.bands.num_sfb[self.table_idx];
         self.subframe_len = subframe_len;
         self.esc_len = (subframe_len - 1).max(1).ilog2() + 1;
 
@@ -1100,7 +1236,7 @@ impl Decoder {
             self.inverse_channel_transform();
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
-            let sfb = self.sfb_offsets[self.table_idx];
+            let sfb = &self.bands.sfb_offsets[self.table_idx];
             let mut tmp = [0f32; FRAME_SAMPLES];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
@@ -1162,7 +1298,7 @@ impl Decoder {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
-        let sfb = self.sfb_offsets[self.table_idx];
+        let sfb = &self.bands.sfb_offsets[self.table_idx];
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
             let range = sfb[band]..sfb[band + 1].min(self.subframe_len);
