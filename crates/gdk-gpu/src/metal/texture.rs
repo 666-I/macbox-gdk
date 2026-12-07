@@ -416,12 +416,14 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     // Pace LRU eviction into small batches so `BY_MEMORY`/`TEXTURES`/`GUARDS`
     // lock hold times stay sub-millisecond even during fast traversal.
-    let max_evict = if unused_b > (384 << 20) {
-        192
-    } else if unused_b > (192 << 20) || !over_hard {
-        128
+    let max_evict = if unused_b > (512 << 20) {
+        1024
+    } else if unused_b > (256 << 20) {
+        512
+    } else if unused_b > (128 << 20) || !over_hard {
+        256
     } else {
-        96
+        128
     };
     if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);

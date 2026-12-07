@@ -1756,6 +1756,7 @@ fn drain_deferred_ids() {
 /// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
 static REAP_WORKER_STATE: Mutex<u64> = Mutex::new(0);
 static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
+static REAP_FREE_QUEUE: Mutex<(Vec<Handle>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
 
 fn kick_reap_worker(frame: u64) {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -1763,18 +1764,44 @@ fn kick_reap_worker(frame: u64) {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
             let mut last_seen = 0u64;
             loop {
-                let frame = {
+                let (frame, objects, memories) = {
                     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    while *g <= last_seen {
+                    loop {
+                        let (objs, mems) = {
+                            let mut fq = REAP_FREE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            (std::mem::take(&mut fq.0), std::mem::take(&mut fq.1))
+                        };
+                        if *g > last_seen || !objs.is_empty() || !mems.is_empty() {
+                            let f = *g;
+                            last_seen = f;
+                            break (f, objs, mems);
+                        }
                         g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
-                    let f = *g;
-                    last_seen = f;
-                    f
                 };
+                if (!objects.is_empty() || !memories.is_empty())
+                    && let Some(m) = super::metal()
+                {
+                    for handle in objects {
+                        m.release(handle);
+                    }
+                    for at in memories {
+                        // SAFETY: memory of ours, no longer read.
+                        unsafe {
+                            windows_sys::Win32::System::Memory::VirtualFree(
+                                at as *mut _,
+                                0,
+                                windows_sys::Win32::System::Memory::MEM_RELEASE,
+                            )
+                        };
+                    }
+                }
+                if frame == 0 {
+                    continue;
+                }
                 let phase = frame % 30;
                 let pressure = super::texture::under_memory_pressure();
-                if phase == 0 || (pressure && phase == 15) {
+                if phase == 0 || (pressure && (phase == 10 || phase == 20)) {
                     super::texture::evict_unused(frame);
                 } else if phase == 10 || (pressure && phase == 25) {
                     evict_cold_spans(frame);
@@ -1790,8 +1817,8 @@ fn kick_reap_worker(frame: u64) {
     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if frame > *g {
         *g = frame;
-        REAP_WORKER_CV.notify_one();
     }
+    REAP_WORKER_CV.notify_one();
 }
 
 /// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
@@ -1856,12 +1883,13 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             }
         });
     }
-    for handle in objects {
-        m.release(handle);
-    }
-    for at in memories {
-        // SAFETY: memory of ours, no longer read.
-        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    if !objects.is_empty() || !memories.is_empty() {
+        {
+            let mut fq = REAP_FREE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            fq.0.extend(objects);
+            fq.1.extend(memories);
+        }
+        kick_reap_worker(frame);
     }
 }
 

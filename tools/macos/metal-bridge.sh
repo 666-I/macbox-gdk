@@ -87,11 +87,14 @@ static int render_barrier_pending;
 static id<MTLResidencySet> residency;
 static id<MTLResidencySet> residency_wraps;
 static id<MTLResidencySet> residency_recent;
+static id<MTLResidencySet> residency_rt;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_added;
 static u64 residency_removed;
 static int residency_wraps_added;
 static u64 residency_wraps_removed;
+static int residency_rt_added;
+static u64 residency_rt_removed;
 static int residency_recent_added;
 static u64 residency_recent_removed;
 static NSString *const WRAP_LABEL = @"wrap";
@@ -795,10 +798,40 @@ static void make_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+static void make_resident_rt(id<MTLAllocation> allocation)
+{
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_rt) {
+        [residency_rt addAllocation:allocation];
+        residency_rt_added = 1;
+    } else if (residency_recent) {
+        [residency_recent addAllocation:allocation];
+        residency_recent_added = 1;
+    } else if (residency) {
+        [residency addAllocation:allocation];
+        residency_added = 1;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
+static void commit_residency_rt(void)
+{
+    os_unfair_lock_lock(&residency_lock);
+    if (residency_rt && (residency_rt_added || residency_rt_removed >= 64)) {
+        [residency_rt commit];
+        residency_rt_added = 0;
+        residency_rt_removed = 0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+}
+
 static void unmake_resident(id<MTLAllocation> allocation)
 {
     os_unfair_lock_lock(&residency_lock);
-    if (residency_recent && [residency_recent containsAllocation:allocation]) {
+    if (residency_rt && [residency_rt containsAllocation:allocation]) {
+        [residency_rt removeAllocation:allocation];
+        residency_rt_removed++;
+    } else if (residency_recent && [residency_recent containsAllocation:allocation]) {
         [residency_recent removeAllocation:allocation];
         residency_recent_removed++;
     } else if (residency_wraps && [residency_wraps containsAllocation:allocation]) {
@@ -973,14 +1006,20 @@ static NTSTATUS init(void *p)
             rdr.label = @"macbox_recent";
             rdr.initialCapacity = 256;
             residency_recent = [device newResidencySetWithDescriptor:rdr error:&e];
+            MTLResidencySetDescriptor *rdrt = [MTLResidencySetDescriptor new];
+            rdrt.label = @"macbox_rt";
+            rdrt.initialCapacity = 2048;
+            residency_rt = [device newResidencySetWithDescriptor:rdrt error:&e];
             if (residency && residency_wraps && residency_recent) {
                 [residency requestResidency];
                 [residency_wraps requestResidency];
                 [residency_recent requestResidency];
+                if (residency_rt) [residency_rt requestResidency];
                 if (!per_cb_residency) {
                     [queue addResidencySet:residency];
                     [queue addResidencySet:residency_wraps];
                     [queue addResidencySet:residency_recent];
+                    if (residency_rt) [queue addResidencySet:residency_rt];
                 }
             }
             init_cache(a->cache);
@@ -6984,7 +7023,7 @@ static NTSTATUS rt_build(void *p)
         } else {
             as = [device newAccelerationStructureWithSize:(NSUInteger)need];
             if (!as) return 0;
-            make_resident(as);
+            make_resident_rt(as);
             a->handle = (u64)(uintptr_t)(__bridge_retained void *)as;
             a->gpu_resource_id = as.gpuResourceID._impl;
             a->as_size = need;
@@ -6998,17 +7037,23 @@ static NTSTATUS rt_build(void *p)
             u64 *words = (u64 *)hdr.contents;
             words[0] = as.gpuResourceID._impl;
             words[1] = 0; // addressOfInstanceContributions
-            make_resident(hdr);
+            make_resident_rt(hdr);
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
-            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+            commit_residency_rt();
         }
 
         if (!rt_queue) {
             pthread_mutex_lock(&submit_lock);
-            if (!rt_queue) rt_queue = [device newCommandQueue];
+            if (!rt_queue) {
+                rt_queue = [device newCommandQueue];
+                if (rt_queue && residency_rt) [rt_queue addResidencySet:residency_rt];
+                if (rt_queue && residency) [rt_queue addResidencySet:residency];
+                if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
+                if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
+            }
             if (!rt_event) rt_event = [device newEvent];
             pthread_mutex_unlock(&submit_lock);
         }

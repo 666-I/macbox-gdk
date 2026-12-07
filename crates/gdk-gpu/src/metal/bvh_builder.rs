@@ -459,24 +459,37 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 *(d.inputs.data as *const D3d12GeomDesc).add(i)
             }
         };
-        if g.ty != 0 || g.tris.vertex_buffer_va == 0 {
-            return;
+        if g.ty != 0 || g.tris.vertex_buffer_va == 0 || g.tris.vertex_count == 0 {
+            continue;
         }
         let swap_corners = (g.tris.vertex_stride & 0x8000) != 0;
         let stride = (g.tris.vertex_stride & 0x7FFF).max(8);
 
         // Decode quantized vertex format 16 or use standard R32G32B32_FLOAT (format 6).
         let (vhandle, voff, vstride) = if g.tris.vertex_format == 6 {
-            let vbytes = u64::from(g.tris.vertex_count).saturating_mul(stride.max(12)).max(12);
-            let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) else {
-                return;
-            };
-            (vplace.handle, vplace.offset, stride.max(12))
+            let eff_stride = stride.max(12);
+            let vbytes = u64::from(g.tris.vertex_count).saturating_mul(eff_stride).max(12);
+            if let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) {
+                (vplace.handle, vplace.offset, eff_stride)
+            } else if is_readable(g.tris.vertex_buffer_va, vbytes as usize)
+                && let Some((sh, soff, sptr)) = alloc_staging(m, vbytes as usize)
+            {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        g.tris.vertex_buffer_va as *const u8,
+                        sptr,
+                        vbytes as usize,
+                    );
+                }
+                (sh, soff, eff_stride)
+            } else {
+                continue;
+            }
         } else if g.tris.vertex_format == 16 && g.tris.vertex_buffer_va >= 32 {
             let vc = g.tris.vertex_count as usize;
             let vlen = vc.saturating_mul(stride as usize);
             if !is_readable(g.tris.vertex_buffer_va - 32, 32 + vlen) {
-                return;
+                continue;
             }
             let hdr_ptr = (g.tris.vertex_buffer_va - 32) as *const [u32; 8];
             let hdr = unsafe { hdr_ptr.read_unaligned() };
@@ -486,7 +499,7 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             let decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
             let bytes = (decoded.len() * 12).max(16);
             let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
-                return;
+                continue;
             };
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -497,14 +510,14 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             }
             (sh, soff, 12)
         } else {
-            return;
+            continue;
         };
 
         let (ihandle, ioff, itype, icount) = if g.tris.index_buffer_va != 0 && g.tris.index_count > 0 {
             if g.tris.index_format == 53 {
                 let tris = (g.tris.index_count as usize) / 3;
                 if !is_readable(g.tris.index_buffer_va, 12) {
-                    return;
+                    continue;
                 }
                 let hdr = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, 12)
@@ -513,17 +526,17 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 let words = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
                 let est = 12 + blocks * 16 + words * 4 + (tris * 6).max(1024);
                 if !is_readable(g.tris.index_buffer_va, est) {
-                    return;
+                    continue;
                 }
                 let isrc = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
                 };
                 let Some(decoded) = decode_format53_indices(isrc, tris, swap_corners) else {
-                    return;
+                    continue;
                 };
                 let bytes = (decoded.len() * 2).max(16);
                 let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
-                    return;
+                    continue;
                 };
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -537,16 +550,44 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 let (it, esz) = match g.tris.index_format {
                     57 => (1u64, 2u64), // R16_UINT
                     42 => (2u64, 4u64), // R32_UINT
-                    _ => return,
+                    _ => continue,
                 };
                 let ibytes = u64::from(g.tris.index_count).saturating_mul(esz).max(esz);
-                let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) else {
-                    return;
-                };
-                (iplace.handle, iplace.offset, it, u64::from(g.tris.index_count))
+                if let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) {
+                    (iplace.handle, iplace.offset, it, u64::from(g.tris.index_count))
+                } else if is_readable(g.tris.index_buffer_va, ibytes as usize)
+                    && let Some((sh, soff, sptr)) = alloc_staging(m, ibytes as usize)
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            g.tris.index_buffer_va as *const u8,
+                            sptr,
+                            ibytes as usize,
+                        );
+                    }
+                    (sh, soff, it, u64::from(g.tris.index_count))
+                } else {
+                    continue;
+                }
             }
         } else {
             (0, 0, 0, 0)
+        };
+        let (thandle, toff) = if g.tris.transform3x4_va != 0 {
+            if let Some(tplace) = super::memory::translate(g.tris.transform3x4_va, 48) {
+                (tplace.handle, tplace.offset)
+            } else if is_readable(g.tris.transform3x4_va, 48)
+                && let Some((sh, soff, sptr)) = alloc_staging(m, 48)
+            {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(g.tris.transform3x4_va as *const u8, sptr, 48);
+                }
+                (sh, soff)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
         };
         geoms.push(RtGeomDesc {
             vertex_buf: vhandle,
@@ -557,8 +598,8 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             index_offset: ioff,
             index_count: icount,
             index_type: itype,
-            transform_buf: 0,
-            transform_offset: 0,
+            transform_buf: thandle,
+            transform_offset: toff,
             opaque: u64::from((g.flags & 1) != 0),
         });
     }
@@ -665,10 +706,11 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 user_id,
             ));
         }
-        // Evict stale BLASes unreferenced for >600 TLAS builds (~30s) when the
-        // map grows past 2,048 entries so residency stays bounded on long runs.
-        if map.len() > 2048 && tlas_gen > 600 {
-            let cutoff = tlas_gen - 600;
+        // Evict stale BLASes unreferenced for >3,600 TLAS builds (~3 min) when
+        // the map grows past 6,144 entries so static buildings never disappear
+        // when rotating the camera while keeping long-run VRAM bounded.
+        if map.len() > 6144 && tlas_gen > 3600 {
+            let cutoff = tlas_gen - 3600;
             let mut evicted = Vec::new();
             map.retain(|_, e| {
                 if e.last_used_tlas < cutoff {
