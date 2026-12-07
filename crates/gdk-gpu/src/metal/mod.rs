@@ -12,6 +12,7 @@ pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
+pub(crate) mod rt;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]

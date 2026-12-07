@@ -39,6 +39,7 @@ mod mac;
 mod mesh;
 mod paired;
 mod quad_swap;
+mod rayquery;
 mod thread_counts;
 mod together;
 pub(crate) mod uav_order;

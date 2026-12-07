@@ -71,7 +71,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 20
+#define ABI 21
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -6808,6 +6808,186 @@ static NTSTATUS poll_gamepad(void *p)
     return 0;
 }
 
+// Hardware ray tracing: Metal BLAS/TLAS prebuild + build + IRRaytracingAccelerationStructureGPUHeader.
+struct rt_geom_desc {
+    u64 vertex_buf;
+    u64 vertex_offset;
+    u64 vertex_stride;
+    u64 vertex_count;
+    u64 index_buf;
+    u64 index_offset;
+    u64 index_count;
+    u64 index_type; // 0 = none, 1 = uint16, 2 = uint32
+    u64 transform_buf;
+    u64 transform_offset;
+    u64 opaque;
+};
+
+struct rt_prebuild_args {
+    u64 kind; // 0 = BLAS, 1 = TLAS
+    u64 count; // num_geoms for BLAS, instance_count for TLAS
+    u64 geoms_ptr; // const struct rt_geom_desc* for BLAS
+    u64 flags;
+    u64 supported;
+    u64 as_size;
+    u64 build_scratch;
+    u64 update_scratch;
+    u64 ok;
+};
+
+struct rt_build_args {
+    u64 kind; // 0 = BLAS, 1 = TLAS
+    u64 count; // num_geoms for BLAS, instance_count for TLAS
+    u64 geoms_ptr; // const struct rt_geom_desc* for BLAS
+    u64 instance_buf; // MTLBuffer handle for TLAS
+    u64 instance_offset;
+    u64 blas_handles_ptr; // const u64* of BLAS handles for TLAS
+    u64 blas_count;
+    u64 flags; // bit 0: sync wait, bit 1: refit existing `handle`
+    u64 handle; // out (or in/out for refit): MTLAccelerationStructure handle
+    u64 header_handle; // out (TLAS): 64-byte IRRaytracingAccelerationStructureGPUHeader MTLBuffer handle
+    u64 header_gpu_va; // out (TLAS): GPU VA of header buffer for IRDescriptorTableSetAccelerationStructure
+    u64 gpu_resource_id; // out: accelerationStructure.gpuResourceID._impl
+    u64 as_size; // out: allocated size in bytes
+    u64 ok;
+};
+
+static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct rt_geom_desc *geoms, u64 count, u64 flags)
+{
+    NSMutableArray<MTLAccelerationStructureTriangleGeometryDescriptor *> *arr = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+    for (u64 i = 0; i < count; i++) {
+        const struct rt_geom_desc *g = &geoms[i];
+        MTLAccelerationStructureTriangleGeometryDescriptor *d = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        if (g->vertex_buf) {
+            d.vertexBuffer = OBJ(g->vertex_buf);
+            d.vertexBufferOffset = (NSUInteger)g->vertex_offset;
+        }
+        d.vertexStride = (NSUInteger)(g->vertex_stride ? g->vertex_stride : 12);
+        d.vertexFormat = MTLAttributeFormatFloat3;
+        if (g->index_buf && g->index_count > 0 && g->index_type != 0) {
+            d.indexBuffer = OBJ(g->index_buf);
+            d.indexBufferOffset = (NSUInteger)g->index_offset;
+            d.indexType = (g->index_type == 1) ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+            d.triangleCount = (NSUInteger)(g->index_count / 3);
+        } else {
+            d.triangleCount = (NSUInteger)(g->vertex_count / 3);
+        }
+        if (g->transform_buf) {
+            d.transformationMatrixBuffer = OBJ(g->transform_buf);
+            d.transformationMatrixBufferOffset = (NSUInteger)g->transform_offset;
+        }
+        d.opaque = g->opaque ? YES : NO;
+        [arr addObject:d];
+    }
+    MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = arr;
+    if (flags & 2) desc.usage = MTLAccelerationStructureUsageRefit;
+    return desc;
+}
+
+static NTSTATUS rt_prebuild(void *p)
+{
+    struct rt_prebuild_args *a = p;
+    a->ok = 0;
+    a->supported = 0;
+    if (!device || !device.supportsRaytracing) return 0;
+    a->supported = 1;
+    @autoreleasepool {
+        MTLAccelerationStructureDescriptor *desc = nil;
+        if (a->kind == 0) {
+            const struct rt_geom_desc *geoms = (const struct rt_geom_desc *)(uintptr_t)a->geoms_ptr;
+            if (a->count > 0 && !geoms) return 0;
+            desc = make_blas_desc(geoms, a->count, a->flags);
+        } else {
+            MTLInstanceAccelerationStructureDescriptor *inst_desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+            inst_desc.instanceCount = (NSUInteger)a->count;
+            if (a->flags & 2) inst_desc.usage = MTLAccelerationStructureUsageRefit;
+            desc = inst_desc;
+        }
+        MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
+        a->as_size = (u64)sz.accelerationStructureSize;
+        a->build_scratch = (u64)sz.buildScratchBufferSize;
+        a->update_scratch = (u64)sz.refitScratchBufferSize;
+        a->ok = 1;
+    }
+    return 0;
+}
+
+static NTSTATUS rt_build(void *p)
+{
+    struct rt_build_args *a = p;
+    a->ok = 0;
+    if (!device || !queue || !device.supportsRaytracing) return 0;
+    @autoreleasepool {
+        MTLAccelerationStructureDescriptor *desc = nil;
+        if (a->kind == 0) {
+            const struct rt_geom_desc *geoms = (const struct rt_geom_desc *)(uintptr_t)a->geoms_ptr;
+            if (a->count > 0 && !geoms) return 0;
+            desc = make_blas_desc(geoms, a->count, a->flags);
+        } else {
+            MTLInstanceAccelerationStructureDescriptor *inst_desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+            inst_desc.instanceCount = (NSUInteger)a->count;
+            if (a->instance_buf) {
+                inst_desc.instanceDescriptorBuffer = OBJ(a->instance_buf);
+                inst_desc.instanceDescriptorBufferOffset = (NSUInteger)a->instance_offset;
+            }
+            inst_desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+            if (a->blas_count > 0 && a->blas_handles_ptr) {
+                const u64 *bh = (const u64 *)(uintptr_t)a->blas_handles_ptr;
+                NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:(NSUInteger)a->blas_count];
+                for (u64 i = 0; i < a->blas_count; i++) {
+                    id<MTLAccelerationStructure> b = OBJ(bh[i]);
+                    if (b) [blases addObject:b];
+                }
+                inst_desc.instancedAccelerationStructures = blases;
+            }
+            if (a->flags & 2) inst_desc.usage = MTLAccelerationStructureUsageRefit;
+            desc = inst_desc;
+        }
+        MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
+        u64 need = (u64)sz.accelerationStructureSize;
+        if (need == 0) need = 256;
+        id<MTLAccelerationStructure> as = [device newAccelerationStructureWithSize:(NSUInteger)need];
+        if (!as) return 0;
+        u64 scratch_sz = (u64)sz.buildScratchBufferSize;
+        if (scratch_sz == 0) scratch_sz = 256;
+        id<MTLBuffer> scratch = [device newBufferWithLength:(NSUInteger)scratch_sz options:MTLResourceStorageModePrivate];
+        if (!scratch) return 0;
+
+        pthread_mutex_lock(&submit_lock);
+        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+        [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+        [enc endEncoding];
+        [cb commit];
+        pthread_mutex_unlock(&submit_lock);
+        if (a->flags & 1) {
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) return 0;
+        }
+
+        make_resident(as);
+        a->handle = (u64)(uintptr_t)(__bridge_retained void *)as;
+        a->gpu_resource_id = as.gpuResourceID._impl;
+        a->as_size = need;
+
+        if (a->kind == 1) {
+            // Allocate 64-byte IRRaytracingAccelerationStructureGPUHeader for metal-shaderconverter.
+            id<MTLBuffer> hdr = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            if (!hdr) return 0;
+            memset(hdr.contents, 0, 64);
+            u64 *words = (u64 *)hdr.contents;
+            words[0] = as.gpuResourceID._impl;
+            words[1] = 0; // addressOfInstanceContributions
+            make_resident(hdr);
+            a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
+            a->header_gpu_va = hdr.gpuAddress;
+        }
+        a->ok = 1;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6829,6 +7009,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     archive_stats,
     poll_mouse,
     poll_gamepad,
+    rt_prebuild,
+    rt_build,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 20;
+pub(crate) const ABI: u64 = 21;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +47,69 @@ pub(crate) enum Call {
     ArchiveStats = 17,
     PollMouse = 18,
     PollGamepad = 19,
+    #[allow(dead_code)]
+    RtPrebuild = 20,
+    #[allow(dead_code)]
+    RtBuild = 21,
+}
+
+/// Triangle geometry descriptor for `RtPrebuild` / `RtBuild` (BLAS).
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RtGeomDesc {
+    pub(crate) vertex_buf: u64,
+    pub(crate) vertex_offset: u64,
+    pub(crate) vertex_stride: u64,
+    pub(crate) vertex_count: u64,
+    pub(crate) index_buf: u64,
+    pub(crate) index_offset: u64,
+    pub(crate) index_count: u64,
+    /// `0` = non-indexed, `1` = uint16, `2` = uint32.
+    pub(crate) index_type: u64,
+    pub(crate) transform_buf: u64,
+    pub(crate) transform_offset: u64,
+    pub(crate) opaque: u64,
+}
+
+/// Hardware raytracing acceleration structure prebuild query (`rt_prebuild`).
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RtPrebuildArgs {
+    /// `0` = BLAS, `1` = TLAS.
+    pub(crate) kind: u64,
+    pub(crate) count: u64,
+    pub(crate) geoms_ptr: u64,
+    pub(crate) flags: u64,
+    pub(crate) supported: u64,
+    pub(crate) as_size: u64,
+    pub(crate) build_scratch: u64,
+    pub(crate) update_scratch: u64,
+    pub(crate) ok: u64,
+}
+
+/// Hardware raytracing BLAS/TLAS build (`rt_build`).
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RtBuildArgs {
+    /// `0` = BLAS, `1` = TLAS.
+    pub(crate) kind: u64,
+    pub(crate) count: u64,
+    pub(crate) geoms_ptr: u64,
+    pub(crate) instance_buf: u64,
+    pub(crate) instance_offset: u64,
+    pub(crate) blas_handles_ptr: u64,
+    pub(crate) blas_count: u64,
+    /// Bit 0: wait for completion; bit 1: allow refit.
+    pub(crate) flags: u64,
+    pub(crate) handle: u64,
+    pub(crate) header_handle: u64,
+    pub(crate) header_gpu_va: u64,
+    pub(crate) gpu_resource_id: u64,
+    pub(crate) as_size: u64,
+    pub(crate) ok: u64,
 }
 
 /// Native macOS GameController.framework reading (`poll_gamepad`).
