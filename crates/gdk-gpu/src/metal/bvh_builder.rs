@@ -273,7 +273,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     shadow_build_batch(count, descs);
-    if hw_rt_candidates_enabled() {
+    if hw_rt_shaders_enabled() {
         return;
     }
     let orig = ORIG_BUILD.load(Ordering::Acquire);

@@ -18,11 +18,6 @@ pub(super) struct OpenQuery {
     traced: V,
 }
 
-struct Traced {
-    hit: V,
-    t: Option<V>,
-}
-
 struct Ray {
     handle: V,
     tmax: V,
@@ -47,7 +42,11 @@ impl Lower<'_> {
                 for k in 0..SPARES {
                     self.write(inst, Reg::V(s.spare + k), zero, None);
                 }
-                let raw_flags = (site.flags & !0x2) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+                let raw_flags = if sites::candidates_enabled() {
+                    (site.flags & !0x2) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+                } else {
+                    (site.flags & !0x2) | 0x1 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+                };
                 if !self.ray_query_pool.contains_key(&raw_flags) {
                     self.s.flags |= super::flags::RAY_QUERY;
                     let i32t = self.s.t.i32;
@@ -57,15 +56,7 @@ impl Lower<'_> {
                 }
                 Ok(())
             }
-            Kind::Query => {
-                let guard = self.guard(b, i)?;
-                let q = self.ray_query(inst, site, guard)?;
-                for &(reg, meaning) in site.outputs {
-                    let v = self.rq_output(inst, reg, meaning, q.hit, q.t)?;
-                    self.write(inst, Reg::V(reg), v, guard);
-                }
-                Ok(())
-            }
+            Kind::Query => self.ray_query_opaque(inst, b, i, s, site),
             Kind::Trace => self.ray_trace(inst, b, i, s, site),
             Kind::Proceed => self.ray_proceed(inst, s),
             Kind::Candidate => self.ray_candidate(inst, b, i, s, site),
@@ -74,35 +65,15 @@ impl Lower<'_> {
         }
     }
 
-    fn rq_output(
+    fn ray_query_opaque(
         &mut self,
         inst: &Inst,
-        reg: u8,
-        meaning: Meaning,
-        hit: V,
-        t: Option<V>,
-    ) -> Result<V, Why> {
-        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
-        Ok(match meaning {
-            Meaning::Hit | Meaning::Instance => self.s.m.select(self.cur, hit, one, zero),
-            Meaning::Zero => zero,
-            Meaning::CommittedTOrEntry => {
-                let entry = inst.read(Reg::V(reg)).ok_or("an unread committed-t output")?;
-                let entry = self.i32_of(entry)?;
-                let t = t.ok_or("a committed-t output without the query's t")?;
-                let t = self.as_int(t);
-                self.s.m.select(self.cur, hit, t, entry)
-            }
-            _ => return Err("an output a query without a candidate body cannot give"),
-        })
-    }
-
-    fn ray_query(
-        &mut self,
-        inst: &Inst,
+        b: usize,
+        i: usize,
+        s: Synthetic,
         site: &sites::Site,
-        guard: Option<V>,
-    ) -> Result<Traced, Why> {
+    ) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
         let Ray {
             handle,
             tmax,
@@ -112,51 +83,139 @@ impl Lower<'_> {
         } = self.site_ray(inst, site)?;
         self.s.flags |= super::flags::RAY_QUERY;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
-        let fls = self.s.m.bool(false);
-        let no_t = self.s.m.f32(0);
-        let gate = self.begin_guarded(guard);
-        let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
-        let (trace, walk, done, join) = (
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
-            self.s.m.new_block(),
+        let (fls, zero, one, no_t) = (
+            self.s.m.bool(false),
+            self.s.m.i32(0),
+            self.s.m.i32(1),
+            self.s.m.f32(0),
         );
-        self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let c0 = self.cur;
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let run = match guard {
+            Some(g) => self.s.m.bin(c0, Bin::And, g, valid),
+            None => valid,
+        };
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        // Force opaque + skip procedural primitives so Apple Silicon's hardware
+        // RT intersector completes traversal in a single Proceed() with zero
+        // shader callbacks.
+        let raw_flags = (site.flags & !0x2) | 0x1 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+        let flags = self.s.m.i32(raw_flags);
+        let rq = match self.ray_query_pool.get(&raw_flags).copied() {
+            Some(rq) => rq,
+            None => self.s.op(d, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]),
+        };
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
         args.extend(origin);
         args.push(tmin);
         args.extend(direction);
         args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        self.s.m.terminate(trace, Term::Br(walk));
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
-        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
-        let one = self.s.m.i32(1);
-        let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        let t = site
-            .needs_t()
-            .then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
-        self.cur = join;
-        let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
-        let mut values = vec![(phi, fls)];
+        self.s.op(d, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        let _ = self.s.op(d, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let hit = self.s.m.cmp(d, pred::EQ, status, one);
+        let needs_t = site.needs_t();
+        let needs_kind = site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
+        let needs_bary = site
+            .outputs
+            .iter()
+            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let needs_fields = !site.loads.is_empty();
+        let t = needs_t
+            .then(|| self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        let front = needs_kind
+            .then(|| self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
+        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
+        let fields = if needs_fields {
+            self.query_fields(d, rq, true)
+        } else {
+            Vec::new()
+        };
+        let mut values = vec![(hit, fls)];
         if let Some(t) = t {
-            let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
-            values.push((phi_t, no_t));
+            values.push((t, no_t));
         }
+        if let Some(front) = front {
+            values.push((front, fls));
+        }
+        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
-        Ok(Traced {
-            hit: out[0],
-            t: t.map(|_| out[1]),
-        })
+        let j = self.cur;
+        let mut cursor = 0usize;
+        let hit = out[cursor];
+        cursor += 1;
+        let t_int = if needs_t {
+            let v = self.as_int(out[cursor]);
+            cursor += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let kind = if needs_kind {
+            let f = out[cursor];
+            cursor += 1;
+            Some(self.hit_kind(j, f))
+        } else {
+            None
+        };
+        let bary_int: Vec<V> = if needs_bary {
+            let b0 = self.as_int(out[cursor]);
+            let b1 = self.as_int(out[cursor + 1]);
+            cursor += 2;
+            vec![b0, b1]
+        } else {
+            Vec::new()
+        };
+        let field_vals: Vec<V> = if needs_fields {
+            out[cursor..]
+                .iter()
+                .map(|&v| self.s.m.select(j, hit, v, zero))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (mut regs, mut vals) = (Vec::new(), Vec::new());
+        for &(reg, meaning) in site.outputs {
+            let at_e = |l: &mut Self| -> Result<V, Why> {
+                let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                l.i32_of(v)
+            };
+            let v = match meaning {
+                Meaning::Hit | Meaning::Instance => self.s.m.select(j, hit, one, zero),
+                Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry => {
+                    let e = at_e(self)?;
+                    let t = t_int.ok_or("a committed-t output without t")?;
+                    self.s.m.select(j, hit, t, e)
+                }
+                Meaning::HitKind => {
+                    let e = at_e(self)?;
+                    let k = kind.ok_or("a hit-kind output without front")?;
+                    self.s.m.select(j, hit, k, e)
+                }
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let e = at_e(self)?;
+                    let v = bary_int[usize::from(meaning == Meaning::BaryJ)];
+                    self.s.m.select(j, hit, v, e)
+                }
+                Meaning::T => return Err("an output an opaque query cannot give"),
+            };
+            regs.push(Reg::V(reg));
+            vals.push(v);
+        }
+        if needs_fields {
+            for (reg, v) in s.committed_fields().into_iter().zip(field_vals) {
+                regs.push(reg);
+                vals.push(v);
+            }
+        }
+        for (reg, v) in regs.into_iter().zip(vals) {
+            self.write(inst, reg, v, guard);
+        }
+        Ok(())
     }
 
     fn site_ray(&mut self, inst: &Inst, site: &sites::Site) -> Result<Ray, Why> {
