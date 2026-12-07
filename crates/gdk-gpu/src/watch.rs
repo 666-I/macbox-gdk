@@ -1608,17 +1608,17 @@ fn hot_open_rule(value: Option<&str>) -> Option<u32> {
     value?.trim().parse().ok().filter(|k| (2..=64).contains(k))
 }
 
-/// [`hot_open_rule`] with a backend default (native Metal defaults to 4 when
+/// [`hot_open_rule`] with a backend default (native Metal defaults to 2 when
 /// `MACBOX_HOT_OPEN` is unset; explicit `0` disables it).
 fn hot_open_with_default(value: Option<&str>, default_metal: bool) -> Option<u32> {
     match value {
         Some(v) => hot_open_rule(Some(v)),
-        None => default_metal.then_some(4),
+        None => default_metal.then_some(2),
     }
 }
 
 /// Takes of an open page after which it is guarded again.
-const RECHECK: u32 = 64;
+const RECHECK: u32 = 180;
 
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.
@@ -3727,9 +3727,9 @@ fn install() {
                     };
                     if is_heap_only(&g, page) {
                         let max_pages = match streak {
-                            1 => 2,
-                            2 => 4,
-                            _ => 8,
+                            1 => 4,
+                            2 => 8,
+                            _ => 16,
                         };
                         let limit = (page + max_pages).min(stripe_end);
                         while end < limit && g.protected.contains(&end) && is_heap_only(&g, end) {
@@ -4271,7 +4271,7 @@ pub(crate) mod tests {
         for off in [None, Some(""), Some("0"), Some("1"), Some("65"), Some("yes")] {
             assert_eq!(hot_open_rule(off), None, "{off:?}");
         }
-        assert_eq!(hot_open_with_default(None, true), Some(4));
+        assert_eq!(hot_open_with_default(None, true), Some(2));
         assert_eq!(hot_open_with_default(None, false), None);
         assert_eq!(hot_open_with_default(Some("0"), true), None);
         assert_eq!(hot_open_with_default(Some("8"), true), Some(8));

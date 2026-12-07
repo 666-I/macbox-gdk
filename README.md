@@ -80,7 +80,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 |---|---|---|---|
 | `MACBOX_PAIRED_WAVES` | `0`, `1` | `1` | Exact paired wave64-to-SIMD32 compute lowering (pairs console lanes `n` and `n+32` in one 32-lane Apple SIMD group). Fixes wave64 artifacts with zero refused shaders. |
 | `MACBOX_METAL_FAST_IR` | `nan`, `1`, `0` | `nan` | Metal IR converter optimization mode. **`nan`** sanitizes sampled NaNs to zero while keeping hardware bounds checks enabled (recommended). |
-| `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `4` (on Metal) | Pages written on `k` consecutive takes are left unguarded to avoid repeated write-fault overhead. Try **`2`** if dense scenes show high `guard_waits_ms` / write-fault counts. |
+| `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `2` (on Metal) | Pages written on `k` consecutive takes are left unguarded (for 180 takes) to avoid repeated write-fault overhead on hot descriptor heaps. |
 | `MACBOX_FAULT_TRACKING` | `0`, `1` | `1` (macOS 27+), `0` (<27) | Page-guard write tracking for title memory. Auto-disabled below macOS 27 due to a Rosetta AVX fault-resume limitation. |
 | `MACBOX_NMT_PAGES` | `0`, `1` | `1` (Metal + fault tracking) | Enables picture-safe staged-copy page-guarding rules to cut streaming write-fault stutters. |
 | `MACBOX_METAL_SERIAL_COMPUTE` | `direct`, `pipeline`, `0`, `1` | `direct` | Compute encoder barrier mode: `direct` (concurrent + implicit barrier on direct compute pipeline switches), `pipeline` (also on indirect switches), `0` (explicit barriers only — fastest, experimental), `1` (strict serial — slowest, debugging). |

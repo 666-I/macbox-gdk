@@ -2895,6 +2895,7 @@ pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>
                         h.depth_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
                     }
                     crate::metal::texture::remove_slot(&old);
+                    h.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
                     h.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                     let null_view = h.slot_nulls[idx_u].load(Ordering::Relaxed);
                     let view = if null_view != 0 { null_view } else { default_stand };

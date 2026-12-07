@@ -292,7 +292,7 @@ pub(crate) fn evict_unused(frame: u64) {
         let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
         (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
-    let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
+    let (live_b, unused_b, target_b, pressure, mut cands, mut cold_live_cands, mut target_cands) = {
         let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -314,8 +314,10 @@ pub(crate) fn evict_unused(frame: u64) {
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
+        let live_floor = if pressure { (total_high / 2).min(512 << 20) } else { total_high * 3 / 4 };
+        let want_cold_live = lb > live_floor && (pressure || lb > total_high);
         let want_target = tb > target_high || pressure;
-        if !want_non_target && !want_target {
+        if !want_non_target && !want_cold_live && !want_target {
             return;
         }
         let min_age: u64 = if pressure {
@@ -325,8 +327,10 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             180
         };
+        let min_cold_live_age: u64 = if pressure { 900 } else { 1800 };
         let min_target_age: u64 = if pressure { 300 } else { 600 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
+        let mut cold_live_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -340,6 +344,8 @@ pub(crate) fn evict_unused(frame: u64) {
                     }
                 } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
+                } else if want_cold_live && ls > 0 && frame.saturating_sub(lu) >= min_cold_live_age {
+                    cold_live_cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
         }
@@ -366,7 +372,9 @@ pub(crate) fn evict_unused(frame: u64) {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
-                if sz >= (2 << 20) && age >= 600 {
+                if (sz >= (2 << 20) && age >= if pressure { 300 } else { 600 })
+                    || (pressure && tb > target_high && sz >= (512 << 10) && age >= 900)
+                {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
@@ -390,7 +398,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        (lb, ub, tb, pressure, cands, target_cands)
+        (lb, ub, tb, pressure, cands, cold_live_cands, target_cands)
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
@@ -471,6 +479,80 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         if !evicted_trackers.is_empty() {
             enqueue_pending_detach(evicted_trackers);
+        }
+        drop(evicted);
+    }
+    // Under memory pressure, safely evict very cold bindless textures (`live_slots > 0`,
+    // untouched for >= 900 frames) by nulling their descriptor-heap slots and marking
+    // them `FORGOTTEN_KEY` via `descriptor::metal::evict_textures`, reclaiming `tex_heaps`
+    // from areas left behind during long open-world travel.
+    if !cold_live_cands.is_empty() {
+        cold_live_cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
+        let live_floor = if pressure { (total_high / 2).min(512 << 20) } else { total_high * 3 / 4 };
+        let min_cold_live_age: u64 = if pressure { 900 } else { 1800 };
+        let mut rem_live = live_b;
+        let mut evicted = Vec::new();
+        let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
+        let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
+        for (_, k, mem, sz) in cold_live_cands {
+            if to_evict.len() >= 128 || rem_live <= live_floor {
+                break;
+            }
+            rem_live = rem_live.saturating_sub(sz);
+            to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
+        }
+        to_evict.sort_unstable_by_key(|&(s, _, _)| s);
+        let mut i = 0;
+        while i < to_evict.len() {
+            let s = to_evict[i].0;
+            let mut j = i + 1;
+            while j < to_evict.len() && to_evict[j].0 == s {
+                j += 1;
+            }
+            let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = map.as_mut() {
+                for &(_, k, mem) in &to_evict[i..j] {
+                    let ok = m.get(&k).is_some_and(|t| {
+                        !t.target && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_cold_live_age
+                    });
+                    if ok && let Some(t) = m.remove(&k) {
+                        t.evicted.store(true, Ordering::Release);
+                        by_remove.push((mem, k));
+                        evicted.push(t);
+                    }
+                }
+            }
+            i = j;
+        }
+        if !by_remove.is_empty() {
+            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bm) = by.as_mut() {
+                for (mem, k) in by_remove {
+                    if let Some(v) = bm.get_mut(&mem) {
+                        v.retain(|x| *x != k);
+                        if v.is_empty() {
+                            bm.remove(&mem);
+                        }
+                    }
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            let mut evicted_b = 0u64;
+            let mut evicted_trackers = Vec::new();
+            for t in &evicted {
+                evicted_b = evicted_b.saturating_add(t.est_bytes);
+                if let Some(tr) = t.take_tracked() {
+                    evicted_trackers.push(tr);
+                }
+            }
+            if evicted_b > 0 {
+                TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(evicted_b))).ok();
+            }
+            if !evicted_trackers.is_empty() {
+                enqueue_pending_detach(evicted_trackers);
+            }
+            crate::descriptor::metal::evict_textures(&evicted);
         }
         drop(evicted);
     }
