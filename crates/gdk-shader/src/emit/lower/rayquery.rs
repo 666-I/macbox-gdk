@@ -251,6 +251,8 @@ impl Lower<'_> {
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
+        let alive = self.s.m.cast(join, Cast::ZExt, traced, i32t);
+        self.write(inst, s.proceed(), alive, None);
         self.ray_queries.insert(s.site, OpenQuery { rq, traced });
         Ok(())
     }
@@ -264,11 +266,17 @@ impl Lower<'_> {
     }
 
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
-        let (rq, traced) = self.open_query(s)?;
+        let (rq, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let prev = inst
+            .read(s.proceed())
+            .ok_or("an unread proceed flag")?;
+        let prev = self.i32_of(prev)?;
         let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let alive = self.s.m.cmp(c, pred::NE, prev, zero);
         let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        self.s.m.terminate(c, Term::CondBr(alive, step, join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         self.s.m.terminate(step, Term::Br(join));
         self.cur = join;
@@ -322,9 +330,18 @@ impl Lower<'_> {
         let (rq, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
-        let gate = self.begin_guarded(guard);
-        let c = self.cur;
+        let pflag = inst
+            .read(s.proceed())
+            .ok_or("an unread proceed flag at candidate")?;
+        let pflag = self.i32_of(pflag)?;
         let zero = self.s.m.i32(0);
+        let active = self.s.m.cmp(self.cur, pred::NE, pflag, zero);
+        let cand_guard = match guard {
+            Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, active)),
+            None => Some(active),
+        };
+        let gate = self.begin_guarded(cand_guard);
+        let c = self.cur;
         let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
         let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
         let bary = body
@@ -374,13 +391,20 @@ impl Lower<'_> {
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
         let d = self.i32_of(d)?;
+        let pflag = inst
+            .read(s.proceed())
+            .ok_or("an unread proceed flag at commit")?;
+        let pflag = self.i32_of(pflag)?;
         let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let active = self.s.m.cmp(c, pred::NE, pflag, zero);
         let (p, value) = match body.commit {
             Commit::Eq(k) => (pred::EQ, k),
             Commit::Ne(k) => (pred::NE, k),
         };
         let want = self.s.m.i32(value);
         let yes = self.s.m.cmp(c, p, d, want);
+        let yes = self.s.m.bin(c, Bin::And, active, yes);
         let yes = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, yes),
             None => yes,

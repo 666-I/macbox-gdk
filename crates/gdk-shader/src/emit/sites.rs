@@ -259,6 +259,9 @@ impl Synthetic {
     fn make_inst(self, offset: usize, wave64: bool) -> Inst {
         let lanes = 1 + u8::from(wave64);
         let mut reads = self.operand_reads(lanes);
+        if matches!(self.kind, Kind::Candidate | Kind::Commit) && !reads.contains(&self.proceed()) {
+            reads.push(self.proceed());
+        }
         let mut writes = Vec::new();
         let mut add_w = |r: Reg| {
             if !writes.contains(&r) {
@@ -281,7 +284,10 @@ impl Synthetic {
                     }
                 }
             }
-            Kind::Trace | Kind::Commit => {}
+            Kind::Trace => {
+                add_w(self.proceed());
+            }
+            Kind::Commit => {}
             Kind::Proceed => {
                 add_w(self.proceed());
             }
@@ -367,7 +373,10 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: LoadSrc, wave64: bool
                 }
                 _ => continue,
             };
-            if let Ok(decoded) = crate::gfx10::decode(&word.to_le_bytes())
+            let mut bytes = [0u8; 8];
+            bytes[..4].copy_from_slice(&word.to_le_bytes());
+            bytes[4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+            if let Ok(decoded) = crate::gfx10::decode(&bytes)
                 && let Some(mut m) = decoded.into_iter().next()
             {
                 m.offset = offset;
@@ -382,7 +391,10 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: LoadSrc, wave64: bool
 }
 
 fn decode_word(word: u32, offset: usize, wave64: bool) -> Result<Inst, &'static str> {
-    let decoded = crate::gfx10::decode(&word.to_le_bytes()).map_err(|_| "decode synthetic")?;
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&word.to_le_bytes());
+    bytes[4..].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+    let decoded = crate::gfx10::decode(&bytes).map_err(|_| "decode synthetic")?;
     let mut m = decoded.into_iter().next().ok_or("decode empty")?;
     m.offset = offset;
     crate::ir::inst_of(m, wave64, 256)
@@ -399,7 +411,7 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
     let hash = hash_container(container_raw);
     let entry = TABLE.iter().find(|e| e.hash == hash)?;
     let base_ord = first_ordinal(hash);
-    let mut next_spare = highest_vgpr(p);
+    let shared_spare = highest_vgpr(p);
 
     struct MatchedSite {
         ord: u32,
@@ -435,23 +447,28 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             continue;
         }
         let (spare, cj) = if let Some(body) = &s.body {
-            if next_spare + u16::from(SPARES) > 256 {
+            if shared_spare + u16::from(SPARES) > 256 {
                 continue;
             }
             let find_inst = |off: usize| -> Option<(usize, usize)> {
-                p.blocks.iter().enumerate().find_map(|(bi, blk)| {
-                    blk.insts
-                        .iter()
-                        .position(|ins| ins.machine.offset == off)
-                        .map(|ii| (bi, ii))
-                })
+                let bi = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, blk)| blk.offset <= off)
+                    .max_by_key(|(_, blk)| blk.offset)
+                    .map(|(bi, _)| bi)?;
+                let ii = p.blocks[bi]
+                    .insts
+                    .iter()
+                    .position(|ins| ins.machine.offset >= off)
+                    .unwrap_or(p.blocks[bi].insts.len());
+                Some((bi, ii))
             };
             let (Some(c_pos), Some(j_pos)) = (find_inst(body.c), find_inst(body.j)) else {
                 continue;
             };
-            let sp = next_spare as u8;
-            next_spare += u16::from(SPARES);
-            (sp, Some((c_pos, j_pos)))
+            (shared_spare as u8, Some((c_pos, j_pos)))
         } else {
             if !s.loads.is_empty() {
                 continue;
@@ -548,9 +565,9 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
                     spare: ms.spare,
                 };
                 let flag = u32::from(ms.spare + PROCEED);
-                // v_cmp_ne_u32_e32 vcc, 0, v<flag>; s_cbranch_vccz
+                // v_cmp_ne_u32_e32 vcc, 0, v<flag>; s_cbranch_vccz -1 (target 0 fits in 4-byte slice)
                 let test = decode_word(0x7C00_0000 | (0xC5 << 17) | (flag << 9) | 128, s.entry, p.wave64)?;
-                let branch = decode_word(0xBF80_0000 | (6 << 16), s.entry, p.wave64)?;
+                let branch = decode_word(0xBF80_0000 | (6 << 16) | 0xFFFF, s.entry, p.wave64)?;
                 let cand_s = Synthetic {
                     kind: Kind::Candidate,
                     site: ms.ord,
@@ -626,3 +643,18 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
 }
 
 fn _check(_: ShaderError) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_synthetic_vcc_branch_words() {
+        let test = decode_word(0x7C00_0000 | (0xC5 << 17) | (16 << 9) | 128, 0x100, false)
+            .expect("v_cmp_ne_u32_e32 must decode");
+        assert_eq!(test.name(), "v_cmp_ne_u32");
+        let branch = decode_word(0xBF80_0000 | (6 << 16) | 0xFFFF, 0x100, false)
+            .expect("s_cbranch_vccz must decode");
+        assert_eq!(branch.name(), "s_cbranch_vccz");
+    }
+}
