@@ -2011,6 +2011,43 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     if nz == 0 { 1 } else { h | 4 }
 }
 
+static VERIFY_FAST: AtomicBool = AtomicBool::new(false);
+static ZERO_PAGE_HITS: AtomicU64 = AtomicU64::new(0);
+static CLEAN_PLAN_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Select the mode for the next frame and return the mode just completed.
+/// Alternating 30-second A/B/B/A blocks compare one continuous camera view.
+pub(crate) fn advance_verify_mode(now: std::time::Instant) -> bool {
+    static MODE: OnceLock<(u8, std::time::Instant)> = OnceLock::new();
+    let &(mode, start) = MODE.get_or_init(|| {
+        let mode = match std::env::var("MACBOX_METAL_CLEAN_VERIFY").as_deref() {
+            Ok("1") => 1,
+            Ok("alternate") => 2,
+            _ => 0,
+        };
+        (mode, now)
+    });
+    if mode == 0 {
+        return false;
+    }
+    let next = mode == 1 || matches!(now.duration_since(start).as_secs() / 30 % 4, 1 | 2);
+    VERIFY_FAST.swap(next, Ordering::Relaxed)
+}
+
+pub(crate) fn take_verify_hits() -> (u64, u64) {
+    (ZERO_PAGE_HITS.swap(0, Ordering::Relaxed), CLEAN_PLAN_SKIPS.swap(0, Ordering::Relaxed))
+}
+
+#[inline]
+fn verify_page_hash(bytes: &[u8], previous: u64, fast: bool, hits: &mut u64) -> u64 {
+    static ZERO: [u8; crate::watch::PAGE] = [0; crate::watch::PAGE];
+    if fast && previous == 1 && ZERO.get(..bytes.len()) == Some(bytes) {
+        *hits += 1;
+        return 1;
+    }
+    hash_bytes(bytes)
+}
+
 fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool {
     if a0 >= b0 {
         return true;
@@ -2484,6 +2521,7 @@ impl MetalTexture {
         }
         .max(self.base_mip);
         let mut pre_dirty_pis: Vec<usize> = Vec::new();
+        let mut need_unhashed = false;
         if is_tracked {
             for &(f, e) in copy {
                 for p in f / page..e.div_ceil(page) {
@@ -2507,7 +2545,6 @@ impl MetalTexture {
                 // before acquiring `with_metal_physical_read` / `WRAPS.read()` so writes
                 // touching only unviewed fine mips return immediately with zero locks.
                 let (mut viewed_lo, mut viewed_hi) = (usize::MAX, 0usize);
-                let mut need_unhashed = false;
                 for sub in 0..sub_count {
                     if (sub as u32 % mips) >= min_mip {
                         if st.hashes[sub] == 0 {
@@ -2552,6 +2589,8 @@ impl MetalTexture {
                 v.resize(len, 0);
             }
         };
+        let fast_verify = VERIFY_FAST.load(Ordering::Relaxed);
+        let mut zero_hits = 0u64;
         let mut run_with_phys = |in_direct_res: bool| {
         // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
         // taking `WRAPS.read()` per dirty page and per subresource.
@@ -2591,7 +2630,7 @@ impl MetalTexture {
                             let slice = unsafe {
                                 std::slice::from_raw_parts((memory + off_lo) as *const u8, off_hi - off_lo)
                             };
-                            hash_bytes(slice)
+                            verify_page_hash(slice, st.page_hashes[pi], fast_verify, &mut zero_hits)
                         };
                         if st.page_hashes[pi] == new_hash {
                             continue;
@@ -2620,7 +2659,7 @@ impl MetalTexture {
                                     n,
                                     false,
                                 );
-                                hash_bytes(&scratch[..n])
+                                verify_page_hash(&scratch[..n], st.page_hashes[pi], fast_verify, &mut zero_hits)
                             };
                             if st.page_hashes[pi] == new_hash {
                                 continue;
@@ -2628,6 +2667,14 @@ impl MetalTexture {
                             changed_pages.push((pi, off_lo, off_hi, new_hash));
                         }
                     });
+                }
+                if fast_verify && changed_pages.is_empty() && !need_unhashed {
+                    // Every viewed subresource already has its initial hash. A full
+                    // page check found no change, so the upload plan would be empty.
+                    CLEAN_PLAN_SKIPS.fetch_add(1, Ordering::Relaxed);
+                    self.sum.store(sum, Ordering::Relaxed);
+                    self.uploading.store(false, Ordering::Release);
+                    return;
                 }
                 let mut merged: Vec<(usize, usize)> = Vec::with_capacity(changed_pages.len());
                 for &(_, a, b, _) in &changed_pages {
@@ -2930,6 +2977,9 @@ impl MetalTexture {
         } else {
             crate::watch::with_metal_physical_read(memory, len, run_with_phys);
         }
+        if zero_hits > 0 {
+            ZERO_PAGE_HITS.fetch_add(zero_hits, Ordering::Relaxed);
+        }
         TILED.with(|buf| {
             let mut slot = buf.borrow_mut();
             if tiled_vec.capacity() > slot.capacity() {
@@ -2942,6 +2992,28 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_page_verification_preserves_the_full_hash() {
+        let page = crate::watch::PAGE;
+        for n in (0..=96).chain([4095, 4096, 4097, page - 1, page, page + 1]) {
+            let mut data = vec![0u8; n];
+            let mut hits = 0;
+            assert_eq!(verify_page_hash(&data, 1, true, &mut hits), hash_bytes(&data));
+            assert_eq!(hits, u64::from(n <= page));
+            for i in [0, n / 2, n.saturating_sub(1)] {
+                if i < n {
+                    data[i] = 128;
+                    let expected = hash_bytes(&data);
+                    assert_ne!(expected, 1);
+                    assert_eq!(verify_page_hash(&data, 1, true, &mut hits), expected);
+                    assert_eq!(verify_page_hash(&data, expected, true, &mut hits), expected);
+                    data[i] = 0;
+                }
+            }
+            assert_eq!(hits, u64::from(n <= page));
+        }
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {

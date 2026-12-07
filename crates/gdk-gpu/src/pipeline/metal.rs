@@ -90,9 +90,14 @@ impl ComputeAccess {
         let mut has_root_srv_desc = false;
         for u in &t.used {
             if u.root == RootType::ResourceHeap {
-                out.read_mask |= 3;
-                out.unbounded_buf_read = true;
-                out.unbounded_tex_read = true;
+                let rm = t.host.heap_read_mask();
+                out.read_mask |= rm;
+                if rm & 1 != 0 {
+                    out.unbounded_buf_read = true;
+                }
+                if rm & 2 != 0 {
+                    out.unbounded_tex_read = true;
+                }
                 continue;
             }
             if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
@@ -135,9 +140,14 @@ impl ComputeAccess {
             }
         }
         if t.host.heap {
-            out.read_mask |= 3;
-            out.unbounded_buf_read = true;
-            out.unbounded_tex_read = true;
+            let rm = t.host.heap_read_mask();
+            out.read_mask |= rm;
+            if rm & 1 != 0 {
+                out.unbounded_buf_read = true;
+            }
+            if rm & 2 != 0 {
+                out.unbounded_tex_read = true;
+            }
         }
         if t.host.memory {
             out.read_mask |= 1;
