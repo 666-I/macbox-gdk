@@ -923,7 +923,7 @@ static void maintain_residency_on_present(u64 frame)
         residency_removed = 0;
         n++;
     }
-    if (residency_recent && residency_recent.allocationCount >= 512 && (frame & 511) == 0) {
+    if (residency_recent && residency_recent.allocationCount >= 128 && (frame & 63) == 0) {
         NSArray<id<MTLAllocation>> *all = residency_recent.allAllocations;
         if (all.count > 0) {
             for (id<MTLAllocation> al in all) [residency_wraps addAllocation:al];

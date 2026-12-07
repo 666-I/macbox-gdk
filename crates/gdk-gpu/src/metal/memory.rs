@@ -1801,11 +1801,13 @@ fn kick_reap_worker(frame: u64) {
                 }
                 let phase = frame % 30;
                 let pressure = super::texture::under_memory_pressure();
-                if phase == 0 || (pressure && (phase == 10 || phase == 20)) {
+                if phase == 0 || (pressure && phase == 15) {
                     super::texture::evict_unused(frame);
-                } else if phase == 10 || (pressure && phase == 25) {
+                }
+                if phase == 10 || (pressure && phase == 25) {
                     evict_cold_spans(frame);
-                } else if phase == 20 {
+                }
+                if phase == 20 {
                     crate::descriptor::metal::evict_unused_typed(frame);
                 }
                 if frame.is_multiple_of(4) && has_buried_pins() {

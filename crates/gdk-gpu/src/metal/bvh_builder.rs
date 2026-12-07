@@ -706,11 +706,11 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 user_id,
             ));
         }
-        // Evict stale BLASes unreferenced for >3,600 TLAS builds (~3 min) when
-        // the map grows past 6,144 entries so static buildings never disappear
-        // when rotating the camera while keeping long-run VRAM bounded.
-        if map.len() > 6144 && tlas_gen > 3600 {
-            let cutoff = tlas_gen - 3600;
+        // Evict stale BLASes unreferenced for >1,200 TLAS builds (~60s) when
+        // the map grows past 1,536 entries so nearby buildings stay resident
+        // on camera rotation while old streamed-out zones free VRAM promptly.
+        if map.len() > 1536 && tlas_gen > 1200 {
+            let cutoff = tlas_gen - 1200;
             let mut evicted = Vec::new();
             map.retain(|_, e| {
                 if e.last_used_tlas < cutoff {
