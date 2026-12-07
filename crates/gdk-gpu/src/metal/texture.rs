@@ -318,14 +318,14 @@ pub(crate) fn evict_unused(frame: u64) {
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
-        let want_target = tb > target_high || pressure;
+        let want_target = tb > (1792 << 20) || (tb > target_high && !pressure);
         if !want_non_target && !want_target {
             return;
         }
         let min_age: u64 = if pressure {
-            4
+            60
         } else if lb + ub > total_high {
-            30
+            90
         } else {
             180
         };
@@ -408,9 +408,9 @@ pub(crate) fn evict_unused(frame: u64) {
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
     let min_age: u64 = if pressure {
-        4
+        60
     } else if live_b + unused_b > total_high {
-        30
+        90
     } else {
         180
     };
