@@ -369,14 +369,6 @@ impl Lower<'_> {
         let mut child = [none; 4];
         let mut key = [zero; 4];
         let fast = self.x.mac.fast_math;
-        let neg_orig_inv = if fast {
-            std::array::from_fn(|a| {
-                let p = self.s.m.bin(c, Bin::Mul, ray.origin[a], ray.inv[a]);
-                self.s.m.bin(c, Bin::Sub, zero, p)
-            })
-        } else {
-            [zero; 3]
-        };
         let inv_pos = if fast {
             std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero))
         } else {
@@ -399,8 +391,13 @@ impl Lower<'_> {
                 }
                 let (mut near, mut far) = (zero, ray.extent);
                 for a in 0..3 {
-                    let tlo = self.fmad(b[a], ray.inv[a], neg_orig_inv[a]);
-                    let thi = self.fmad(b[3 + a], ray.inv[a], neg_orig_inv[a]);
+                    // Use `(b - origin) * inv` rather than `fmad(b, inv, -origin*inv)`:
+                    // for horizontal/axis-aligned rays (`dir == 0`, `inv = ±inf`),
+                    // `fmad` turns every positive box coord into `+inf + -inf = NaN`.
+                    let dlo = self.s.m.bin(c, Bin::Sub, b[a], ray.origin[a]);
+                    let dhi = self.s.m.bin(c, Bin::Sub, b[3 + a], ray.origin[a]);
+                    let tlo = self.s.m.bin(c, Bin::Mul, dlo, ray.inv[a]);
+                    let thi = self.s.m.bin(c, Bin::Mul, dhi, ray.inv[a]);
                     let n = self.s.m.select(c, inv_pos[a], tlo, thi);
                     let x = self.s.m.select(c, inv_pos[a], thi, tlo);
                     // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from

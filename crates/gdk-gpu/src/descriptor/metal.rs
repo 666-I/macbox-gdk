@@ -2734,6 +2734,18 @@ fn typed_view(
         return Err(1);
     }
     let Some(place) = place else {
+        if !unordered && address >= 0x10000 && size <= (1 << 20) {
+            let (vm_state, vm_protect) = vm_state_at(address);
+            if vm_state == "commit" && (vm_protect & 0xFF) != 0 && (vm_protect & 0x101) == 0 {
+                let format = format::pixel(pc);
+                if format != format::mtl::INVALID {
+                    let width = size / bytes;
+                    if width > 0 {
+                        return shadow_typed_view(0, address, width * bytes, dxgi, format, width, bytes, None, meta);
+                    }
+                }
+            }
+        }
         if address >= 0x10000 && crate::unwrapped_views::note() {
             let (below, above) = crate::metal::memory::wrap_neighbours(address as usize);
             let (vm_state, vm_protect) = vm_state_at(address);
