@@ -122,6 +122,8 @@ static int write_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses;
+static _Atomic int hud_compiles_active;
+static _Atomic u64 hud_last_compile_ns;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
@@ -1301,8 +1303,8 @@ struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
     float color[4];
-    uint32_t count0, fps_chars, count1, pad1;
-    uint8_t chars[64];
+    uint32_t count0, fps_chars, count1, count2;
+    uint8_t chars[96];
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1324,10 +1326,10 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 rect;\n"
     "    float4 inv_target;\n"
     "    float4 color;\n"
-    "    uint count0, fps_chars, count1, pad1;\n"
-    "    uchar chars[64];\n"
+    "    uint count0, fps_chars, count1, count2;\n"
+    "    uchar chars[96];\n"
     "};\n"
-    "constant uchar kHudGlyphs[26][7] = {\n"
+    "constant uchar kHudGlyphs[38][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -1354,6 +1356,18 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
     "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
     "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
+    "    {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E},\n" // 26: o
+    "    {0x00,0x00,0x1E,0x11,0x1E,0x10,0x10},\n" // 27: p
+    "    {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E},\n" // 28: i
+    "    {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 29: l
+    "    {0x00,0x00,0x1E,0x11,0x11,0x11,0x11},\n" // 30: n
+    "    {0x00,0x00,0x0F,0x11,0x0F,0x01,0x0E},\n" // 31: g
+    "    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},\n" // 32: T
+    "    {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E},\n" // 33: e
+    "    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11},\n" // 34: x
+    "    {0x04,0x04,0x0E,0x04,0x04,0x05,0x02},\n" // 35: t
+    "    {0x00,0x00,0x11,0x11,0x11,0x11,0x0F},\n" // 36: u
+    "    {0x00,0x00,0x16,0x19,0x10,0x10,0x10},\n" // 37: r
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -1362,6 +1376,8 @@ static NSString *const PRESENT_SOURCE = @
     "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
     "    } else if (gp.y >= 10 && gp.y < 17) {\n"
     "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
+    "    } else if (gp.y >= 20 && gp.y < 27 && h.count2 > 0u) {\n"
+    "        row = 2u; ry = uint(gp.y - 20); cnt = h.count2;\n"
     "    } else {\n"
     "        return false;\n"
     "    }\n"
@@ -1369,7 +1385,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 26u) return false;\n"
+    "    if (g >= 38u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -1395,7 +1411,8 @@ static NSString *const PRESENT_SOURCE = @
     "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
     "    uint row = 0, ci = 0;\n"
     "    if (hud_hit(gp, h, row, ci)) {\n"
-    "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94)) : float3(0.76, 0.84, 0.92);\n"
+    "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94))\n"
+    "                  : ((row == 2u) ? float3(1.00, 0.82, 0.25) : float3(0.76, 0.84, 0.92));\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
     "    uint srow = 0, sci = 0;\n"
@@ -1445,6 +1462,18 @@ static uint8_t hud_char_code(char ch)
     case 'A': return 23;
     case 'M': return 24;
     case 'G': return 25;
+    case 'o': return 26;
+    case 'p': return 27;
+    case 'i': return 28;
+    case 'l': return 29;
+    case 'n': return 30;
+    case 'g': return 31;
+    case 'T': return 32;
+    case 'e': return 33;
+    case 'x': return 34;
+    case 't': return 35;
+    case 'u': return 36;
+    case 'r': return 37;
     default:  return 11;
     }
 }
@@ -1566,10 +1595,23 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->fps_chars = (uint32_t)fps_len;
     hud->count1 = len1;
 
+    u64 last_c = atomic_load(&hud_last_compile_ns);
+    int compiling = (atomic_load(&hud_compiles_active) > 0)
+        || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
+    uint32_t len2 = 0;
+    if (compiling) {
+        const char *row2 = "Compiling Textures";
+        len2 = (uint32_t)strlen(row2);
+        if (len2 > 32) len2 = 32;
+        for (uint32_t i = 0; i < len2; i++) hud->chars[64u + i] = hud_char_code(row2[i]);
+    }
+    hud->count2 = len2;
+
     uint32_t max_len = len0 > len1 ? len0 : len1;
+    if (len2 > max_len) max_len = len2;
     float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
-    float box_h = (17.0f + 6.0f) * sc;
+    float box_h = ((len2 > 0 ? 27.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
@@ -2826,6 +2868,7 @@ static pthread_mutex_t compiler_retry_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static id compile_with_retry(const char *kind_name, NSError **out_error, id (^build)(NSError **))
 {
+    atomic_fetch_add(&hud_compiles_active, 1);
     dispatch_semaphore_t sem = compiler_xpc_sem();
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     NSError *err = nil;
@@ -2843,6 +2886,8 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
         }
         pthread_mutex_unlock(&compiler_retry_lock);
     }
+    atomic_store(&hud_last_compile_ns, now_ns());
+    atomic_fetch_sub(&hud_compiles_active, 1);
     if (out_error) *out_error = err;
     return obj;
 }
