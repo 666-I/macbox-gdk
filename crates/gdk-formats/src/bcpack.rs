@@ -280,10 +280,9 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // All 32 index slots follow the widths directly (pixel 0 is the
+                // first u16, matching console hardware decoding).
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -2432,15 +2431,22 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// The BC7 dictionary as console hardware reads it: the word after the
+    /// widths is pixel 0's index (the widths again in all entries but the
+    /// first), so set 1 holds only the spilled 32nd word when unused.
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+            assert!(
+                ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15],
+                "entry {k}: {:?}",
+                ix.ix
+            );
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
         }
     }
 }
