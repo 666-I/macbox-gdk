@@ -791,14 +791,31 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 32_768 && ranges.len() >= 8 {
+        let (changed, scanned) = if slots_n >= 16_384 {
             use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
-            let chunk = ranges.len().div_ceil(workers);
-            let parts: Vec<(Vec<(u32, u64)>, u64)> = ranges
-                .par_chunks(chunk)
-                .map(|slice| self.scan_changed_ranges(slice, start, step))
-                .collect();
+            let workers = rayon::current_num_threads().clamp(1, 8);
+            let parts: Vec<(Vec<(u32, u64)>, u64)> = if ranges.len() >= workers {
+                let chunk = ranges.len().div_ceil(workers);
+                ranges
+                    .par_chunks(chunk)
+                    .map(|slice| self.scan_changed_ranges(slice, start, step))
+                    .collect()
+            } else {
+                // Split few large contiguous ranges into even chunks so Rayon workers stay busy.
+                let piece = (slots_n as usize).div_ceil(workers).max(2048) as u32;
+                let mut sub: Vec<(u32, u32)> = Vec::with_capacity(workers * 2);
+                for &(mut a, b) in ranges {
+                    let b = b.min(self.count);
+                    while a < b {
+                        let e = a.saturating_add(piece).min(b);
+                        sub.push((a, e));
+                        a = e;
+                    }
+                }
+                sub.par_iter()
+                    .map(|&r| self.scan_changed_ranges(std::slice::from_ref(&r), start, step))
+                    .collect()
+            };
             let total_changed: usize = parts.iter().map(|(c, _)| c.len()).sum();
             let mut merged = Vec::with_capacity(total_changed);
             let mut total_scanned = 0u64;

@@ -4398,23 +4398,29 @@ static NTSTATUS submit(void *p)
                 }
                 if (o[0] == 0 || (o[0] == 1 && rect_expanded_next)) {
                     MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
+                    SEL sel = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
+                    void (*fn)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) =
+                        (void (*)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel];
                     for (u64 r = 0; r < records; r++)
-                        [render drawPrimitives:prim indirectBuffer:scratch indirectBufferOffset:off + 20 * r];
+                        fn(render, sel, prim, scratch, (NSUInteger)(off + 20 * r));
                 } else if (o[0] == 1) {
                     MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
                     MTLIndexType itype = o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
                     __unsafe_unretained id<MTLBuffer> ibuf = OBJ(o[10]);
-                    u64 ioff = o[11];
+                    NSUInteger ioff = (NSUInteger)o[11];
+                    SEL sel = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:);
+                    void (*fn)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) =
+                        (void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel];
                     for (u64 r = 0; r < records; r++)
-                        [render drawIndexedPrimitives:prim indexType:itype indexBuffer:ibuf indexBufferOffset:ioff
-                                       indirectBuffer:scratch indirectBufferOffset:off + 20 * r];
+                        fn(render, sel, prim, itype, ibuf, ioff, scratch, (NSUInteger)(off + 20 * r));
                 } else {
                     MTLSize obj_tg = MTLSizeMake(1, 1, 1);
                     MTLSize mesh_tg = MTLSizeMake(o[8], o[9], o[10]);
+                    SEL sel = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
+                    void (*fn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) =
+                        (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize))[(id)render methodForSelector:sel];
                     for (u64 r = 0; r < records; r++)
-                        [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
-                                           threadsPerObjectThreadgroup:obj_tg
-                                             threadsPerMeshThreadgroup:mesh_tg];
+                        fn(render, sel, scratch, (NSUInteger)(off + 20 * r), obj_tg, mesh_tg);
                 }
                 rect_expanded_next = 0;
                 break;
@@ -4522,7 +4528,7 @@ static NTSTATUS submit(void *p)
                         render_dirty = 0;
                     }
                 }
-                if (rfence_armed) render_barrier_pending = 1;
+                if (rfence_armed && (header & K_BARRIER_NO_RENDER) == 0) render_barrier_pending = 1;
                 END_BLIT
                 break;
             }

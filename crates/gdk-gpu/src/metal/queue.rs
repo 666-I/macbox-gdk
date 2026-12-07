@@ -776,7 +776,7 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
-                        const MAX_MERGED_WORDS: usize = 56_000;
+                        const MAX_MERGED_WORDS: usize = 96_000;
                         while matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })

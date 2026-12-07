@@ -390,6 +390,8 @@ const WAVE_TEX_CAP: usize = 128;
 struct DispatchAccess {
     buf_reads: Vec<(u64, u64)>,
     buf_writes: Vec<(u64, u64)>,
+    buf_write_handles: Vec<(Handle, Option<(u64, u64)>)>,
+    buf_write_handles_overflow: bool,
     tex_reads: Vec<u64>,
     tex_writes: Vec<u64>,
     unk_buf_r: bool,
@@ -402,6 +404,8 @@ impl DispatchAccess {
     fn clear(&mut self) {
         self.buf_reads.clear();
         self.buf_writes.clear();
+        self.buf_write_handles.clear();
+        self.buf_write_handles_overflow = false;
         self.tex_reads.clear();
         self.tex_writes.clear();
         self.unk_buf_r = false;
@@ -436,6 +440,8 @@ struct ComputeWave {
     active: bool,
     buf_reads: Vec<(u64, u64)>,
     buf_writes: Vec<(u64, u64)>,
+    buf_write_handles: Vec<(Handle, Option<(u64, u64)>)>,
+    buf_write_handles_overflow: bool,
     tex_reads: Vec<u64>,
     tex_writes: Vec<u64>,
     unk_buf_r: bool,
@@ -483,6 +489,8 @@ impl ComputeWave {
         self.active = false;
         self.buf_reads.clear();
         self.buf_writes.clear();
+        self.buf_write_handles.clear();
+        self.buf_write_handles_overflow = false;
         self.tex_reads.clear();
         self.tex_writes.clear();
         self.unk_buf_r = false;
@@ -521,6 +529,8 @@ impl ComputeWave {
         if scope & 1 != 0 {
             self.buf_reads.clear();
             self.buf_writes.clear();
+            self.buf_write_handles.clear();
+            self.buf_write_handles_overflow = false;
             self.unk_buf_r = false;
             self.unk_buf_w = false;
             self.pending_barrier_scope &= !1;
@@ -593,8 +603,25 @@ impl ComputeWave {
             if self.buf_writes.len() + acc.buf_writes.len() > WAVE_BUF_CAP {
                 self.unk_buf_w = true;
                 self.buf_writes.clear();
+                self.buf_write_handles.clear();
+                self.buf_write_handles_overflow = true;
             } else {
                 self.buf_writes.extend_from_slice(&acc.buf_writes);
+            }
+            if acc.buf_write_handles_overflow {
+                self.buf_write_handles_overflow = true;
+                self.buf_write_handles.clear();
+            } else if !self.buf_write_handles_overflow {
+                for &item in &acc.buf_write_handles {
+                    if !self.buf_write_handles.iter().any(|&(h, _)| h == item.0) {
+                        if self.buf_write_handles.len() >= 8 {
+                            self.buf_write_handles_overflow = true;
+                            self.buf_write_handles.clear();
+                            break;
+                        }
+                        self.buf_write_handles.push(item);
+                    }
+                }
             }
         }
         if !self.unk_tex_r {
@@ -1239,6 +1266,19 @@ impl Recording {
                                 let range = (pl.gpu, pl.gpu.saturating_add(len));
                                 if is_uav {
                                     acc.buf_writes.push(range);
+                                    if pl.handle != 0 && pl.left as u64 >= len && !acc.buf_write_handles_overflow {
+                                        if !acc.buf_write_handles.iter().any(|&(h, _)| h == pl.handle) {
+                                            if acc.buf_write_handles.len() < 8 {
+                                                acc.buf_write_handles.push((pl.handle, Some((address, len))));
+                                            } else {
+                                                acc.buf_write_handles_overflow = true;
+                                                acc.buf_write_handles.clear();
+                                            }
+                                        }
+                                    } else {
+                                        acc.buf_write_handles_overflow = true;
+                                        acc.buf_write_handles.clear();
+                                    }
                                 } else {
                                     acc.buf_reads.push(range);
                                 }
@@ -1282,6 +1322,8 @@ impl Recording {
                                     let range = (gpu, gpu.saturating_add(bsize));
                                     if is_uav {
                                         acc.buf_writes.push(range);
+                                        acc.buf_write_handles_overflow = true;
+                                        acc.buf_write_handles.clear();
                                     } else {
                                         acc.buf_reads.push(range);
                                     }
@@ -1357,7 +1399,42 @@ impl Recording {
                     self.wave.pending_barrier_global = false;
                 }
             } else {
-                self.current.stream.barrier_scoped(flags);
+                // Even for NULL-resource UAV barriers, if every write in `emit_scope`
+                // has a concrete tracked Metal handle (<= 8 total), synchronize only
+                // those exact resources instead of draining the entire GPU.
+                let mut wave_res: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+                let mut exact = true;
+                if emit_scope & 1 != 0 {
+                    if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
+                        wave_res.extend_from_slice(&self.wave.buf_write_handles);
+                    } else {
+                        exact = false;
+                    }
+                }
+                if exact && emit_scope & 2 != 0 {
+                    if !self.wave.unk_tex_w && !self.wave.tex_writes.is_empty() {
+                        for &th in &self.wave.tex_writes {
+                            if th == 0 {
+                                exact = false;
+                                break;
+                            }
+                            if !wave_res.iter().any(|&(h, _)| h == th) {
+                                if wave_res.len() >= 8 {
+                                    exact = false;
+                                    break;
+                                }
+                                wave_res.push((th, None));
+                            }
+                        }
+                    } else {
+                        exact = false;
+                    }
+                }
+                if exact && !wave_res.is_empty() && wave_res.len() <= 8 {
+                    self.emit_barrier_with_res(flags, &wave_res);
+                } else {
+                    self.current.stream.barrier_scoped(flags);
+                }
                 self.wave.clear_domain(emit_scope);
             }
         } else if self.wave.pending_barrier_scope != 0 {
