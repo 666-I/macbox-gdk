@@ -23,18 +23,25 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 `./setup.sh` automatically installs Rust (`x86_64-pc-windows-gnullvm`), builds patched x86_64 CrossOver Wine, extracts `D3DMetal.framework` and `libmetalirconverter.dylib` (auto-detected from `~/Downloads` if `GPTK_DMG` is omitted), compiles the native Metal bridge (`target/metal`), and builds `gdk-run.exe`.
 
-### 2. Run a title (recommended optimized Metal baseline)
+### 2. Run a title (using `./macbox.sh` CLI)
 
-Always launch through `tools/macos/run.sh` rather than invoking `gdk-run.exe` directly. `run.sh` automatically sets the verified Apple Silicon Metal defaults and converts POSIX paths to Wine `Z:\...` paths.
+Use `./macbox.sh` so you never have to prefix `MACBOX_*` environment variables by hand. It supports presets (`low-ram`, `balanced`, `quality`, `bench`), clean `--flag` / `--no-flag` overrides, `--dry-run`, and `./macbox.sh test`:
 
 ```bash
-MACBOX_GPU=metal \
-MACBOX_METAL_RETINA=0 \
-MACBOX_METAL_RT_COMPRESS=1 \
-MACBOX_WINDOW_MAX=1280x720 \
-MACBOX_METAL_MAX_TEX_DIM=256 \
-  tools/macos/run.sh run --execute /path/to/your/title/executable.exe
+# 24 GiB Mac (Series S, 1280x720, RT compress, 256px tex cap, MetalFX FG on)
+./macbox.sh run --preset balanced /path/to/your/title/executable.exe
+
+# 16 GiB MacBook (lowest RAM footprint, 128px tex cap, FG off)
+./macbox.sh run --preset low-ram /path/to/your/title/executable.exe
+
+# Override any flag on top of a preset (or inspect with --dry-run)
+./macbox.sh run --preset balanced --no-fg --quiet --data-dir /path/to/data /path/to/your/title/executable.exe
+
+# Full flag reference
+./macbox.sh --help
 ```
+
+*(You can still invoke `tools/macos/run.sh` directly with `MACBOX_*` environment variables if you prefer.)*
 
 > **Tip — Local SSD & pre-warming:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree) and on a **local SSD** rather than a network share (streaming titles rely heavily on random DirectStorage IOPS). To avoid first-run shader compile stutters, you can pre-warm pipelines into your local cache beforehand:
 > ```bash
