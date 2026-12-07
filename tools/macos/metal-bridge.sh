@@ -6954,18 +6954,6 @@ static NTSTATUS rt_build(void *p)
         id<MTLBuffer> scratch = [device newBufferWithLength:(NSUInteger)scratch_sz options:MTLResourceStorageModePrivate];
         if (!scratch) return 0;
 
-        pthread_mutex_lock(&submit_lock);
-        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
-        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
-        [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
-        [enc endEncoding];
-        [cb commit];
-        pthread_mutex_unlock(&submit_lock);
-        if (a->flags & 1) {
-            [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) return 0;
-        }
-
         make_resident(as);
         a->handle = (u64)(uintptr_t)(__bridge_retained void *)as;
         a->gpu_resource_id = as.gpuResourceID._impl;
@@ -6986,6 +6974,20 @@ static NTSTATUS rt_build(void *p)
             a->header_gpu_va = hdr.gpuAddress;
         }
         commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+
+        pthread_mutex_lock(&submit_lock);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+        if (fence) [enc waitForFence:fence];
+        [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+        if (fence) [enc updateFence:fence];
+        [enc endEncoding];
+        [cb commit];
+        pthread_mutex_unlock(&submit_lock);
+        if (a->flags & 1) {
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) return 0;
+        }
         a->ok = 1;
     }
     return 0;
