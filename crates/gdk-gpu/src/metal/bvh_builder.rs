@@ -270,9 +270,6 @@ pub extern "system" fn rehydrate(
     cpu: *const u64,
 ) -> i32 {
     shadow_build_batch(count, descs);
-    if hw_rt_shaders_enabled() {
-        return 0;
-    }
     let orig = ORIG_REHYDRATE.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "system" fn(usize, usize, u32, *const u8, *const u64) -> i32 =
@@ -293,9 +290,6 @@ pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(dest, source);
-    }
-    if hw_rt_shaders_enabled() {
-        return;
     }
     let orig = ORIG_COPY.load(Ordering::Acquire);
     if orig != 0 {
