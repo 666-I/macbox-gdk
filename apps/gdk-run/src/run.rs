@@ -223,10 +223,26 @@ pub fn run(
         Unimplemented::Trap => UnimplementedPolicy::Trap,
         Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
     };
+    struct BvhHookResolver<'a, R>(&'a R);
+    impl<R: gdk_loader::ImportResolver> gdk_loader::ImportResolver for BvhHookResolver<'_, R> {
+        fn resolve(&self, dll: &str, symbol: &gdk_pe::ImportSymbol) -> gdk_loader::Resolution {
+            let res = self.0.resolve(dll, symbol);
+            if dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+                && let gdk_loader::Resolution::Title(orig) = res
+                && let gdk_pe::ImportSymbol::Name(name) = symbol
+                && let Some(hook) = gdk_gpu::hook_bvh_builder_symbol(name, orig)
+            {
+                return gdk_loader::Resolution::Hle(hook);
+            }
+            res
+        }
+    }
+
     let with_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_hooks = BvhHookResolver(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -243,7 +259,7 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&with_hooks, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(0);

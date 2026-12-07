@@ -19,6 +19,18 @@
 // mac: `MACBOX_AB`, one switch flipped while running; plain std,
 // so its tests run everywhere.
 mod ab;
+
+/// Intercepts standard `XboxBvhBuilder.dll` C++ exports for Metal hardware RT
+/// (`MACBOX_METAL_HW_RT=1`). Returns `None` when disabled or unrecognized.
+#[cfg(windows)]
+pub fn hook_bvh_builder_symbol(symbol: &str, original: usize) -> Option<usize> {
+    metal::bvh_builder::hook_symbol(symbol, original)
+}
+
+#[cfg(not(windows))]
+pub fn hook_bvh_builder_symbol(_symbol: &str, _original: usize) -> Option<usize> {
+    None
+}
 #[cfg(windows)]
 mod alias;
 // mac: stage 2's GPU side (`MACBOX_ALIAS_PHYSICAL=gpu`).

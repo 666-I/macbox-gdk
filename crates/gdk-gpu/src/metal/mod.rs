@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod bridge;
+pub mod bvh_builder;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;

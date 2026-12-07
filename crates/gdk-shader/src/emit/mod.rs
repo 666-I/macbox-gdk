@@ -268,6 +268,7 @@ mod census_tests;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 mod container;
+mod rayquery_match;
 #[cfg(test)]
 mod code_table_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.
