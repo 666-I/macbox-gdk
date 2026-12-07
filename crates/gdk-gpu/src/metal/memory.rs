@@ -685,7 +685,9 @@ fn select_evictable_spans(
 fn evict_cold_spans(frame: u64) {
     const OWNED_BYTES_LIMIT: u64 = 16 << 20;
     const OWNED_COUNT_LIMIT: usize = 24;
-    const MAX_EVICT: usize = 256;
+    // Cap per-pass evictions so `BUILDING.write()` never stalls descriptor sync
+    // or submission threads for tens of milliseconds during fast streaming.
+    const MAX_EVICT: usize = 32;
     let pressure = super::texture::under_memory_pressure();
     let ws = super::working_set();
     let low_mem = ws > 0 && ws <= (12 << 30);
@@ -1754,15 +1756,17 @@ fn drain_deferred_ids() {
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     if frame > 0 {
-        if frame.is_multiple_of(30) {
+        // Stagger periodic eviction passes across the 30-frame cycle so they
+        // never stack on the same present frame (and never scan 30k+ textures
+        // on every single frame under memory pressure).
+        let phase = frame % 30;
+        let pressure = super::texture::under_memory_pressure();
+        if phase == 0 || (pressure && phase == 15) {
             super::texture::evict_unused(frame);
+        } else if phase == 10 || (pressure && phase == 25) {
             evict_cold_spans(frame);
+        } else if phase == 20 {
             crate::descriptor::metal::evict_unused_typed(frame);
-        } else if super::texture::under_memory_pressure() {
-            super::texture::evict_unused(frame);
-            if frame.is_multiple_of(10) {
-                evict_cold_spans(frame);
-            }
         }
         if frame.is_multiple_of(4) && has_buried_pins() {
             crate::list::metal::release_buried_segment_pins();
