@@ -414,15 +414,14 @@ pub(crate) fn evict_unused(frame: u64) {
     } else {
         180
     };
-    // Spread normal LRU trimming across calls so releasing cold Metal textures
-    // never stalls a frame, while scaling up when dead textures pile up during
-    // fast traversal so `tex_unused` cannot push wired RAM into swap.
+    // Pace LRU eviction into small batches so `BY_MEMORY`/`TEXTURES`/`GUARDS`
+    // lock hold times stay sub-millisecond even during fast traversal.
     let max_evict = if unused_b > (384 << 20) {
-        512
+        192
     } else if unused_b > (192 << 20) || !over_hard {
-        256
-    } else {
         128
+    } else {
+        96
     };
     if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
@@ -505,7 +504,7 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
         for (_, k, mem, sz) in target_cands {
-            if to_evict.len() >= 64 || (!pressure && rem_target <= target_floor) {
+            if to_evict.len() >= 32 || (!pressure && rem_target <= target_floor) {
                 break;
             }
             rem_target = rem_target.saturating_sub(sz);

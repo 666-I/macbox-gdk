@@ -1751,25 +1751,62 @@ fn drain_deferred_ids() {
     }
 }
 
+/// Background maintenance worker (`macbox metal reap`) that runs periodic
+/// texture/span/typed-view eviction off `macbox metal submit` so GPU command
+/// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
+static REAP_WORKER_STATE: Mutex<u64> = Mutex::new(0);
+static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn kick_reap_worker(frame: u64) {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
+            let mut last_seen = 0u64;
+            loop {
+                let frame = {
+                    let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    while *g <= last_seen {
+                        g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let f = *g;
+                    last_seen = f;
+                    f
+                };
+                let phase = frame % 30;
+                let pressure = super::texture::under_memory_pressure();
+                if phase == 0 || (pressure && phase == 15) {
+                    super::texture::evict_unused(frame);
+                } else if phase == 10 || (pressure && phase == 25) {
+                    evict_cold_spans(frame);
+                } else if phase == 20 {
+                    crate::descriptor::metal::evict_unused_typed(frame);
+                }
+                if frame.is_multiple_of(4) && has_buried_pins() {
+                    crate::list::metal::release_buried_segment_pins();
+                }
+            }
+        });
+    });
+    let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if frame > *g {
+        *g = frame;
+        REAP_WORKER_CV.notify_one();
+    }
+}
+
 /// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     if frame > 0 {
-        // Stagger periodic eviction passes across the 30-frame cycle so they
-        // never stack on the same present frame (and never scan 30k+ textures
-        // on every single frame under memory pressure).
         let phase = frame % 30;
-        let pressure = super::texture::under_memory_pressure();
-        if phase == 0 || (pressure && phase == 15) {
-            super::texture::evict_unused(frame);
-        } else if phase == 10 || (pressure && phase == 25) {
-            evict_cold_spans(frame);
-        } else if phase == 20 {
-            crate::descriptor::metal::evict_unused_typed(frame);
-        }
-        if frame.is_multiple_of(4) && has_buried_pins() {
-            crate::list::metal::release_buried_segment_pins();
+        let need_bg = phase == 0
+            || phase == 10
+            || phase == 20
+            || (frame.is_multiple_of(4) && has_buried_pins())
+            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure());
+        if need_bg {
+            kick_reap_worker(frame);
         }
     }
     let Some(m) = super::metal() else { return };
