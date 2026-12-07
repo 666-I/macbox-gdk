@@ -280,12 +280,14 @@ pub(crate) fn evict_unused(frame: u64) {
         crate::console::Console::SeriesX => 14 << 30,
         crate::console::Console::SeriesS => 8 << 30,
     };
+    let low_mem = ws > 0 && ws <= (12 << 30);
     let (unused_high, unused_low, total_high, hard_high, target_high) = if ws > 0 {
         let uh = (ws / 16).clamp(128 << 20, 512 << 20);
         let ul = uh / 2;
-        let th = (console_ram / 4).min(ws / 6).clamp(512 << 20, 2 << 30);
-        let hh = (ws / 4).clamp(768 << 20, 3 << 30).max(th);
-        let rth = (ws / 16).clamp(512 << 20, 1024 << 20);
+        let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
+        let th = (console_ram / 4).min(ws / 6).clamp(th_floor, 2 << 30);
+        let hh = (ws / 4).clamp(if low_mem { 512 << 20 } else { 768 << 20 }, 3 << 30).max(th);
+        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, 1024 << 20);
         (uh, ul, th, hh, rth)
     } else {
         let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
@@ -314,7 +316,13 @@ pub(crate) fn evict_unused(frame: u64) {
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
-        let live_floor = if pressure { (total_high / 2).min(512 << 20) } else { total_high * 3 / 4 };
+        let live_floor = if low_mem {
+            256 << 20
+        } else if pressure {
+            (total_high / 2).min(384 << 20)
+        } else {
+            total_high * 3 / 4
+        };
         let want_cold_live = lb > live_floor && (pressure || lb > total_high);
         let want_target = tb > target_high || pressure;
         if !want_non_target && !want_cold_live && !want_target {
@@ -327,8 +335,20 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             180
         };
-        let min_cold_live_age: u64 = if pressure { 900 } else { 1800 };
-        let min_target_age: u64 = if pressure { 300 } else { 600 };
+        let min_cold_live_age: u64 = if low_mem && pressure {
+            300
+        } else if pressure {
+            600
+        } else {
+            1800
+        };
+        let min_target_age: u64 = if low_mem && pressure {
+            180
+        } else if pressure {
+            300
+        } else {
+            600
+        };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut cold_live_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
@@ -372,8 +392,8 @@ pub(crate) fn evict_unused(frame: u64) {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
-                if (sz >= (2 << 20) && age >= if pressure { 300 } else { 600 })
-                    || (pressure && tb > target_high && sz >= (512 << 10) && age >= 900)
+                if (sz >= (2 << 20) && age >= if low_mem && pressure { 180 } else if pressure { 300 } else { 600 })
+                    || (pressure && tb > target_high && sz >= if low_mem { 256 << 10 } else { 512 << 10 } && age >= if low_mem { 300 } else { 900 })
                 {
                     target_cands.push((lu, k, mem, sz));
                     continue;
@@ -488,8 +508,20 @@ pub(crate) fn evict_unused(frame: u64) {
     // from areas left behind during long open-world travel.
     if !cold_live_cands.is_empty() {
         cold_live_cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
-        let live_floor = if pressure { (total_high / 2).min(512 << 20) } else { total_high * 3 / 4 };
-        let min_cold_live_age: u64 = if pressure { 900 } else { 1800 };
+        let live_floor = if low_mem {
+            256 << 20
+        } else if pressure {
+            (total_high / 2).min(384 << 20)
+        } else {
+            total_high * 3 / 4
+        };
+        let min_cold_live_age: u64 = if low_mem && pressure {
+            300
+        } else if pressure {
+            600
+        } else {
+            1800
+        };
         let mut rem_live = live_b;
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();

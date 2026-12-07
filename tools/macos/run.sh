@@ -66,6 +66,21 @@ if [ "$MACBOX_GPU" = metal ]; then
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
+# Auto-tune Metal memory defaults for <=16 GiB and <=24 GiB Apple Silicon Macs
+# (explicit user environment variables always win via `d`).
+HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
+    if [ "$HOST_RAM_BYTES" -le 17179869184 ]; then
+        d MACBOX_METAL_RETINA 0
+        d MACBOX_METAL_RT_COMPRESS 1
+        d MACBOX_METAL_MAX_TEX_DIM 128
+        d MACBOX_WINDOW_MAX 1280x720
+        d MACBOX_METALFX_FG 0
+    elif [ "$HOST_RAM_BYTES" -le 25769803776 ]; then
+        d MACBOX_METAL_RT_COMPRESS 1
+    fi
+fi
+
 # Generic Apple Silicon / RDNA2 wave64-to-SIMD32 / DirectStorage compatibility
 # defaults (override any switch in your environment).
 # macOS 26.x Rosetta cannot resume 32-byte AVX stores across write-guarded

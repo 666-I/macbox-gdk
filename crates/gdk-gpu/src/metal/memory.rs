@@ -677,26 +677,66 @@ fn select_evictable_spans(
     out
 }
 
-/// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
-/// keeping `MTLResidencySet` bounded during long streaming / driving sessions
-/// without ever invalidating active descriptor slots.
+/// Evicts subsumed and cold owned spans, keeping `MTLResidencySet` bounded
+/// during long streaming / driving sessions. Filters out descriptor-heap-pinned
+/// spans before applying `MAX_EVICT` so long-lived `spans_buf` cannot
+/// head-of-line block eviction of cold `spans_root`, and under memory pressure
+/// also safely evicts very cold pinned `spans_buf` (nulling their slots via
+/// `wrap_gone` so they re-mirror cleanly if ever touched again).
 fn evict_cold_spans(frame: u64) {
     const OWNED_BYTES_LIMIT: u64 = 16 << 20;
     const OWNED_COUNT_LIMIT: usize = 24;
     const MAX_EVICT: usize = 256;
-    let candidates = {
+    let pressure = super::texture::under_memory_pressure();
+    let ws = super::working_set();
+    let low_mem = ws > 0 && ws <= (12 << 30);
+    let raw_snap: Vec<(usize, usize, bool, u64, u64)> = {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         if spans.is_empty() {
             return;
         }
-        let snap: Vec<(usize, usize, bool, u64)> = spans
+        spans
             .iter()
-            .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
-            .collect();
-        let owned_cnt = snap.iter().filter(|x| x.2).count();
-        let min_age = if owned_cnt > 128 { 30 } else { 60 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
+            .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed), w.wrap_id))
+            .collect()
     };
+    let mut unpinned: Vec<(usize, usize, bool, u64)> = Vec::with_capacity(raw_snap.len());
+    let mut cold_pinned: Vec<(u64, usize, usize)> = Vec::new();
+    let pinned_min_age: u64 = if low_mem { 300 } else { 600 };
+    for (s, l, owned, lu, wid) in raw_snap {
+        if crate::descriptor::metal::has_live_uses(wid) {
+            if pressure && owned && frame.saturating_sub(lu) >= pinned_min_age {
+                cold_pinned.push((lu, s, l));
+            }
+        } else {
+            unpinned.push((s, l, owned, lu));
+        }
+    }
+    let owned_cnt = unpinned.iter().filter(|x| x.2).count();
+    let min_age = if low_mem || pressure {
+        15
+    } else if owned_cnt > 128 {
+        30
+    } else {
+        60
+    };
+    let mut candidates: Vec<((usize, usize), bool)> = select_evictable_spans(
+        &unpinned,
+        frame,
+        min_age,
+        OWNED_BYTES_LIMIT,
+        OWNED_COUNT_LIMIT,
+        MAX_EVICT,
+    )
+    .into_iter()
+    .map(|k| (k, false))
+    .collect();
+    if pressure && !cold_pinned.is_empty() {
+        cold_pinned.sort_unstable_by_key(|&(lu, _, _)| lu);
+        for (_, s, l) in cold_pinned.into_iter().take(64) {
+            candidates.push(((s, l), true));
+        }
+    }
     if candidates.is_empty() {
         return;
     }
@@ -708,13 +748,19 @@ fn evict_cold_spans(frame: u64) {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        for key in candidates {
+        for (key, allow_pinned) in candidates {
             let Some(w) = spans.get(&key) else { continue };
-            let min_age = if w.owned { 4 } else { 30 };
-            if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < min_age {
+            let req_age = if allow_pinned {
+                pinned_min_age
+            } else if w.owned {
+                4
+            } else {
+                30
+            };
+            if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < req_age {
                 continue;
             }
-            if crate::descriptor::metal::has_live_uses(w.wrap_id) {
+            if !allow_pinned && crate::descriptor::metal::has_live_uses(w.wrap_id) {
                 continue;
             }
             if let Some(w) = spans.remove(&key) {
@@ -1704,6 +1750,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             crate::descriptor::metal::evict_unused_typed(frame);
         } else if super::texture::under_memory_pressure() {
             super::texture::evict_unused(frame);
+            if frame.is_multiple_of(10) {
+                evict_cold_spans(frame);
+            }
         }
     }
     let Some(m) = super::metal() else { return };

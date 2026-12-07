@@ -105,9 +105,14 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 ### Recommended Presets
 
 ```bash
-# 16–24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
+# 16 GiB Apple Silicon Mac (lowest RAM footprint; run.sh also auto-applies these on <=16 GiB Macs)
 MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
-MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 MACBOX_HOT_OPEN=2 \
+MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
+  tools/macos/run.sh run --execute --console series-s /path/to/title.exe
+
+# 24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute /path/to/title.exe
 
 # 32 GiB+ Apple Silicon Mac (higher visual fidelity)

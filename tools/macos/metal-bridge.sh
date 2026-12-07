@@ -2295,7 +2295,7 @@ static NTSTATUS release_handle(void *p)
         object = nil;
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
-            if ((atomic_fetch_add(&heap_releases, 1) & 15) == 15)
+            if ((atomic_fetch_add(&heap_releases, 1) & 7) == 7)
                 prune_empty_tex_heaps();
         }
     }
@@ -6239,7 +6239,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     if (!tex_heaps_small) tex_heaps_small = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : (is_small ? tex_heaps_small : tex_heaps);
-    NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : (is_small ? TEX_SMALL_HEAP_BYTES : TEX_HEAP_BYTES);
+    int low_mem_gpu = device && device.recommendedMaxWorkingSetSize <= (12ull << 30);
+    NSUInteger rt_sz = low_mem_gpu ? (8ull << 20) : RT_HEAP_BYTES;
+    NSUInteger tex_sz = low_mem_gpu ? (4ull << 20) : TEX_HEAP_BYTES;
+    NSUInteger heap_bytes = is_rt ? rt_sz : (is_small ? TEX_SMALL_HEAP_BYTES : tex_sz);
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
