@@ -19,6 +19,17 @@ pub fn enabled() -> bool {
     })
 }
 
+/// Whether all 25 candidate-body sites are lowered as single-call opaque
+/// hardware `RayQuery` (`MACBOX_METAL_HW_RT_ALL=1`).
+pub fn all_sites_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_HW_RT_ALL")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Whether candidate-body (`Proceed()` alpha-test) `RayQuery` substitution is
 /// enabled (`MACBOX_METAL_HW_RT_CANDIDATES=1`). Disabled by default on Apple
 /// Silicon where `metal-shaderconverter` `Proceed()` loops are slower than
@@ -465,6 +476,9 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             continue;
         }
         let (spare, cj) = if let Some(body) = &s.body {
+            if !all_sites_enabled() && !candidates_enabled() {
+                continue;
+            }
             if shared_spare + u16::from(SPARES) > 256 {
                 continue;
             }

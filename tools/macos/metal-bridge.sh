@@ -6953,7 +6953,7 @@ static NTSTATUS rt_build(void *p)
                 inst_desc.instanceDescriptorBuffer = OBJ(a->instance_buf);
                 inst_desc.instanceDescriptorBufferOffset = (NSUInteger)a->instance_offset;
             }
-            inst_desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+            inst_desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
             if (a->blas_count > 0 && a->blas_handles_ptr) {
                 const u64 *bh = (const u64 *)(uintptr_t)a->blas_handles_ptr;
                 NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:(NSUInteger)a->blas_count];

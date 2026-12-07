@@ -44,13 +44,16 @@ pub(crate) fn hw_rt_shaders_enabled() -> bool {
     })
 }
 
-pub(crate) fn hw_rt_candidates_enabled() -> bool {
+pub(crate) fn hw_rt_all_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         hw_rt_shaders_enabled()
-            && std::env::var("MACBOX_METAL_HW_RT_CANDIDATES")
+            && (std::env::var("MACBOX_METAL_HW_RT_ALL")
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || std::env::var("MACBOX_METAL_HW_RT_CANDIDATES")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
     })
 }
 static ORIG_PREBUILD: AtomicUsize = AtomicUsize::new(0);
@@ -273,7 +276,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     shadow_build_batch(count, descs);
-    if hw_rt_shaders_enabled() {
+    if hw_rt_all_enabled() {
         return;
     }
     let orig = ORIG_BUILD.load(Ordering::Acquire);
@@ -653,11 +656,13 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 id
             });
             let inst_flags = (inst.contrib_and_flags >> 24) & 0xF;
+            let user_id = inst.id_and_mask & 0x00FF_FFFF;
             metal_insts.push(MetalInstanceDesc::from_d3d12_row_major(
                 inst.transform,
                 mask,
                 idx,
                 inst_flags,
+                user_id,
             ));
         }
         // Evict stale BLASes unreferenced for >600 TLAS builds (~30s) when the
