@@ -63,6 +63,9 @@ if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_METAL_DLL "$(winpath "$STUB")"
     d MACBOX_MSC_LIB "$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
     d MACBOX_METAL_CACHE "$HOME/Library/Caches/macbox-gdk/metal-cache"
+    d MACBOX_UNIX_WATCH 1
+    d MACBOX_METAL_LAZY_CPU_WRAPS 1
+    d MACBOX_METAL_HW_RT_SHADERS 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
