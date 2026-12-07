@@ -44,7 +44,15 @@ pub(crate) fn hw_rt_shaders_enabled() -> bool {
     })
 }
 
-/// Original `XboxBvhBuilder.dll` entry points saved when the IAT is bound.
+pub(crate) fn hw_rt_candidates_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        hw_rt_shaders_enabled()
+            && std::env::var("MACBOX_METAL_HW_RT_CANDIDATES")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
 static ORIG_PREBUILD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BUILD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REHYDRATE: AtomicUsize = AtomicUsize::new(0);
@@ -265,7 +273,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     shadow_build_batch(count, descs);
-    if hw_rt_shaders_enabled() {
+    if hw_rt_candidates_enabled() {
         return;
     }
     let orig = ORIG_BUILD.load(Ordering::Acquire);
