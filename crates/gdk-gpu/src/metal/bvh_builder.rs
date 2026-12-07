@@ -31,6 +31,19 @@ pub fn enabled() -> bool {
     })
 }
 
+/// Whether hardware `RayQuery` shader substitution is active (`MACBOX_METAL_HW_RT_SHADERS=1`).
+/// Only then should dim-11 RTAS SRV slots bind `IRRaytracingAccelerationStructureGPUHeader`
+/// instead of the raw title-memory BVH buffer read by software `bvh.rs`.
+pub(crate) fn hw_rt_shaders_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        enabled()
+            && std::env::var("MACBOX_METAL_HW_RT_SHADERS")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Original `XboxBvhBuilder.dll` entry points saved when the IAT is bound.
 static ORIG_PREBUILD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BUILD: AtomicUsize = AtomicUsize::new(0);

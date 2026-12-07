@@ -2023,6 +2023,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
             let unordered = matches!(view, View::Unordered(..));
             if *resource == 0 {
                 if !unordered
+                    && crate::metal::bvh_builder::hw_rt_shaders_enabled()
                     && let Some(d) = desc.as_ref()
                     && d[1] == 11
                 {
