@@ -291,6 +291,10 @@ fn shadow_build_batch(count: u32, descs: *const u8) {
     if descs.is_null() || count == 0 || !m.supports_raytracing() {
         return;
     }
+    let total_bytes = (count as usize).saturating_mul(std::mem::size_of::<D3d12BuildDesc>());
+    if !is_readable(descs as u64, total_bytes) {
+        return;
+    }
     let slice = unsafe { std::slice::from_raw_parts(descs.cast::<D3d12BuildDesc>(), count as usize) };
     for d in slice {
         if d.dest_va == 0 || d.inputs.num_descs == 0 {
@@ -395,12 +399,20 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         return;
     }
     let n = d.inputs.num_descs as usize;
+    let table_bytes = if d.inputs.descs_layout == 1 {
+        n.saturating_mul(8)
+    } else {
+        n.saturating_mul(std::mem::size_of::<D3d12GeomDesc>())
+    };
+    if !is_readable(d.inputs.data, table_bytes) {
+        return;
+    }
     let mut geoms = Vec::with_capacity(n);
     for i in 0..n {
         let g = unsafe {
             if d.inputs.descs_layout == 1 {
                 let ptr = *(d.inputs.data as *const *const D3d12GeomDesc).add(i);
-                if ptr.is_null() {
+                if ptr.is_null() || !is_readable(ptr as u64, std::mem::size_of::<D3d12GeomDesc>()) {
                     continue;
                 }
                 *ptr
@@ -517,13 +529,12 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     let allow_refit = (d.inputs.flags & 1) != 0;
     if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit) {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
-        if let Some(old) = blas_map()
+        // Keep replaced BLAS handles alive until TLASes are rebuilt so no
+        // active TLAS references a freed BLAS (`Invalid Resource`).
+        let _old = blas_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(d.dest_va, blas)
-        {
-            super::memory::bury_view(old.handle);
-        }
+            .insert(d.dest_va, blas);
     }
 }
 
@@ -532,6 +543,12 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         return;
     }
     let n = d.inputs.num_descs as usize;
+    if !is_readable(
+        d.inputs.data,
+        n.saturating_mul(std::mem::size_of::<D3d12InstanceDesc>()),
+    ) {
+        return;
+    }
     let src = unsafe { std::slice::from_raw_parts(d.inputs.data as *const D3d12InstanceDesc, n) };
     let mut blas_handles: Vec<u64> = Vec::new();
     let mut blas_index: HashMap<u64, u32> = HashMap::new();

@@ -128,7 +128,7 @@ pub(crate) fn null_tlas_header_va() -> Option<u64> {
         let va = tlas.header_gpu_va;
         // Keep `tlas` + `ibuf` alive for process lifetime.
         std::mem::forget(tlas);
-        std::mem::forget(ibuf);
+        let _ = ibuf;
         Some(va)
     })
 }

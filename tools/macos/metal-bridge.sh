@@ -6985,6 +6985,7 @@ static NTSTATUS rt_build(void *p)
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
         }
+        commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
         a->ok = 1;
     }
     return 0;
