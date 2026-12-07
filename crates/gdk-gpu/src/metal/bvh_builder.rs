@@ -210,12 +210,99 @@ fn shadow_build_batch(count: u32, descs: *const u8) {
     }
 }
 
+/// Decodes Xbox GDK packed index format 53 into `R16_UINT` triangle indices
+/// (`3 * triangles` entries). `swap` exchanges corners 0 and 2 (geometry stride bit 15).
+pub(crate) fn decode_format53_indices(src: &[u8], triangles: usize, swap: bool) -> Option<Vec<u16>> {
+    if src.len() < 12 {
+        return None;
+    }
+    let u32_at = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = src.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let u16_at = |off: usize| -> Option<u16> {
+        let bytes: [u8; 2] = src.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(bytes))
+    };
+    let blocks = (u32_at(0)? & 0x1FFFF) as usize;
+    let words = u32_at(4)? as usize;
+    let first = 12usize.checked_add(blocks.checked_mul(16)?)?;
+    let at = first.checked_add(words.checked_mul(4)?)?;
+    let mut out = Vec::with_capacity(triangles * 3);
+    for t in 0..triangles {
+        if t >= words {
+            out.extend_from_slice(&[0, 0, 0]);
+            continue;
+        }
+        let tri = u32_at(first + 4 * t)?;
+        let blk = (tri >> 21) as usize;
+        let rec0 = u32_at(12 + 16 * blk)?;
+        let rec1 = u32_at(16 + 16 * blk)?;
+        let base = ((((rec0 >> 14) & 1) << 16) | (rec1 & 0xFFFF)) as usize;
+        let mut c0 = (tri & 0x7F) as usize;
+        let c1 = ((tri >> 7) & 0x7F) as usize;
+        let mut c2 = ((tri >> 14) & 0x7F) as usize;
+        if swap {
+            std::mem::swap(&mut c0, &mut c2);
+        }
+        out.push(u16_at(at + 2 * (base + c0)).unwrap_or(0));
+        out.push(u16_at(at + 2 * (base + c1)).unwrap_or(0));
+        out.push(u16_at(at + 2 * (base + c2)).unwrap_or(0));
+    }
+    Some(out)
+}
+
+/// Decodes Xbox GDK quantized vertex format 16 (32-byte header immediately
+/// preceding `verts` + 8-byte vertices at `stride`) into `R32G32B32_FLOAT`.
+pub(crate) fn decode_format16_vertices(
+    header: &[u32; 8],
+    verts: &[u8],
+    count: usize,
+    stride: usize,
+) -> Vec<[f32; 3]> {
+    let offset = [
+        f32::from_bits(header[0]),
+        f32::from_bits(header[1]),
+        f32::from_bits(header[2]),
+    ];
+    let mode = header[3];
+    let scale = [
+        f32::from_bits(header[4]),
+        f32::from_bits(header[5]),
+        f32::from_bits(header[6]),
+    ];
+    let step = stride.max(8);
+    let mut out = Vec::with_capacity(count);
+    for v in 0..count {
+        let off = v * step;
+        let Some(chunk) = verts.get(off..off + 8) else {
+            out.push([0.0; 3]);
+            continue;
+        };
+        let d0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let d1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let q = [d0 >> 8, ((d1 & 0xFFFF) << 8) | (d0 & 0xFF), d1 >> 16];
+        let p = [
+            q[0] as f32 * scale[0] + offset[0],
+            q[1] as f32 * scale[1] + offset[1],
+            q[2] as f32 * scale[2] + offset[2],
+        ];
+        out.push(match mode {
+            0 => [p[2], p[1], p[0]],
+            1 => [p[1], p[2], p[0]],
+            _ => p,
+        });
+    }
+    out
+}
+
 fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     if d.inputs.data == 0 {
         return;
     }
     let n = d.inputs.num_descs as usize;
     let mut geoms = Vec::with_capacity(n);
+    let mut temp_bufs: Vec<u64> = Vec::new();
     for i in 0..n {
         let g = unsafe {
             if d.inputs.descs_layout == 1 {
@@ -228,37 +315,125 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
                 *(d.inputs.data as *const D3d12GeomDesc).add(i)
             }
         };
-        // Standard triangles with R32G32B32_FLOAT (DXGI_FORMAT 6) vertices and
-        // optional R16_UINT (57) / R32_UINT (42) indices.
-        if g.ty != 0 || g.tris.vertex_format != 6 || g.tris.vertex_buffer_va == 0 {
+        if g.ty != 0 || g.tris.vertex_buffer_va == 0 {
+            for h in temp_bufs {
+                m.release(h);
+            }
             return;
         }
-        let vbytes = u64::from(g.tris.vertex_count).saturating_mul(g.tris.vertex_stride.max(12)).max(12);
-        let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) else {
-            return;
-        };
-        let (ihandle, ioff, itype) = if g.tris.index_buffer_va != 0 && g.tris.index_count > 0 {
-            let (it, esz) = match g.tris.index_format {
-                57 => (1u64, 2u64), // R16_UINT
-                42 => (2u64, 4u64), // R32_UINT
-                _ => return,
-            };
-            let ibytes = u64::from(g.tris.index_count).saturating_mul(esz).max(esz);
-            let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) else {
+        let swap_corners = (g.tris.vertex_stride & 0x8000) != 0;
+        let stride = (g.tris.vertex_stride & 0x7FFF).max(8);
+
+        // Decode quantized vertex format 16 or use standard R32G32B32_FLOAT (format 6).
+        let (vhandle, voff, vstride) = if g.tris.vertex_format == 6 {
+            let vbytes = u64::from(g.tris.vertex_count).saturating_mul(stride.max(12)).max(12);
+            let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) else {
+                for h in temp_bufs {
+                    m.release(h);
+                }
                 return;
             };
-            (iplace.handle, iplace.offset, it)
+            (vplace.handle, vplace.offset, stride.max(12))
+        } else if g.tris.vertex_format == 16 && g.tris.vertex_buffer_va >= 32 {
+            let vc = g.tris.vertex_count as usize;
+            let hdr_ptr = (g.tris.vertex_buffer_va - 32) as *const [u32; 8];
+            let hdr = unsafe { hdr_ptr.read_unaligned() };
+            let vsrc = unsafe {
+                std::slice::from_raw_parts(
+                    g.tris.vertex_buffer_va as *const u8,
+                    vc.saturating_mul(stride as usize),
+                )
+            };
+            let decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
+            let bytes = (decoded.len() * 12).max(16);
+            let Some(vb) = m.new_buffer(bytes) else {
+                for h in temp_bufs {
+                    m.release(h);
+                }
+                return;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    decoded.as_ptr().cast::<u8>(),
+                    vb.cpu as *mut u8,
+                    decoded.len() * 12,
+                );
+            }
+            temp_bufs.push(vb.handle);
+            (vb.handle, 0, 12)
         } else {
-            (0, 0, 0)
+            for h in temp_bufs {
+                m.release(h);
+            }
+            return;
+        };
+
+        let (ihandle, ioff, itype, icount) = if g.tris.index_buffer_va != 0 && g.tris.index_count > 0 {
+            if g.tris.index_format == 53 {
+                let tris = (g.tris.index_count as usize) / 3;
+                // Read header to bound slice safely.
+                let hdr = unsafe {
+                    std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, 12)
+                };
+                let blocks = (u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0x1FFFF) as usize;
+                let words = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                let est = 12 + blocks * 16 + words * 4 + (tris * 6).max(1024);
+                let isrc = unsafe {
+                    std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
+                };
+                let Some(decoded) = decode_format53_indices(isrc, tris, swap_corners) else {
+                    for h in temp_bufs {
+                        m.release(h);
+                    }
+                    return;
+                };
+                let bytes = (decoded.len() * 2).max(16);
+                let Some(ib) = m.new_buffer(bytes) else {
+                    for h in temp_bufs {
+                        m.release(h);
+                    }
+                    return;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        decoded.as_ptr().cast::<u8>(),
+                        ib.cpu as *mut u8,
+                        decoded.len() * 2,
+                    );
+                }
+                temp_bufs.push(ib.handle);
+                (ib.handle, 0, 1u64, decoded.len() as u64)
+            } else {
+                let (it, esz) = match g.tris.index_format {
+                    57 => (1u64, 2u64), // R16_UINT
+                    42 => (2u64, 4u64), // R32_UINT
+                    _ => {
+                        for h in temp_bufs {
+                            m.release(h);
+                        }
+                        return;
+                    }
+                };
+                let ibytes = u64::from(g.tris.index_count).saturating_mul(esz).max(esz);
+                let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) else {
+                    for h in temp_bufs {
+                        m.release(h);
+                    }
+                    return;
+                };
+                (iplace.handle, iplace.offset, it, u64::from(g.tris.index_count))
+            }
+        } else {
+            (0, 0, 0, 0)
         };
         geoms.push(RtGeomDesc {
-            vertex_buf: vplace.handle,
-            vertex_offset: vplace.offset,
-            vertex_stride: g.tris.vertex_stride.max(12),
+            vertex_buf: vhandle,
+            vertex_offset: voff,
+            vertex_stride: vstride,
             vertex_count: u64::from(g.tris.vertex_count),
             index_buf: ihandle,
             index_offset: ioff,
-            index_count: u64::from(g.tris.index_count),
+            index_count: icount,
             index_type: itype,
             transform_buf: 0,
             transform_offset: 0,
@@ -266,10 +441,17 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         });
     }
     if geoms.is_empty() {
+        for h in temp_bufs {
+            m.release(h);
+        }
         return;
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit) {
+    let built = m.rt_build_blas(&geoms, !temp_bufs.is_empty(), allow_refit);
+    for h in temp_bufs {
+        m.release(h);
+    }
+    if let Some(blas) = built {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
         if let Some(old) = blas_map()
             .lock()
@@ -344,4 +526,50 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         }
     }
     m.release(ibuf.handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_format16_quantized_vertices() {
+        let header: [u32; 8] = [
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            2, // identity swizzle (p0, p1, p2)
+            0.5f32.to_bits(),
+            0.25f32.to_bits(),
+            1.0f32.to_bits(),
+            0,
+        ];
+        // q = [10, 20, 30] -> d0 = (10 << 8) | (20 & 0xFF), d1 = (30 << 16) | (20 >> 8)
+        let d0: u32 = (10 << 8) | 20;
+        let d1: u32 = 30 << 16;
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&d0.to_le_bytes());
+        verts.extend_from_slice(&d1.to_le_bytes());
+        let out = decode_format16_vertices(&header, &verts, 1, 8);
+        assert_eq!(out, vec![[6.0, 7.0, 33.0]]);
+    }
+
+    #[test]
+    fn decodes_format53_packed_indices() {
+        let mut src = Vec::new();
+        src.extend_from_slice(&1u32.to_le_bytes()); // 1 block
+        src.extend_from_slice(&1u32.to_le_bytes()); // 1 triangle word
+        src.extend_from_slice(&0u32.to_le_bytes()); // pad
+        // Block record 0 (16 bytes): base = 0
+        src.extend_from_slice(&[0u8; 16]);
+        // Triangle 0: block 0, corners (0, 1, 2)
+        let tri: u32 = 0 | (1 << 7) | (2 << 14);
+        src.extend_from_slice(&tri.to_le_bytes());
+        // 16-bit index table: [10, 20, 30]
+        for idx in [10u16, 20, 30] {
+            src.extend_from_slice(&idx.to_le_bytes());
+        }
+        assert_eq!(decode_format53_indices(&src, 1, false), Some(vec![10, 20, 30]));
+        assert_eq!(decode_format53_indices(&src, 1, true), Some(vec![30, 20, 10]));
+    }
 }
