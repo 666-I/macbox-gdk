@@ -54,6 +54,7 @@ static BLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 static TLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 
 static BLAS_MAP: OnceLock<Mutex<HashMap<u64, Blas>>> = OnceLock::new();
+static BLAS_ALIAS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, Tlas>>> = OnceLock::new();
 static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
 static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
@@ -250,6 +251,9 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     shadow_build_batch(count, descs);
+    if hw_rt_shaders_enabled() {
+        return;
+    }
     let orig = ORIG_BUILD.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "system" fn(usize, usize, u32, *const u8) =
@@ -266,6 +270,9 @@ pub extern "system" fn rehydrate(
     cpu: *const u64,
 ) -> i32 {
     shadow_build_batch(count, descs);
+    if hw_rt_shaders_enabled() {
+        return 0;
+    }
     let orig = ORIG_REHYDRATE.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "system" fn(usize, usize, u32, *const u8, *const u64) -> i32 =
@@ -276,9 +283,19 @@ pub extern "system" fn rehydrate(
 }
 
 pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
-    // Alias/register destination VA if source has a built TLAS header.
+    // Alias/register destination VA for both TLAS headers and compacted/copied BLASes.
     if let Some(hdr) = rt::lookup_tlas_header(source) {
         rt::register_tlas_header(dest, hdr);
+    }
+    if dest != 0 && source != 0 {
+        BLAS_ALIAS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dest, source);
+    }
+    if hw_rt_shaders_enabled() {
+        return;
     }
     let orig = ORIG_COPY.load(Ordering::Acquire);
     if orig != 0 {
@@ -565,13 +582,18 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
     let mut metal_insts: Vec<MetalInstanceDesc> = Vec::with_capacity(n);
     {
         let map = blas_map().lock().unwrap_or_else(|e| e.into_inner());
+        let aliases = BLAS_ALIAS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for inst in src {
             let mask = ((inst.id_and_mask >> 24) & 0xFF) as u8;
             if mask == 0 || inst.blas_va == 0 {
                 metal_insts.push(MetalInstanceDesc::default());
                 continue;
             }
-            let Some(blas) = map.get(&inst.blas_va) else {
+            let resolved_va = aliases.get(&inst.blas_va).copied().unwrap_or(inst.blas_va);
+            let Some(blas) = map.get(&resolved_va) else {
                 metal_insts.push(MetalInstanceDesc::default());
                 continue;
             };
