@@ -686,7 +686,7 @@ impl Module {
             }
             let mut in_loop = vec![false; nb];
             in_loop[h] = true;
-            let mut stack = back;
+            let mut stack = back.clone();
             while let Some(u) = stack.pop() {
                 if !in_loop[u] {
                     in_loop[u] = true;
@@ -717,29 +717,44 @@ impl Module {
             if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
                 continue;
             }
-            let mut keep = Vec::with_capacity(self.blocks[h].body.len());
-            let body = std::mem::take(&mut self.blocks[h].body);
-            for i in body {
-                if self.class(&effects, i) == Effect::Pure {
-                    let mut invariant = true;
-                    for_each_operand(&self.insts[i as usize].op, |v| {
-                        if let V::Inst(op) = v {
-                            let db = def_block[op as usize];
-                            if db == usize::MAX || in_loop[db] {
-                                invariant = false;
+            // Hoist from every loop block guaranteed to execute on every
+            // iteration (dominates all back-edge sources, in dominator order).
+            let must_exec: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| in_loop[b] && back.iter().all(|&u| dominates(b, u)))
+                .collect();
+            let mut again = true;
+            while again {
+                again = false;
+                for &b in &must_exec {
+                    let mut keep = Vec::with_capacity(self.blocks[b].body.len());
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    for i in body {
+                        if self.class(&effects, i) == Effect::Pure {
+                            let mut invariant = true;
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(op) = v {
+                                    let db = def_block[op as usize];
+                                    if db == usize::MAX || in_loop[db] {
+                                        invariant = false;
+                                    }
+                                }
+                            });
+                            if invariant {
+                                self.blocks[pre].body.push(i);
+                                def_block[i as usize] = pre;
+                                hoisted = true;
+                                again = true;
+                                continue;
                             }
                         }
-                    });
-                    if invariant {
-                        self.blocks[pre].body.push(i);
-                        def_block[i as usize] = pre;
-                        hoisted = true;
-                        continue;
+                        keep.push(i);
                     }
+                    self.blocks[b].body = keep;
                 }
-                keep.push(i);
             }
-            self.blocks[h].body = keep;
         }
         hoisted
     }

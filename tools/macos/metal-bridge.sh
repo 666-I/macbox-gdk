@@ -4054,6 +4054,18 @@ static NTSTATUS submit(void *p)
         struct gprof_rec gprof_recs[GPROF_MAX_RECS];
         u64 gprof_rc = 0, gprof_nsamp = 0;
         int gprof_cur = -1;
+        static Class c_imp_cls = Nil;
+        static SEL sel_c_pipe, sel_c_boff, sel_c_disp, sel_c_idisp;
+        static void (*fn_c_pipe)(id, SEL, id<MTLComputePipelineState>) = NULL;
+        static void (*fn_c_boff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_c_disp)(id, SEL, MTLSize, MTLSize) = NULL;
+        static void (*fn_c_idisp)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize) = NULL;
+        if (!sel_c_pipe) {
+            sel_c_pipe = @selector(setComputePipelineState:);
+            sel_c_boff = @selector(setBufferOffset:atIndex:);
+            sel_c_disp = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
+            sel_c_idisp = @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:);
+        }
 #define GPROF_TAG(bit) do { if (gprof_cur >= 0) gprof_recs[gprof_cur].flags |= (uint16_t)(bit); } while (0)
 #define GPROF_CPIPE(h) do { if (gprof_cur >= 0 && (h)) { \
             u64 _cp = gprof_recs[gprof_cur].cpipe; \
@@ -4080,7 +4092,14 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; }
+            [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
+            if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
+                c_imp_cls = object_getClass(compute); \
+                fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)compute methodForSelector:sel_c_pipe]; \
+                fn_c_boff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)compute methodForSelector:sel_c_boff]; \
+                fn_c_disp = (void (*)(id, SEL, MTLSize, MTLSize))[(id)compute methodForSelector:sel_c_disp]; \
+                fn_c_idisp = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))[(id)compute methodForSelector:sel_c_idisp]; \
+            } }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -4272,7 +4291,7 @@ static NTSTATUS submit(void *p)
                         }
                         if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
                         st_icu1++;
-                        if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                        if (cur_cpipe != o[8]) { fn_c_pipe(compute, sel_c_pipe, OBJ(o[8])); cur_cpipe = o[8]; }
                         if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                         if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                         if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -4280,13 +4299,12 @@ static NTSTATUS submit(void *p)
                             memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
                             tlab_used += (o[12] + 15) & ~15ull;
                             if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                            else [compute setBufferOffset:toff atIndex:2];
+                            else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
                         } else {
                             [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                             cur_ctlab = 0;
                         }
-                        [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
-                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        fn_c_idisp(compute, sel_c_idisp, OBJ(o[1]), (NSUInteger)o[2], MTLSizeMake(o[13], o[14], o[15]));
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
                         st_icc += 1;
@@ -4487,7 +4505,7 @@ static NTSTATUS submit(void *p)
                         compute_dirty = 0;
                     }
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) { fn_c_pipe(compute, sel_c_pipe, OBJ(o[0])); cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -4495,13 +4513,12 @@ static NTSTATUS submit(void *p)
                     memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
                     tlab_used += (o[4] + 15) & ~15ull;
                     if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                    else [compute setBufferOffset:toff atIndex:2];
+                    else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
                 } else {
                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
                     cur_ctlab = 0;
                 }
-                [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
-                        threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                fn_c_disp(compute, sel_c_disp, MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
                 st_disp++;

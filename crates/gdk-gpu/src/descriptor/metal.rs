@@ -737,7 +737,7 @@ impl MetalHeap {
     }
 
     fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
-        let mut changed = Vec::new();
+        let mut changed = Vec::with_capacity(256);
         let mut scanned = 0u64;
         let step_u = step as usize;
         for &(first, last) in ranges {
@@ -834,10 +834,10 @@ impl MetalHeap {
             return;
         }
         let t0 = timed.then(std::time::Instant::now);
-        if changed.len() >= 256 {
+        if changed.len() >= 128 {
             use rayon::prelude::*;
-            let workers = rayon::current_num_threads().clamp(1, 6);
-            let target = changed.len().div_ceil(workers).max(64);
+            let workers = rayon::current_num_threads().clamp(1, 8);
+            let target = changed.len().div_ceil(workers).max(32);
             let mut slices: Vec<&[(u32, u64)]> = Vec::with_capacity(workers);
             let mut pos = 0usize;
             while pos < changed.len() {

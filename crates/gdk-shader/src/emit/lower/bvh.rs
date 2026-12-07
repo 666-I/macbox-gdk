@@ -382,6 +382,48 @@ impl Lower<'_> {
         } else {
             [is16; 3]
         };
+        if fast {
+            // Unpack box16 (24 f16s) only when `is16` is true; box32 skips all
+            // 24 f16_to_f32 conversions and bit-shifts.
+            let wide_all: Vec<V> = (0..24)
+                .map(|idx| self.as_float(w[4 + idx]))
+                .collect();
+            let at16 = self.begin_guarded(Some(is16));
+            let c16 = self.cur;
+            let k16 = self.s.m.i32(16);
+            let mut half_all = Vec::with_capacity(24);
+            for i in 0..4 {
+                for j in 0..6 {
+                    let half = w[4 + 3 * i + j / 2];
+                    let half = if j % 2 == 1 {
+                        self.s.m.bin(c16, Bin::LShr, half, k16)
+                    } else {
+                        half
+                    };
+                    half_all.push(self.f16_to_f32(c16, half));
+                }
+            }
+            let pairs: Vec<(V, V)> = half_all.into_iter().zip(wide_all).collect();
+            let bounds = self.end_guarded(at16, &pairs);
+            let c = self.cur;
+            for i in 0..4 {
+                let b = &bounds[6 * i..6 * (i + 1)];
+                let (mut near, mut far) = (zero, ray.extent);
+                for a in 0..3 {
+                    let tlo = self.fmad(b[a], ray.inv[a], neg_orig_inv[a]);
+                    let thi = self.fmad(b[3 + a], ray.inv[a], neg_orig_inv[a]);
+                    let n = self.s.m.select(c, inv_pos[a], tlo, thi);
+                    let x = self.s.m.select(c, inv_pos[a], thi, tlo);
+                    // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from
+                    // in-plane `0 * inf` while keeping finite slab bounds.
+                    near = self.binary(35, n, near);
+                    far = self.binary(36, x, far);
+                }
+                let hit = self.s.m.cmp(c, pred::OLE, near, far);
+                child[i] = self.s.m.select(c, hit, w[i], none);
+                key[i] = near;
+            }
+        } else {
         for i in 0..4 {
             // min xyz, max xyz.
             let mut b = [zero; 6];
@@ -397,23 +439,6 @@ impl Lower<'_> {
                 };
                 let half = self.f16_to_f32(c, half);
                 *x = self.s.m.select(c, is16, half, wide);
-            }
-            if fast {
-                let (mut near, mut far) = (zero, ray.extent);
-                for a in 0..3 {
-                    let tlo = self.fmad(b[a], ray.inv[a], neg_orig_inv[a]);
-                    let thi = self.fmad(b[3 + a], ray.inv[a], neg_orig_inv[a]);
-                    let n = self.s.m.select(c, inv_pos[a], tlo, thi);
-                    let x = self.s.m.select(c, inv_pos[a], thi, tlo);
-                    // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from
-                    // in-plane `0 * inf` while keeping finite slab bounds.
-                    near = self.binary(35, n, near);
-                    far = self.binary(36, x, far);
-                }
-                let hit = self.s.m.cmp(c, pred::OLE, near, far);
-                child[i] = self.s.m.select(c, hit, w[i], none);
-                key[i] = near;
-                continue;
             }
             let mut nan = self.s.m.bool(false);
             let (mut near, mut far) = (zero, inf);
@@ -452,6 +477,8 @@ impl Lower<'_> {
             child[i] = self.s.m.select(c, hit, w[i], none);
             key[i] = near;
         }
+        }
+        let c = self.cur;
         // GPURT's network: a valid child moves before a farther or invalid one.
         for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
             let valid_b = self.s.m.cmp(c, pred::NE, child[b], none);
@@ -530,22 +557,39 @@ impl Lower<'_> {
         let sz = self.s.m.bin(c, Bin::SDiv, one, d[2]);
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        let fast = self.x.mac.fast_math;
+        let neg_sx = if fast { self.s.m.bin(c, Bin::Sub, zero, sx) } else { zero };
+        let neg_sy = if fast { self.s.m.bin(c, Bin::Sub, zero, sy) } else { zero };
         let sheared = |l: &mut Self, v: [V; 3]| -> [V; 3] {
             let rel: [V; 3] = std::array::from_fn(|k| l.s.m.bin(c, Bin::Sub, v[k], ray.origin[k]));
             let r = perm(l, rel);
-            let tx = l.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let ty = l.s.m.bin(c, Bin::Mul, sy, r[2]);
-            [
-                l.s.m.bin(c, Bin::Sub, r[0], tx),
-                l.s.m.bin(c, Bin::Sub, r[1], ty),
-                l.s.m.bin(c, Bin::Mul, sz, r[2]),
-            ]
+            if fast {
+                [
+                    l.fmad(neg_sx, r[2], r[0]),
+                    l.fmad(neg_sy, r[2], r[1]),
+                    l.s.m.bin(c, Bin::Mul, sz, r[2]),
+                ]
+            } else {
+                let tx = l.s.m.bin(c, Bin::Mul, sx, r[2]);
+                let ty = l.s.m.bin(c, Bin::Mul, sy, r[2]);
+                [
+                    l.s.m.bin(c, Bin::Sub, r[0], tx),
+                    l.s.m.bin(c, Bin::Sub, r[1], ty),
+                    l.s.m.bin(c, Bin::Mul, sz, r[2]),
+                ]
+            }
         };
         let [a, b, cc] = p.map(|v| sheared(self, v));
         let edge = |l: &mut Self, p: [V; 3], q: [V; 3]| {
-            let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
-            let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
-            l.s.m.bin(c, Bin::Sub, m, n)
+            if fast {
+                let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+                let nn = l.s.m.bin(c, Bin::Sub, zero, n);
+                l.fmad(p[0], q[1], nn)
+            } else {
+                let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
+                let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+                l.s.m.bin(c, Bin::Sub, m, n)
+            }
         };
         let u = edge(self, cc, b);
         let v = edge(self, a, cc);
