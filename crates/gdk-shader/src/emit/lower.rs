@@ -1995,6 +1995,8 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        self.s.m.read_only_buffers =
+            !self.writes_uavs && self.s.memory_dirty.is_none() && !self.heap[1];
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,

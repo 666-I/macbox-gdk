@@ -625,12 +625,22 @@ impl Module {
             Op::Phi(_) => Effect::Lanes,
             Op::Call(f, args) => {
                 let e = effects[*f as usize];
-                if e == Effect::Reads
-                    && args
+                if e == Effect::Reads {
+                    let is_imm = args
                         .get(1)
-                        .is_some_and(|h| self.immutable_handles.contains(h))
-                {
-                    Effect::Pure
+                        .is_some_and(|h| self.immutable_handles.contains(h));
+                    let is_ro_buf = self.read_only_buffers
+                        && self.funcs[*f as usize]
+                            .name
+                            .strip_prefix("dx.op.")
+                            .is_some_and(|n| {
+                                n.starts_with("rawBufferLoad") || n.starts_with("bufferLoad")
+                            });
+                    if is_imm || is_ro_buf {
+                        Effect::Pure
+                    } else {
+                        e
+                    }
                 } else {
                     e
                 }

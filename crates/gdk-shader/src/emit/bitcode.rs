@@ -236,6 +236,9 @@ pub(crate) struct Module {
     /// `VIEW_MARKS`, page table) whose loads are invariant across the entire
     /// dispatch so `opt::REUSE` / LICM can deduplicate and hoist them.
     pub immutable_handles: Vec<V>,
+    /// True when the shader performs no UAV/memory buffer stores, so every
+    /// `rawBufferLoad` / `bufferLoad` is invariant across the dominator tree.
+    pub read_only_buffers: bool,
     /// Loads whose first four fields may lie on the next page of title
     /// memory: per field, the condition under which it does and the load
     /// (of that one dword, through that page's view) whose first field is

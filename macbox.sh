@@ -11,6 +11,7 @@ MacBox GDK macOS CLI
 
 Usage:
   ./macbox.sh run [OPTIONS] <title.exe> [-- <title-args>...]
+  ./macbox.sh precompile [--jobs N] [--no-paired-waves] <game-dir>
   ./macbox.sh inspect <title.exe>
   ./macbox.sh config
   ./macbox.sh test
@@ -81,6 +82,39 @@ case "$1" in
         export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
         cargo xtask policy
         exec sh tools/macos/test-metal.sh "$@"
+        ;;
+    precompile)
+        shift
+        export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+        export MACBOX_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
+        export MACBOX_METAL_CACHE="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
+        PC_ARGS=""
+        PC_JOBS=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --jobs)
+                    [ $# -ge 2 ] || { echo "macbox: --jobs requires a value" >&2; exit 1; }
+                    PC_JOBS="$2"; shift 2 ;;
+                --jobs=*)
+                    PC_JOBS="${1#*=}"; shift ;;
+                --no-paired-waves)
+                    export MACBOX_PAIRED_WAVES="0"; shift ;;
+                --paired-waves)
+                    export MACBOX_PAIRED_WAVES="1"; shift ;;
+                --cache-dir)
+                    [ $# -ge 2 ] || { echo "macbox: --cache-dir requires a value" >&2; exit 1; }
+                    export MACBOX_CACHE_DIR="$2"; shift 2 ;;
+                --cache-dir=*)
+                    export MACBOX_CACHE_DIR="${1#*=}"; shift ;;
+                *)
+                    break ;;
+            esac
+        done
+        if [ -n "$PC_JOBS" ]; then
+            exec sh "$ROOT/tools/macos/run.sh" translate --cache --jobs "$PC_JOBS" "$@"
+        else
+            exec sh "$ROOT/tools/macos/run.sh" translate --cache "$@"
+        fi
         ;;
     config|inspect)
         sub="$1"
