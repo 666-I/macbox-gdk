@@ -400,42 +400,17 @@ fn compile_on_load() -> bool {
     })
 }
 
-/// Waits for `p` while frame `frame` has budget left (or until ready when
-/// `MACBOX_COMPILE_ON_LOAD` is enabled on Metal).
+/// Waits for `p` while frame `frame` has budget left (or up to a watchdog-safe
+/// per-frame cap when `MACBOX_COMPILE_ON_LOAD` is enabled on Metal).
 fn wait(p: &Pending, frame: u64) {
     if compile_on_load() {
-        let q = WAITING.load(Ordering::Relaxed);
-        if q >= 16 {
-            let started = Instant::now();
-            tracing::info!(waiting = q, "compile-on-load: draining queued shaders before gameplay");
-            let (lock, done) = &DONE;
-            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let limit = Duration::from_secs(240);
-            while WAITING.load(Ordering::Relaxed) > 0 && started.elapsed() < limit {
-                let left = WAITING.load(Ordering::Relaxed);
-                drop(held);
-                if let Some(m) = crate::metal::metal() {
-                    m.pump_compile_hud(left);
-                }
-                held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if WAITING.load(Ordering::Relaxed) == 0 {
-                    break;
-                }
-                held = done
-                    .wait_timeout(held, Duration::from_millis(200))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-            drop(held);
-            tracing::info!(
-                ms = started.elapsed().as_millis() as u64,
-                remaining = WAITING.load(Ordering::Relaxed),
-                "compile-on-load: shader batch drained"
-            );
-        }
+        // Keep each wait well under the title's hang-watchdog timeout while
+        // waiting for the needed pipeline `p` so early init dispatches are not
+        // dropped. The HUD's `Compiling N` counter stays active across frames
+        // until `WAITING == 0`.
         if p.made.get().is_none() {
             let started = Instant::now();
-            let limit = Duration::from_secs(30);
+            let limit = Duration::from_secs(4);
             let (lock, done) = &DONE;
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
             while p.made.get().is_none() && started.elapsed() < limit {
