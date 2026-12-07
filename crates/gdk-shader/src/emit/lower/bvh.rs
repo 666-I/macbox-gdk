@@ -240,8 +240,6 @@ impl Lower<'_> {
         let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
         let tail = self.end_guarded(at, &pairs);
         let w: Vec<V> = w.into_iter().chain(tail).collect();
-        let boxes = self.bvh_box(&w, ty, ray);
-        let tri = self.bvh_triangle(&w, ty, ray);
         let c = self.cur;
         let four = self.s.m.i32(4);
         let six = self.s.m.i32(6);
@@ -249,10 +247,15 @@ impl Lower<'_> {
         let t6 = self.s.m.bin(c, Bin::And, ty, six);
         let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
         let none = self.s.m.i32(INVALID);
-        Ok(std::array::from_fn(|k| {
-            let x = self.s.m.select(c, is_box, boxes[k], none);
-            self.s.m.select(c, is_tri, tri[k], x)
-        }))
+
+        let at_box = self.begin_guarded(Some(is_box));
+        let boxes = self.bvh_box(&w, ty, ray);
+        let boxes = self.end_guarded(at_box, &boxes.map(|x| (x, none)));
+
+        let at_tri = self.begin_guarded(Some(is_tri));
+        let tri = self.bvh_triangle(&w, ty, ray);
+        let out = self.end_guarded(at_tri, &std::array::from_fn::<_, 4, _>(|k| (tri[k], boxes[k])));
+        Ok(std::array::from_fn(|k| out[k]))
     }
 
     /// `n` dwords of the node from dword `from`, and in title memory the
@@ -365,6 +368,20 @@ impl Lower<'_> {
         let none = self.s.m.i32(INVALID);
         let mut child = [none; 4];
         let mut key = [zero; 4];
+        let fast = self.x.mac.fast_math;
+        let neg_orig_inv = if fast {
+            std::array::from_fn(|a| {
+                let p = self.s.m.bin(c, Bin::Mul, ray.origin[a], ray.inv[a]);
+                self.s.m.bin(c, Bin::Sub, zero, p)
+            })
+        } else {
+            [zero; 3]
+        };
+        let inv_pos = if fast {
+            std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero))
+        } else {
+            [is16; 3]
+        };
         for i in 0..4 {
             // min xyz, max xyz.
             let mut b = [zero; 6];
@@ -380,6 +397,23 @@ impl Lower<'_> {
                 };
                 let half = self.f16_to_f32(c, half);
                 *x = self.s.m.select(c, is16, half, wide);
+            }
+            if fast {
+                let (mut near, mut far) = (zero, ray.extent);
+                for a in 0..3 {
+                    let tlo = self.fmad(b[a], ray.inv[a], neg_orig_inv[a]);
+                    let thi = self.fmad(b[3 + a], ray.inv[a], neg_orig_inv[a]);
+                    let n = self.s.m.select(c, inv_pos[a], tlo, thi);
+                    let x = self.s.m.select(c, inv_pos[a], thi, tlo);
+                    // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from
+                    // in-plane `0 * inf` while keeping finite slab bounds.
+                    near = self.binary(35, n, near);
+                    far = self.binary(36, x, far);
+                }
+                let hit = self.s.m.cmp(c, pred::OLE, near, far);
+                child[i] = self.s.m.select(c, hit, w[i], none);
+                key[i] = near;
+                continue;
             }
             let mut nan = self.s.m.bool(false);
             let (mut near, mut far) = (zero, inf);

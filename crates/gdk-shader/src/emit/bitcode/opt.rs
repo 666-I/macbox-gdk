@@ -212,6 +212,9 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & REUSE != 0 {
+                    changed |= self.hoist_loop_invariant();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -620,8 +623,125 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let e = effects[*f as usize];
+                if e == Effect::Reads
+                    && args
+                        .get(1)
+                        .is_some_and(|h| self.immutable_handles.contains(h))
+                {
+                    Effect::Pure
+                } else {
+                    e
+                }
+            }
         }
+    }
+
+    /// Hoists loop-invariant `Effect::Pure` instructions out of natural-loop
+    /// headers into a single-successor preheader (`Term::Br(header)`).
+    fn hoist_loop_invariant(&mut self) -> bool {
+        let nb = self.blocks.len();
+        if nb < 2 {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let mut idom = vec![usize::MAX; nb];
+        for (p, kids) in tree.children.iter().enumerate() {
+            for &c in kids {
+                idom[c] = p;
+            }
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            while b != usize::MAX {
+                if b == a {
+                    return true;
+                }
+                b = idom[b];
+            }
+            false
+        };
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in &block.phis {
+                def_block[i as usize] = b;
+            }
+            for &i in &block.body {
+                def_block[i as usize] = b;
+            }
+        }
+        let mut hoisted = false;
+        for &h in &tree.order {
+            if h == 0 {
+                continue;
+            }
+            let back: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&u| dominates(h, u))
+                .collect();
+            if back.is_empty() {
+                continue;
+            }
+            let mut in_loop = vec![false; nb];
+            in_loop[h] = true;
+            let mut stack = back;
+            while let Some(u) = stack.pop() {
+                if !in_loop[u] {
+                    in_loop[u] = true;
+                    for &p in &tree.preds[u] {
+                        if !in_loop[p] {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            let mut pre: Option<usize> = None;
+            let mut ok_pre = true;
+            for &p in &tree.preds[h] {
+                if !in_loop[p] {
+                    match pre {
+                        None => pre = Some(p),
+                        Some(prev) if prev == p => {}
+                        Some(_) => {
+                            ok_pre = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(pre) = pre.filter(|_| ok_pre) else {
+                continue;
+            };
+            if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
+                continue;
+            }
+            let mut keep = Vec::with_capacity(self.blocks[h].body.len());
+            let body = std::mem::take(&mut self.blocks[h].body);
+            for i in body {
+                if self.class(&effects, i) == Effect::Pure {
+                    let mut invariant = true;
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(op) = v {
+                            let db = def_block[op as usize];
+                            if db == usize::MAX || in_loop[db] {
+                                invariant = false;
+                            }
+                        }
+                    });
+                    if invariant {
+                        self.blocks[pre].body.push(i);
+                        def_block[i as usize] = pre;
+                        hoisted = true;
+                        continue;
+                    }
+                }
+                keep.push(i);
+            }
+            self.blocks[h].body = keep;
+        }
+        hoisted
     }
 
     fn key(&self, i: u32) -> Option<Key> {

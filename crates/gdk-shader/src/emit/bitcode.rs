@@ -232,6 +232,10 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: Map<V, (V, V)>,
+    /// Read-only host-table resource handles (`VIEW_STRIDES`, `VIEW_ADDRESSES`,
+    /// `VIEW_MARKS`, page table) whose loads are invariant across the entire
+    /// dispatch so `opt::REUSE` / LICM can deduplicate and hoist them.
+    pub immutable_handles: Vec<V>,
     /// Loads whose first four fields may lie on the next page of title
     /// memory: per field, the condition under which it does and the load
     /// (of that one dword, through that page's view) whose first field is

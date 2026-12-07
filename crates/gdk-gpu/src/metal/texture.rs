@@ -281,13 +281,14 @@ pub(crate) fn evict_unused(frame: u64) {
         crate::console::Console::SeriesS => 8 << 30,
     };
     let low_mem = ws > 0 && ws <= (12 << 30);
+    let mid_mem = ws > 0 && ws <= (20 << 30);
     let (unused_high, unused_low, total_high, hard_high, target_high) = if ws > 0 {
-        let uh = (ws / 16).clamp(128 << 20, 512 << 20);
+        let uh = (ws / 16).clamp(128 << 20, if mid_mem { 256 << 20 } else { 512 << 20 });
         let ul = uh / 2;
         let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
         let th = (console_ram / 4).min(ws / 6).clamp(th_floor, 2 << 30);
         let hh = (ws / 4).clamp(if low_mem { 512 << 20 } else { 768 << 20 }, 3 << 30).max(th);
-        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, 1024 << 20);
+        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 896 << 20 } else { 1024 << 20 });
         (uh, ul, th, hh, rth)
     } else {
         let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
@@ -312,7 +313,8 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         TOTAL_TEX_BYTES.store(lb.saturating_add(ub), Ordering::Relaxed);
-        let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(50) / 100;
+        let pressure_pct = if mid_mem { 45 } else { 50 };
+        let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(pressure_pct) / 100;
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
@@ -327,13 +329,16 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             180
         };
-        let min_target_age: u64 = if low_mem && pressure {
-            180
+        let target_heavy = tb > (1536 << 20);
+        let min_target_age: u64 = if (low_mem || target_heavy) && pressure {
+            120
         } else if pressure {
-            300
+            240
         } else {
             600
         };
+        let large_target_age: u64 = if target_heavy && pressure { 240 } else { 600 };
+        let overwrite_age: u64 = if target_heavy && pressure { 45 } else { 120 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
         for shard in &TEXTURES {
@@ -374,11 +379,11 @@ pub(crate) fn evict_unused(frame: u64) {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
-                if sz >= (2 << 20) && age >= 600 {
+                if sz >= (2 << 20) && age >= large_target_age {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
-                if mem != 0 && sz > 0 && age >= 120 {
+                if mem != 0 && sz > 0 && age >= overwrite_age {
                     let end = mem.saturating_add(sz as usize);
                     // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
                     let upper = by_addr.partition_point(|&(s, _, _)| s < end);
@@ -409,9 +414,16 @@ pub(crate) fn evict_unused(frame: u64) {
     } else {
         180
     };
-    // Spread normal LRU trimming across calls so releasing hundreds of cold
-    // Metal textures never stalls a gameplay frame or holds guard locks long.
-    let max_evict = if over_hard { 128 } else { 256 };
+    // Spread normal LRU trimming across calls so releasing cold Metal textures
+    // never stalls a frame, while scaling up when dead textures pile up during
+    // fast traversal so `tex_unused` cannot push wired RAM into swap.
+    let max_evict = if unused_b > (384 << 20) {
+        512
+    } else if unused_b > (192 << 20) || !over_hard {
+        256
+    } else {
+        128
+    };
     if !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
