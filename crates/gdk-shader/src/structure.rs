@@ -498,6 +498,9 @@ pub struct Structured {
     /// Per block: what holds in every lane that enters it (over forward
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
+    /// Simplified condition mask for each `v_cndmask_b32` instruction `(offset, mask_val)`
+    /// reduced under `reach[block] & exec` so dead inactive-lane select chains collapse.
+    pub select_masks: Map<(usize, Value), Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: Map<Value, Bool>,
     /// Lane masks not derived from EXEC or VALU results (constants, opaque
@@ -995,6 +998,39 @@ impl<'a> Lanes<'a> {
                 },
             })
             .collect();
+        let mut select_masks: Map<(usize, Value), Bool> = Map::default();
+        for (n, block) in blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if inst.name() != "v_cndmask_b32" {
+                    continue;
+                }
+                let Fields::Valu(v) = &inst.fields else {
+                    continue;
+                };
+                let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else {
+                    continue;
+                };
+                let Some(val) = inst.read(Reg::S(code)) else {
+                    continue;
+                };
+                let mask = self
+                    .masks
+                    .iter()
+                    .find_map(|(&(lo, _), &m)| (lo == val).then_some(m));
+                if let Some(m) = mask
+                    && !b
+                        .vars(m)
+                        .iter()
+                        .any(|&v| matches!(b.atoms[v as usize], Atom::Uniform(_)))
+                {
+                    let known = match execs[n][i] {
+                        Some(e) => b.and(cond[n], e),
+                        None => cond[n],
+                    };
+                    select_masks.insert((inst.machine.offset, val), b.given(m, known));
+                }
+            }
+        }
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
@@ -1035,6 +1071,7 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            select_masks,
             joined,
         })
     }

@@ -7693,12 +7693,13 @@ impl<'a> Lower<'a> {
                     Some(&Operand::Scalar { code, .. }) => {
                         let m = inst
                             .read(Reg::S(code))
-                            .and_then(|m| {
+                            .and_then(|val| {
                                 self.x
                                     .st
-                                    .masks
-                                    .get(&m)
-                                    .or_else(|| self.x.st.other.get(&m))
+                                    .select_masks
+                                    .get(&(inst.machine.offset, val))
+                                    .or_else(|| self.x.st.masks.get(&val))
+                                    .or_else(|| self.x.st.other.get(&val))
                                     .copied()
                             })
                             .ok_or("a select on an untracked mask")?;
