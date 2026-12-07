@@ -134,6 +134,11 @@ static _Atomic u64 hud_waiting_pipelines;
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
 static _Atomic u64 archive_add_failures, archive_save_failures, archive_rename_failures;
+static _Atomic u64 archive_dropped;
+typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
+static NSMutableArray<archive_add_block> *archive_unsaved[ARCHIVE_KINDS];
+static _Atomic int archive_kind_off[ARCHIVE_KINDS];
+static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
@@ -284,6 +289,105 @@ static void ensure_write_archive_on_queue(int kind)
     }
 }
 
+static id<MTLBinaryArchive> archive_rebuilt(int kind, NSArray<archive_add_block> *adds)
+{
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    NSError *err = nil;
+    id<MTLBinaryArchive> a = nil;
+    if (file_size_bytes(write_archive_path[kind]) > 0) {
+        bd.url = [NSURL fileURLWithPath:write_archive_path[kind]];
+        a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!a) {
+        bd.url = nil;
+        a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!a) return nil;
+    for (archive_add_block add in adds) add(a, write_archive_path[kind]);
+    return a;
+}
+
+static const NSUInteger ARCHIVE_RESCUE_MAX = 256;
+
+static void archive_sort(int kind, NSArray<archive_add_block> *adds, NSMutableArray<archive_add_block> *good,
+                         NSMutableArray<archive_add_block> *dropped, NSURL *tmp, int *transient)
+{
+    for (archive_add_block add in adds) {
+        if (*transient) return;
+        if (good.count + dropped.count >= ARCHIVE_RESCUE_MAX) {
+            [dropped addObject:add];
+            continue;
+        }
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLBinaryArchive> alone = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+            if (!alone) {
+                [dropped addObject:add];
+                continue;
+            }
+            add(alone, write_archive_path[kind]);
+            err = nil;
+            if ([alone serializeToURL:tmp error:&err]) {
+                [good addObject:add];
+            } else if (is_transient_compiler_error(err)) {
+                *transient = 1;
+            } else {
+                [dropped addObject:add];
+            }
+        }
+    }
+}
+
+static int archive_rescue_on_queue(int kind, NSString *tmp, int *transient)
+{
+    NSArray<archive_add_block> *adds = [archive_unsaved[kind] copy];
+    if (adds.count == 0) return 0;
+    NSMutableArray<archive_add_block> *good = [NSMutableArray new];
+    NSMutableArray<archive_add_block> *dropped = [NSMutableArray new];
+    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
+    archive_sort(kind, adds, good, dropped, tmp_url, transient);
+    unlink(tmp.UTF8String);
+    if (*transient) return 0;
+    if (good.count == 0 && adds.count >= ARCHIVE_GIVE_UP_AT) {
+        atomic_store(&archive_kind_off[kind], 1);
+        atomic_fetch_add(&archive_dropped, dropped.count);
+        [archive_unsaved[kind] removeAllObjects];
+        fprintf(stderr, "macbox_metal: binary archive %s: none of %lu new pipelines serializes; no more of this kind are saved this session\n",
+                write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)adds.count);
+        return 0;
+    }
+    id<MTLBinaryArchive> rebuilt = archive_rebuilt(kind, good);
+    NSError *err = nil;
+    if (!rebuilt || ![rebuilt serializeToURL:tmp_url error:&err]) {
+        unlink(tmp.UTF8String);
+        return 0;
+    }
+    if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
+        archive_warn(&archive_rename_failures, "rename", write_archive_path[kind], strerror(errno));
+        unlink(tmp.UTF8String);
+        return 0;
+    }
+    write_archive[kind] = rebuilt;
+    [archive_unsaved[kind] removeAllObjects];
+    atomic_fetch_add(&archive_dropped, dropped.count);
+    fprintf(stderr, "macbox_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
+            write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)good.count,
+            (unsigned long)adds.count, (unsigned long)dropped.count);
+    return 1;
+}
+
+static void archive_roll_on_queue(int kind)
+{
+    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
+        write_shard_idx[kind]++;
+        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        NSError *err = nil;
+        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
+    }
+}
+
 static void save_archive_kind_on_queue(int kind)
 {
     if (!write_archive[kind] || !write_archive_path[kind]) return;
@@ -299,12 +403,19 @@ static void save_archive_kind_on_queue(int kind)
     if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
-        if (is_transient_compiler_error(err)) {
+        int transient = is_transient_compiler_error(err);
+        if (!transient && archive_rescue_on_queue(kind, tmp, &transient)) {
+            atomic_fetch_add(&archive_shards_written, 1);
+            archive_roll_on_queue(kind);
+            return;
+        }
+        if (transient) {
             atomic_fetch_add(&archive_dirty_count[kind], dirty);
         } else {
             // Reset a poisoned write archive so future pipelines still serialize cleanly.
             write_archive[kind] = nil;
             write_archive_loaded[kind] = 0;
+            [archive_unsaved[kind] removeAllObjects];
             if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
                 write_shard_idx[kind]++;
                 write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
@@ -318,13 +429,8 @@ static void save_archive_kind_on_queue(int kind)
         return;
     }
     atomic_fetch_add(&archive_shards_written, 1);
-    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx[kind]++;
-        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
-    }
+    [archive_unsaved[kind] removeAllObjects];
+    archive_roll_on_queue(kind);
 }
 
 static void save_archive_on_queue(void)
@@ -361,7 +467,7 @@ static int archive_write_enabled(void)
 
 static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
 {
-    if (!archive_write_enabled()) return;
+    if (!archive_write_enabled() || atomic_load(&archive_kind_off[kind])) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 4096) {
         atomic_fetch_sub(&archive_pending, 1);
         return;
@@ -371,6 +477,8 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
             ensure_write_archive_on_queue(kind);
             if (write_archive[kind]) {
                 add_fn(write_archive[kind], write_archive_path[kind]);
+                if (!archive_unsaved[kind]) archive_unsaved[kind] = [NSMutableArray new];
+                [archive_unsaved[kind] addObject:[add_fn copy]];
                 mark_archive_dirty_on_queue(kind);
             }
         }
@@ -609,7 +717,7 @@ static void stats_maybe_report_locked(void)
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -632,7 +740,8 @@ static void stats_maybe_report_locked(void)
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
-            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
+            atomic_load(&archive_dropped));
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];

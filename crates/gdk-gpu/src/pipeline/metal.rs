@@ -66,50 +66,46 @@ impl ComputeAccess {
 
     fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
-        let used = &t.used;
-        if used.is_empty() {
+        if t.host.heap_writes {
+            return Self::CONSERVATIVE;
+        }
+        let has_host_access = t.host.heap
+            || t.host.memory
+            || t.host.memory_writes
+            || t.host.view_marks
+            || !t.host.root_uavs.is_empty()
+            || !t.host.root_srvs.is_empty();
+        if t.used.is_empty() && !has_host_access {
             return Self::CONSERVATIVE;
         }
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
-            unbounded_buf_read: t.host.memory,
-            unbounded_buf_write: t.host.memory_writes,
+            unbounded_buf_read: false,
+            unbounded_buf_write: false,
             unbounded_tex_read: false,
             unbounded_tex_write: false,
         };
-        if t.host.memory {
-            out.read_mask |= 1;
-        }
-        if t.host.memory_writes {
-            out.uav_write_mask |= 1;
-        }
-        for u in used {
+        let mut has_root_uav_desc = false;
+        let mut has_root_srv_desc = false;
+        for u in &t.used {
             if u.root == RootType::ResourceHeap {
-                let rm = t.host.heap_read_mask();
-                let wm = t.host.heap_write_mask();
-                out.read_mask |= rm;
-                if rm & 1 != 0 {
-                    out.unbounded_buf_read = true;
-                }
-                if rm & 2 != 0 {
-                    out.unbounded_tex_read = true;
-                }
-                if wm != 0 {
-                    out.uav_write_mask |= wm;
-                    if wm & 1 != 0 {
-                        out.unbounded_buf_write = true;
-                    }
-                    if wm & 2 != 0 {
-                        out.unbounded_tex_write = true;
-                    }
-                }
+                out.read_mask |= 3;
+                out.unbounded_buf_read = true;
+                out.unbounded_tex_read = true;
                 continue;
             }
             if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
                 continue;
             }
             let is_uav = matches!(u.kind, ResourceType::Uav);
+            if matches!(u.root, RootType::Descriptor) {
+                if is_uav {
+                    has_root_uav_desc = true;
+                } else if matches!(u.kind, ResourceType::Srv) {
+                    has_root_srv_desc = true;
+                }
+            }
             let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
             let is_tex = u.dwords == 8;
             let dynamic = u.stride != 0;
@@ -136,6 +132,35 @@ impl ComputeAccess {
                         out.unbounded_tex_write = true;
                     }
                 }
+            }
+        }
+        if t.host.heap {
+            out.read_mask |= 3;
+            out.unbounded_buf_read = true;
+            out.unbounded_tex_read = true;
+        }
+        if t.host.memory {
+            out.read_mask |= 1;
+            out.unbounded_buf_read = true;
+        }
+        if t.host.memory_writes || t.host.view_marks {
+            out.read_mask |= 1;
+            out.uav_write_mask |= 1;
+            out.unbounded_buf_read = true;
+            out.unbounded_buf_write = true;
+        }
+        if !t.host.root_uavs.is_empty() {
+            out.read_mask |= 1;
+            out.uav_write_mask |= 1;
+            if !has_root_uav_desc {
+                out.unbounded_buf_read = true;
+                out.unbounded_buf_write = true;
+            }
+        }
+        if !t.host.root_srvs.is_empty() {
+            out.read_mask |= 1;
+            if !has_root_srv_desc {
+                out.unbounded_buf_read = true;
             }
         }
         out

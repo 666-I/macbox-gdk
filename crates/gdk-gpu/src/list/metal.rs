@@ -378,6 +378,7 @@ pub(crate) struct Recording {
     cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
+    wave_plan: bool,
     wave: ComputeWave,
 }
 
@@ -770,6 +771,7 @@ fn new_recording() -> Recording {
     Recording {
         blend: [1.0; 4],
         caches: Some(RecordingCaches::new()),
+        wave_plan: wave_plan_enabled(),
         ..Default::default()
     }
 }
@@ -1259,6 +1261,12 @@ impl Recording {
                     continue;
                 }
                 let is_uav = matches!(u.kind, ResourceType::Uav);
+                let mark_unk = |acc: &mut DispatchAccess, is_uav: bool, is_tex: bool| match (is_uav, is_tex) {
+                    (true, true) => acc.unk_tex_w = true,
+                    (true, false) => acc.unk_buf_w = true,
+                    (false, true) => acc.unk_tex_r = true,
+                    (false, false) => acc.unk_buf_r = true,
+                };
                 match u.root {
                     RootType::ResourceHeap => {
                         let rm = translated.host.heap_read_mask();
@@ -1306,11 +1314,11 @@ impl Recording {
                                 } else {
                                     acc.buf_reads.push(range);
                                 }
-                            } else if is_uav {
-                                acc.unk_buf_w = true;
                             } else {
-                                acc.unk_buf_r = true;
+                                mark_unk(&mut acc, is_uav, false);
                             }
+                        } else {
+                            mark_unk(&mut acc, is_uav, false);
                         }
                     }
                     RootType::Table if u.stride == 0 => {
@@ -1332,6 +1340,7 @@ impl Recording {
                                 found
                             }
                         };
+                        let is_tex = u.dwords == 8;
                         if let Some((handle, start, end, step, twin)) = resolved {
                             let at = handle + u64::from(u.table_offset_dwords) * 4;
                             if at >= start && at < end {
@@ -1357,20 +1366,14 @@ impl Recording {
                                     } else {
                                         acc.tex_reads.push(tex);
                                     }
-                                } else if is_uav {
-                                    if u.dwords == 8 {
-                                        acc.unk_tex_w = true;
-                                    } else {
-                                        acc.unk_buf_w = true;
-                                    }
+                                } else {
+                                    mark_unk(&mut acc, is_uav, is_tex);
                                 }
-                            }
-                        } else if is_uav {
-                            if u.dwords == 8 {
-                                acc.unk_tex_w = true;
                             } else {
-                                acc.unk_buf_w = true;
+                                mark_unk(&mut acc, is_uav, is_tex);
                             }
+                        } else {
+                            mark_unk(&mut acc, is_uav, is_tex);
                         }
                     }
                     _ => {}
@@ -1397,7 +1400,7 @@ impl Recording {
         if ca.uav_write_mask & 2 != 0 {
             hflags |= crate::metal::Stream::DISPATCH_WRITE_TEX_BIT;
         }
-        if !wave_plan_enabled() {
+        if !self.wave_plan {
             return hflags;
         }
         self.collect_compute_access(p, indirect_bufs);
@@ -2455,6 +2458,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
             arg_buf,
             stage_args,
             blend: [1.0; 4],
+            wave_plan: wave_plan_enabled(),
             ..Default::default()
         };
     });
@@ -2943,6 +2947,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     dispatch_with(this, [x, y, z], flags);
 }
 
+#[inline]
+fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
+    const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
+    before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
@@ -3003,7 +3013,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 continue;
             }
             need_barrier = true;
-            if before == 0 || after == 0 || (before & UAV) != 0 || (after & UAV) != 0 {
+            if transition_needs_compute_barrier(before, after) {
                 needs_compute_barrier = true;
             }
             if before == 0 || after == 0 || ((before & RENDER_STATES) != 0 && (after & RENDER_STATES) != 0) {
@@ -3163,7 +3173,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     res_handles.clear();
                 }
             }
-            if wave_plan_enabled() && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
+            if r.wave_plan && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if !global_barrier && all_textures {
                         2u8
@@ -3253,7 +3263,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
-    const SYNC_COMPUTE: u32 = 0x1 | 0x80 | 0x100 | 0x800 | 0x2000 | 0x4000;
+    const SYNC_COMPUTE: u32 =
+        0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
     const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
@@ -3425,7 +3436,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
             }
-            if wave_plan_enabled() && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
+            if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if all_textures { 2u8 } else if all_buffers { 1u8 } else { 3u8 };
                     r.wave.pending_barrier_scope |= scope;
@@ -3466,7 +3477,25 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            let type_off = match view_format {
+                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                _ => 0,
+            };
+            // An integer clear a load action's colour cannot carry exactly
+            // (R32_UINT cleared to +inf, which D3D saturates to all
+            // ones) is written as integers instead.
+            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
+            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                let rects: &[super::Rect] = if full_clear {
+                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
+                } else {
+                    rects
+                };
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -3482,15 +3511,6 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::TWO_ARRAY => 4,
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
-                    };
-                    let type_off = match view_format {
-                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                        _ => 0,
                     };
                     let vals = match type_off {
                         1 => colour.map(|c| c as u32),
