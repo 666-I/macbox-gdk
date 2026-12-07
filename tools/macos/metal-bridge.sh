@@ -841,6 +841,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+static void prune_empty_tex_heaps(void);
 static void maintain_residency_on_present(u64 frame)
 {
     os_unfair_lock_lock(&residency_lock);
@@ -882,6 +883,9 @@ static void maintain_residency_on_present(u64 frame)
         gstats.res_commit_ns += now_ns() - r0;
     }
     os_unfair_lock_unlock(&residency_lock);
+    if ((frame & 63) == 0) {
+        prune_empty_tex_heaps();
+    }
 }
 
 // Queue-attached 3-tier MTLResidencySet default (avoids per-CB attachment
@@ -6177,13 +6181,16 @@ static NTSTATUS wait_serial(void *p)
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *tex_heaps_small;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
+static NSMutableArray<id<MTLHeap>> *rt_heaps_small;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger TEX_HEAP_BYTES = 8ull << 20;
 static const NSUInteger TEX_SMALL_HEAP_BYTES = 4ull << 20;
 static const NSUInteger TEX_SMALL_MAX_ALLOC = 512ull << 10;
-static const NSUInteger RT_HEAP_BYTES = 16ull << 20;
+static const NSUInteger RT_HEAP_BYTES = 8ull << 20;
+static const NSUInteger RT_SMALL_HEAP_BYTES = 2ull << 20;
+static const NSUInteger RT_SMALL_MAX_ALLOC = 512ull << 10;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
@@ -6211,6 +6218,7 @@ static void tex_heap_used_bytes(u64 *th_out, u64 *rh_out)
     for (id<MTLHeap> h in tex_heaps) th += (u64)h.usedSize;
     for (id<MTLHeap> h in tex_heaps_small) th += (u64)h.usedSize;
     for (id<MTLHeap> h in rt_heaps) rh += (u64)h.usedSize;
+    for (id<MTLHeap> h in rt_heaps_small) rh += (u64)h.usedSize;
     os_unfair_lock_unlock(&tex_heap_lock);
     *th_out = th;
     *rh_out = rh;
@@ -6222,6 +6230,7 @@ static void prune_empty_tex_heaps(void)
     prune_heap_pool_locked(tex_heaps, 1, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(tex_heaps_small, 0, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(rt_heaps, 0, &res_rh_cnt, &res_rh_bytes);
+    prune_heap_pool_locked(rt_heaps_small, 0, &res_rh_cnt, &res_rh_bytes);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
     prune_heap_pool_locked(buf_heaps, 0, &res_bh_cnt, &res_bh_bytes);
@@ -6233,16 +6242,22 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int is_rt_small = is_rt && sa.size <= RT_SMALL_MAX_ALLOC;
     int is_small = !is_rt && sa.size <= TEX_SMALL_MAX_ALLOC;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!tex_heaps_small) tex_heaps_small = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : (is_small ? tex_heaps_small : tex_heaps);
+    if (!rt_heaps_small) rt_heaps_small = [NSMutableArray new];
+    NSMutableArray<id<MTLHeap>> *pool = is_rt
+        ? (is_rt_small ? rt_heaps_small : rt_heaps)
+        : (is_small ? tex_heaps_small : tex_heaps);
     int low_mem_gpu = device && device.recommendedMaxWorkingSetSize <= (12ull << 30);
-    NSUInteger rt_sz = low_mem_gpu ? (8ull << 20) : RT_HEAP_BYTES;
-    NSUInteger tex_sz = low_mem_gpu ? (4ull << 20) : TEX_HEAP_BYTES;
-    NSUInteger heap_bytes = is_rt ? rt_sz : (is_small ? TEX_SMALL_HEAP_BYTES : tex_sz);
+    NSUInteger rt_sz = is_rt_small ? RT_SMALL_HEAP_BYTES : (low_mem_gpu ? (4ull << 20) : RT_HEAP_BYTES);
+    NSUInteger tex_sz = is_small
+        ? (low_mem_gpu ? (2ull << 20) : TEX_SMALL_HEAP_BYTES)
+        : (low_mem_gpu ? (4ull << 20) : TEX_HEAP_BYTES);
+    NSUInteger heap_bytes = is_rt ? rt_sz : tex_sz;
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps

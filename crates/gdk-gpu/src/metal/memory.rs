@@ -677,12 +677,11 @@ fn select_evictable_spans(
     out
 }
 
-/// Evicts subsumed and cold owned spans, keeping `MTLResidencySet` bounded
-/// during long streaming / driving sessions. Filters out descriptor-heap-pinned
-/// spans before applying `MAX_EVICT` so long-lived `spans_buf` cannot
-/// head-of-line block eviction of cold `spans_root`, and under memory pressure
-/// also safely evicts very cold pinned `spans_buf` (nulling their slots via
-/// `wrap_gone` so they re-mirror cleanly if ever touched again).
+/// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
+/// keeping `MTLResidencySet` bounded during long streaming / driving sessions
+/// without ever invalidating active descriptor slots. Filters out
+/// descriptor-heap-pinned spans before applying `MAX_EVICT` so long-lived
+/// `spans_buf` cannot head-of-line block eviction of cold `spans_root`.
 fn evict_cold_spans(frame: u64) {
     const OWNED_BYTES_LIMIT: u64 = 16 << 20;
     const OWNED_COUNT_LIMIT: usize = 24;
@@ -701,14 +700,8 @@ fn evict_cold_spans(frame: u64) {
             .collect()
     };
     let mut unpinned: Vec<(usize, usize, bool, u64)> = Vec::with_capacity(raw_snap.len());
-    let mut cold_pinned: Vec<(u64, usize, usize)> = Vec::new();
-    let pinned_min_age: u64 = if low_mem { 300 } else { 600 };
     for (s, l, owned, lu, wid) in raw_snap {
-        if crate::descriptor::metal::has_live_uses(wid) {
-            if pressure && owned && frame.saturating_sub(lu) >= pinned_min_age {
-                cold_pinned.push((lu, s, l));
-            }
-        } else {
+        if !crate::descriptor::metal::has_live_uses(wid) {
             unpinned.push((s, l, owned, lu));
         }
     }
@@ -720,23 +713,14 @@ fn evict_cold_spans(frame: u64) {
     } else {
         60
     };
-    let mut candidates: Vec<((usize, usize), bool)> = select_evictable_spans(
+    let candidates = select_evictable_spans(
         &unpinned,
         frame,
         min_age,
         OWNED_BYTES_LIMIT,
         OWNED_COUNT_LIMIT,
         MAX_EVICT,
-    )
-    .into_iter()
-    .map(|k| (k, false))
-    .collect();
-    if pressure && !cold_pinned.is_empty() {
-        cold_pinned.sort_unstable_by_key(|&(lu, _, _)| lu);
-        for (_, s, l) in cold_pinned.into_iter().take(64) {
-            candidates.push(((s, l), true));
-        }
-    }
+    );
     if candidates.is_empty() {
         return;
     }
@@ -748,19 +732,13 @@ fn evict_cold_spans(frame: u64) {
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        for (key, allow_pinned) in candidates {
+        for key in candidates {
             let Some(w) = spans.get(&key) else { continue };
-            let req_age = if allow_pinned {
-                pinned_min_age
-            } else if w.owned {
-                4
-            } else {
-                30
-            };
+            let req_age = if w.owned { 4 } else { 30 };
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < req_age {
                 continue;
             }
-            if !allow_pinned && crate::descriptor::metal::has_live_uses(w.wrap_id) {
+            if crate::descriptor::metal::has_live_uses(w.wrap_id) {
                 continue;
             }
             if let Some(w) = spans.remove(&key) {
@@ -2176,8 +2154,13 @@ pub(crate) fn debug_stats() -> String {
             }
         }
     }
+    let (pin_cnt, pin_buried) = {
+        let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map_or((0, 0), |s| (s.counts.len(), s.buried.len()))
+    };
+    let grave_cnt = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c}",
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt}",
         wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
     )
 }
