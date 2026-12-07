@@ -188,6 +188,7 @@ fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
     };

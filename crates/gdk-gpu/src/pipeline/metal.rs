@@ -86,13 +86,23 @@ impl ComputeAccess {
         }
         for u in used {
             if u.root == RootType::ResourceHeap {
-                out.read_mask |= 3;
-                out.unbounded_buf_read = true;
-                out.unbounded_tex_read = true;
-                if t.host.heap_writes {
-                    out.uav_write_mask |= 3;
-                    out.unbounded_buf_write = true;
-                    out.unbounded_tex_write = true;
+                let rm = t.host.heap_read_mask();
+                let wm = t.host.heap_write_mask();
+                out.read_mask |= rm;
+                if rm & 1 != 0 {
+                    out.unbounded_buf_read = true;
+                }
+                if rm & 2 != 0 {
+                    out.unbounded_tex_read = true;
+                }
+                if wm != 0 {
+                    out.uav_write_mask |= wm;
+                    if wm & 1 != 0 {
+                        out.unbounded_buf_write = true;
+                    }
+                    if wm & 2 != 0 {
+                        out.unbounded_tex_write = true;
+                    }
                 }
                 continue;
             }

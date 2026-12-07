@@ -71,6 +71,7 @@ fn host_shader(stage: &'static str, hw_stage: gdk_shader::HwStage, bytes: &[u8])
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
         },

@@ -996,6 +996,7 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         view_addresses,
         heap,
         heap_writes,
+        heap_domains,
         view_marks,
         host_reads,
     } = s;
@@ -1052,7 +1053,8 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*heap_domains & 0xf) << 6,
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
@@ -1134,6 +1136,13 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         let len = r.word()? as usize;
         host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
     }
+    let heap = memory & 8 != 0;
+    let heap_domains = ((memory >> 6) & 0xf) as u8;
+    // Backfill legacy VSH2 compute entries that predate per-domain bindless
+    // ResourceHeap masks (re-translates to identical DXIL -> 100% Metal archive hit).
+    if stage == HwStage::Cs && heap && heap_domains == 0 {
+        return None;
+    }
     r.0.is_empty().then_some(Ok(HostShader {
         stage,
         dxil,
@@ -1147,8 +1156,9 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         memory: memory & 1 != 0,
         memory_writes: memory & 2 != 0,
         view_addresses: memory & 4 != 0,
-        heap: memory & 8 != 0,
+        heap,
         heap_writes: memory & 16 != 0,
+        heap_domains,
         view_marks: memory & 32 != 0,
         host_reads: std::sync::Arc::new(host_reads),
     }))
@@ -1453,6 +1463,7 @@ mod tests {
             view_addresses: true,
             heap: true,
             heap_writes: true,
+            heap_domains: 0b1011,
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),

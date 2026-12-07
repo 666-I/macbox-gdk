@@ -663,6 +663,10 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
+    /// Per-domain bindless `ResourceHeap` access mask:
+    /// bit 0 = buf read, bit 1 = tex read, bit 2 = buf write, bit 3 = tex write
+    /// (0 falls back to conservative `3` when `heap`/`heap_writes` is true).
+    pub heap_domains: u8,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
     /// `u`[`VIEW_WRITES`] in [`MEMORY_SPACE`] (module notes, "Write
@@ -676,6 +680,30 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
+}
+
+impl HostShader {
+    /// Bindless `ResourceHeap` read domain mask (`1=buf, 2=tex, 3=both`).
+    #[inline]
+    pub fn heap_read_mask(&self) -> u8 {
+        if !self.heap {
+            0
+        } else {
+            let m = self.heap_domains & 3;
+            if m != 0 { m } else { 3 }
+        }
+    }
+
+    /// Bindless `ResourceHeap` write domain mask (`1=buf, 2=tex, 3=both`).
+    #[inline]
+    pub fn heap_write_mask(&self) -> u8 {
+        if !self.heap_writes {
+            0
+        } else {
+            let m = (self.heap_domains >> 2) & 3;
+            if m != 0 { m } else { 3 }
+        }
+    }
 }
 
 impl HostShader {
@@ -1627,6 +1655,7 @@ fn emit_form_with(
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
+        heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
     })
@@ -2281,6 +2310,7 @@ mod tests {
             view_addresses: false,
             heap: false,
             heap_writes: false,
+            heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
         };

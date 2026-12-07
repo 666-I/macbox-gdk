@@ -108,6 +108,9 @@ pub(crate) struct Lowered {
     /// a table), and whether as unordered access views.
     pub heap: bool,
     pub heap_writes: bool,
+    /// Per-domain bindless `ResourceHeap` access mask:
+    /// bit 0 = buf read, bit 1 = tex read, bit 2 = buf write, bit 3 = tex write.
+    pub heap_domains: u8,
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
     pub view_marks: bool,
@@ -441,8 +444,9 @@ struct Lower<'a> {
     /// `s_waitcnt_vscnt 0` with buffer/global atomics): UAV accesses use
     /// globally coherent handles and returning atomics carry device fences.
     device_sync: bool,
-    /// [`Lowered::heap`], [`Lowered::heap_writes`].
+    /// [`Lowered::heap`], [`Lowered::heap_writes`], [`Lowered::heap_domains`].
     heap: [bool; 2],
+    heap_domains: u8,
     /// Any UAV handle (root, table, or heap-direct) created by the program.
     uav_handle: bool,
     /// Pixel: `dx.op.discard` was emitted.
@@ -1123,6 +1127,7 @@ impl<'a> Lower<'a> {
             writes_uavs,
             device_sync,
             heap: [false; 2],
+            heap_domains: 0,
             uav_handle: false,
             has_discard: false,
             src0: None,
@@ -2001,6 +2006,7 @@ impl<'a> Lower<'a> {
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
+            heap_domains: self.heap_domains,
             view_marks: self.s.view_writes.is_some(),
             host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
@@ -6348,10 +6354,21 @@ impl<'a> Lower<'a> {
             self.uav_handle = true;
         }
         // A descriptor from the resource heap itself: the host cannot tell
-        // which slots the program reads, or writes through unordered access.
+        // which slots the program reads, or writes through unordered access,
+        // but DXIL `ResourceProperties` tells us whether it is a buffer or texture.
         if !sampler && self.is_heap_direct(src) {
+            let rk = props.0 & 0xff;
+            let dom = match rk {
+                1..=9 => 2u8,        // Texture1D..CubeArray
+                10..=13 | 16 => 1u8, // TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, RTAS
+                _ => 3u8,
+            };
             self.heap[0] = true;
-            self.heap[1] |= props.0 & 0x1000 != 0;
+            self.heap_domains |= dom;
+            if props.0 & 0x1000 != 0 {
+                self.heap[1] = true;
+                self.heap_domains |= dom << 2;
+            }
         }
         match src {
             Source::Loaded { load, first }

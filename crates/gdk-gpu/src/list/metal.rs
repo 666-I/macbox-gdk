@@ -1245,10 +1245,18 @@ impl Recording {
                 let is_uav = matches!(u.kind, ResourceType::Uav);
                 match u.root {
                     RootType::ResourceHeap => {
-                        acc.unk_buf_r = true;
-                        acc.unk_tex_r = true;
-                        if translated.host.heap_writes {
+                        let rm = translated.host.heap_read_mask();
+                        let wm = translated.host.heap_write_mask();
+                        if rm & 1 != 0 {
+                            acc.unk_buf_r = true;
+                        }
+                        if rm & 2 != 0 {
+                            acc.unk_tex_r = true;
+                        }
+                        if wm & 1 != 0 {
                             acc.unk_buf_w = true;
+                        }
+                        if wm & 2 != 0 {
                             acc.unk_tex_w = true;
                         }
                     }

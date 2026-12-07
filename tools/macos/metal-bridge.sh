@@ -4317,9 +4317,9 @@ static NTSTATUS submit(void *p)
                                 }
                                 si += sl;
                             }
-                            if (compute_dirty) {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                compute_dirty = 0;
+                            if (compute_dirty & 1) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                compute_dirty &= ~1;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             GPROF_TAG(2);
@@ -4694,9 +4694,9 @@ static NTSTATUS submit(void *p)
                             i += l;
                         }
                         COMPUTE
-                        if (compute_dirty) {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                            compute_dirty = 0;
+                        if (compute_dirty & 1) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         GPROF_TAG(2);
