@@ -165,6 +165,8 @@ pub(crate) type Handle = u64;
 pub(crate) enum Fix {
     /// `words[handle]` a buffer, `words[offset]` the byte offset in it.
     Place { handle: usize, offset: usize },
+    /// `words[word]` a buffer handle (e.g. a per-resource barrier operand).
+    Handle { word: usize },
     /// `words[word]` a GPU address.
     Gpu { word: usize },
     /// The 8 bytes at byte `byte` of argument unit `unit`: a GPU address.
@@ -350,6 +352,22 @@ impl Stream {
             let scope = if old_scope == new_scope { old_scope } else { 0 };
             *last = Self::BARRIER_WORD | no_ind | no_comp | no_rend | scope;
         }
+    }
+
+    /// Resource-scoped memory barrier for 1..=8 concrete Metal resource handles
+    /// (`memoryBarrierWithResources:count:`). Falls back to [`Self::barrier_scoped`]
+    /// if `handles` is empty or exceeds 8 resources.
+    pub(crate) fn barrier_resources(&mut self, flags: u64, handles: &[Handle]) {
+        if handles.is_empty() || handles.len() > 8 {
+            self.barrier_scoped(flags);
+            return;
+        }
+        self.last_barrier = false;
+        self.last_op = self.words.len() + 1;
+        let len = handles.len() as u64 + 1;
+        self.words.push(Kind::Barrier as u64 | (len << 16) | flags);
+        self.words.extend_from_slice(handles);
+        self.commands += 1;
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
@@ -839,6 +857,12 @@ impl Stream {
         self.fixups.push(Fixup { va, len, fix });
     }
 
+    /// The last command's operand `operand` holds title address `va`'s buffer
+    /// handle.
+    pub(crate) fn fix_handle(&mut self, operand: usize, va: u64, len: u64) {
+        self.fixups.push(Fixup { va, len, fix: Fix::Handle { word: self.last_op + operand } });
+    }
+
     /// The last command's operand `operand` holds title address `va`'s GPU
     /// address.
     pub(crate) fn fix_gpu(&mut self, operand: usize, va: u64, len: u64) {
@@ -899,6 +923,7 @@ impl Stream {
             .collect();
         let moved = self.fixups.iter().zip(&now).any(|(f, &(handle, offset, wrap_offset, gpu, id))| match f.fix {
             Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
+            Fix::Handle { word } => self.words[word] != handle,
             Fix::Gpu { word } => self.words[word] != gpu,
             Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
             Fix::PairIndex { unit, byte, first, uav } => {
@@ -913,6 +938,7 @@ impl Stream {
         for (f, &(handle, offset, wrap_offset, gpu, id)) in self.fixups.iter().zip(&now) {
             match f.fix {
                 Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
+                Fix::Handle { word } => words[word] = handle,
                 Fix::Gpu { word } => words[word] = gpu,
                 // SAFETY: as in `read_u64`.
                 Fix::Bytes { unit, byte } => unsafe {
@@ -1050,5 +1076,20 @@ mod tests {
         s.fill(7, 0, 16, 0);
         s.barrier_no_indirect();
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+    }
+
+    #[test]
+    fn barrier_resources_encodes_handles_and_resolves_fix_handle() {
+        let mut s = Stream::default();
+        s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[101, 202]);
+        s.fix_handle(0, 0x1000, 64);
+        assert_eq!(s.words(), &[Kind::Barrier as u64 | (3u64 << 16) | Stream::BARRIER_SCOPE_BUF_ONLY_BIT, 101, 202]);
+        let (words, _bytes) = s
+            .resolved(|va, _len, _root| {
+                assert_eq!(va, 0x1000);
+                (999, 0, 0, 0, None)
+            })
+            .expect("moved handle should re-resolve");
+        assert_eq!(words, vec![Kind::Barrier as u64 | (3u64 << 16) | Stream::BARRIER_SCOPE_BUF_ONLY_BIT, 999, 202]);
     }
 }

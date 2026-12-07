@@ -445,6 +445,10 @@ struct ComputeWave {
     /// Deferred explicit compute barrier scope (`1=buf, 2=tex, 3=both`).
     pending_barrier_scope: u8,
     pending_barrier_flags: u64,
+    /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, len)>)`).
+    pending_barrier_res: Vec<(Handle, Option<(u64, u64)>)>,
+    /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
+    pending_barrier_global: bool,
     /// Explicit barrier domains already crossed inside this wave (carried
     /// forward so a later conflicting dispatch still emits the barrier).
     deferred_barrier_seen: u8,
@@ -487,7 +491,30 @@ impl ComputeWave {
         self.unk_tex_w = false;
         self.pending_barrier_scope = 0;
         self.pending_barrier_flags = 0;
+        self.pending_barrier_res.clear();
+        self.pending_barrier_global = false;
         self.deferred_barrier_seen = 0;
+    }
+
+    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64)>)]) {
+        if self.pending_barrier_global {
+            return;
+        }
+        if res.is_empty() || res.len() > 8 {
+            self.pending_barrier_global = true;
+            self.pending_barrier_res.clear();
+            return;
+        }
+        for &item in res {
+            if !self.pending_barrier_res.iter().any(|&(h, _)| h == item.0) {
+                if self.pending_barrier_res.len() >= 8 {
+                    self.pending_barrier_global = true;
+                    self.pending_barrier_res.clear();
+                    return;
+                }
+                self.pending_barrier_res.push(item);
+            }
+        }
     }
 
     fn clear_domain(&mut self, scope: u8) {
@@ -509,6 +536,8 @@ impl ComputeWave {
         }
         if self.pending_barrier_scope == 0 {
             self.pending_barrier_flags = 0;
+            self.pending_barrier_res.clear();
+            self.pending_barrier_global = false;
         }
     }
 
@@ -1110,6 +1139,23 @@ impl Recording {
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
+    fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+        if !res.is_empty() && res.len() <= 8 {
+            let mut handles = [0u64; 8];
+            for (i, &(h, _)) in res.iter().enumerate() {
+                handles[i] = h;
+            }
+            self.current.stream.barrier_resources(flags, &handles[..res.len()]);
+            for (i, &(_, fix)) in res.iter().enumerate() {
+                if let Some((va, len)) = fix {
+                    self.current.stream.fix_handle(i, va, len);
+                }
+            }
+        } else {
+            self.current.stream.barrier_scoped(flags);
+        }
+    }
+
     /// Flushes any deferred in-wave compute barrier and resets the compute wave
     /// before a non-compute operation or segment close.
     fn flush_compute_wave(&mut self) {
@@ -1125,7 +1171,12 @@ impl Recording {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
                     | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
             }
-            self.current.stream.barrier_scoped(flags);
+            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
+                let res = std::mem::take(&mut self.wave.pending_barrier_res);
+                self.emit_barrier_with_res(flags, &res);
+            } else {
+                self.current.stream.barrier_scoped(flags);
+            }
         }
         self.wave.clear();
     }
@@ -1296,8 +1347,19 @@ impl Recording {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
                     | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
             }
-            self.current.stream.barrier_scoped(flags);
-            self.wave.clear_domain(emit_scope);
+            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
+                let res = std::mem::take(&mut self.wave.pending_barrier_res);
+                self.emit_barrier_with_res(flags, &res);
+                self.wave.pending_barrier_scope &= !emit_scope;
+                self.wave.deferred_barrier_seen &= !emit_scope;
+                if self.wave.pending_barrier_scope == 0 {
+                    self.wave.pending_barrier_flags = 0;
+                    self.wave.pending_barrier_global = false;
+                }
+            } else {
+                self.current.stream.barrier_scoped(flags);
+                self.wave.clear_domain(emit_scope);
+            }
         } else if self.wave.pending_barrier_scope != 0 {
             // Elided explicit barrier: remember the domain crossed so any later
             // dispatch in this wave that conflicts with earlier work still gets it.
@@ -2940,6 +3002,66 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
             }
+            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+                let mut ok = true;
+                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
+                    if h == 0 {
+                        return false;
+                    }
+                    if !res_handles.iter().any(|&(eh, _)| eh == h) {
+                        if res_handles.len() >= 8 {
+                            return false;
+                        }
+                        res_handles.push((h, fix));
+                    }
+                    true
+                };
+                for &res in &touched {
+                    if let Some(t) = crate::metal::texture::texture(res) {
+                        if !push_handle(t.handle, None) {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(tw) = t.depth_twin() {
+                            for p in &tw.planes {
+                                if !push_handle(p.handle, None) {
+                                    ok = false;
+                                    break;
+                                }
+                                r.current.keep.push(p.clone());
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        r.current.keep.push(t);
+                    } else if let Some((ptr, bytes)) = crate::resource::buffer_bytes(res) {
+                        let va = ptr as u64;
+                        let len = bytes as u64;
+                        if len == 0 {
+                            continue;
+                        }
+                        if let Some(pl) = r.translate_cached(va, len)
+                            && pl.left as u64 >= len
+                        {
+                            if !push_handle(pl.handle, Some((va, len))) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    res_handles.clear();
+                }
+            }
             if wave_plan_enabled() && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if !global_barrier && all_textures {
@@ -2953,10 +3075,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     if !global_barrier && !needs_render_barrier {
                         r.wave.pending_barrier_flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
                     }
+                    r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
                 r.flush_compute_wave();
-                r.current.stream.barrier_scoped(flags);
+                r.emit_barrier_with_res(flags, &res_handles);
             }
         }
         if !syncs.is_empty() {

@@ -189,6 +189,8 @@ struct CachedMetalView {
     stride_val: u32,
     null_view: u64,
     tex_root: u64,
+    wrap_id: u64,
+    wrap_epoch: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
@@ -200,6 +202,7 @@ struct ResolvedCachedView {
     stride_val: u32,
     null_view: u64,
     tex_root: u64,
+    wrap_id: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
 }
@@ -222,6 +225,9 @@ fn placed_tex_shard(key: u64) -> usize {
 
 fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
     if cached.sampler != sampler {
+        return None;
+    }
+    if cached.wrap_id != 0 && cached.wrap_epoch != crate::metal::memory::wrap_epoch() {
         return None;
     }
     if let Some(w) = &cached.owner {
@@ -257,6 +263,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         stride_val: cached.stride_val,
         null_view: cached.null_view,
         tex_root: cached.tex_root,
+        wrap_id: cached.wrap_id,
         texture,
         depth,
     })
@@ -877,8 +884,9 @@ impl MetalHeap {
                     if timed {
                         super::note_metal_sync_kinds(0, 0, 0, 1, 0, 0);
                     }
-                    drop_item = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
-                    None
+                    let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                    drop_item = d;
+                    n
                 } else if kind == super::inline::PLACED
                     && !self.sampler
                     && let Some(hit) = lookup_placed_tex_cache(key, self.sampler, frame)
@@ -886,8 +894,9 @@ impl MetalHeap {
                     if timed {
                         super::note_metal_sync_kinds(0, 0, 0, 0, 1, 0);
                     }
-                    drop_item = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
-                    None
+                    let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                    drop_item = d;
+                    n
                 } else {
                     if timed {
                         super::note_metal_sync_kinds(0, 0, 0, 0, 0, 1);
@@ -1013,16 +1022,24 @@ impl MetalHeap {
                         && let Some(hit) = lookup_view_cache(i, generation, self.sampler, frame)
                     {
                         k_vhit += 1;
-                        if let Some(d) = self.write_cached_in_stripe(&mut stripe, idx, key, hit) {
+                        let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                        if let Some(d) = d {
                             drops.push(d);
+                        }
+                        if let Some(n) = n {
+                            noted.push(n);
                         }
                     } else if kind == super::inline::PLACED
                         && !self.sampler
                         && let Some(hit) = lookup_placed_tex_cache(key, self.sampler, frame)
                     {
                         k_phit += 1;
-                        if let Some(d) = self.write_cached_in_stripe(&mut stripe, idx, key, hit) {
+                        let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                        if let Some(d) = d {
                             drops.push(d);
+                        }
+                        if let Some(n) = n {
+                            noted.push(n);
                         }
                     } else {
                         k_miss += 1;
@@ -1258,19 +1275,24 @@ impl MetalHeap {
         index: u32,
         key: u64,
         hit: ResolvedCachedView,
-    ) -> Option<(
-        Option<super::ViewPin>,
-        Option<Arc<crate::metal::texture::MetalTexture>>,
-        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-    )> {
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
+        self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Relaxed);
         self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
+        let chunk = index >> WRAP_CHUNK_SHIFT;
+        let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
         let mut late = false;
         if hit.texture.is_some() || had_tex {
             let same_tex = match (if had_tex { stripe.get(&index) } else { None }, hit.texture.as_ref()) {
@@ -1309,7 +1331,6 @@ impl MetalHeap {
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
         self.set_typed_slot(index, None);
-        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.set(index, hit.entry, late, old_tex.as_ref());
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -1320,7 +1341,7 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write(hit.stride_val) };
         }
         self.keys[idx_u].store(key, Ordering::Release);
-        (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
+        ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), wrap_noted)
     }
 
     /// Writes resolved `view` for `key` into slot `index` while holding
@@ -1373,10 +1394,10 @@ impl MetalHeap {
         let kind = super::inline::kind(generation);
         let cached = if has_view
             && (kind == 0 || (kind == super::inline::PLACED && !self.sampler))
-            && wrap_id == 0
             && meta.missed_va == 0
             && new_texback.is_none()
-            && (meta.cache_owner.is_some() || meta.cache_sampler)
+            && new_typed_view.is_none()
+            && (meta.cache_owner.is_some() || meta.cache_sampler || wrap_id != 0)
         {
             Some(CachedMetalView {
                 generation,
@@ -1386,6 +1407,8 @@ impl MetalHeap {
                 stride_val,
                 null_view,
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
+                wrap_id,
+                wrap_epoch: epoch_before,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
@@ -1529,12 +1552,12 @@ impl MetalHeap {
             } else if kind == 0
                 && let Some(hit) = lookup_view_cache(i, generation, self.sampler, frame)
             {
-                (self.write_cached_in_stripe(&mut stripe, index, key, hit), None)
+                self.write_cached_in_stripe(&mut stripe, index, key, hit)
             } else if kind == super::inline::PLACED
                 && !self.sampler
                 && let Some(hit) = lookup_placed_tex_cache(key, self.sampler, frame)
             {
-                (self.write_cached_in_stripe(&mut stripe, index, key, hit), None)
+                self.write_cached_in_stripe(&mut stripe, index, key, hit)
             } else {
                 forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
