@@ -47,7 +47,7 @@ impl Lower<'_> {
                 for k in 0..SPARES {
                     self.write(inst, Reg::V(s.spare + k), zero, None);
                 }
-                let raw_flags = site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+                let raw_flags = (site.flags & !0x2) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
                 if !self.ray_query_pool.contains_key(&raw_flags) {
                     self.s.flags |= super::flags::RAY_QUERY;
                     let i32t = self.s.t.i32;
@@ -241,7 +241,7 @@ impl Lower<'_> {
         self.s.flags |= super::flags::RAY_QUERY;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let raw_flags = site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+        let raw_flags = (site.flags & !0x2) | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
         let flags = self.s.m.i32(raw_flags);
         let rq = match self.ray_query_pool.get(&raw_flags).copied() {
             Some(rq) => rq,
