@@ -447,9 +447,9 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         return;
     }
     let allow_refit = (d.inputs.flags & 1) != 0;
-    let built = m.rt_build_blas(&geoms, !temp_bufs.is_empty(), allow_refit);
+    let built = m.rt_build_blas(&geoms, false, allow_refit);
     for h in temp_bufs {
-        m.release(h);
+        super::memory::bury_view(h);
     }
     if let Some(blas) = built {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
@@ -458,7 +458,7 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(d.dest_va, blas)
         {
-            m.release(old.handle);
+            super::memory::bury_view(old.handle);
         }
     }
 }
@@ -521,11 +521,11 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(d.dest_va, tlas)
         {
-            m.release(old.header_handle);
-            m.release(old.handle);
+            super::memory::bury_view(old.header_handle);
+            super::memory::bury_view(old.handle);
         }
     }
-    m.release(ibuf.handle);
+    super::memory::bury_view(ibuf.handle);
 }
 
 #[cfg(test)]

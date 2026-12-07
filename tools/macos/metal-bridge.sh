@@ -6980,6 +6980,8 @@ static NTSTATUS rt_build(void *p)
             words[0] = as.gpuResourceID._impl;
             words[1] = 0; // addressOfInstanceContributions
             make_resident(hdr);
+            atomic_fetch_add(&res_sbuf_cnt, 1);
+            atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
         }
