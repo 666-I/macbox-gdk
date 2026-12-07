@@ -1754,49 +1754,98 @@ fn drain_deferred_ids() {
 /// Background maintenance worker (`macbox metal reap`) that runs periodic
 /// texture/span/typed-view eviction off `macbox metal submit` so GPU command
 /// buffer encoding never stalls on eviction or `BUILDING`/`TEXTURES` locks.
-static REAP_WORKER_STATE: Mutex<u64> = Mutex::new(0);
-static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
-static REAP_FREE_QUEUE: Mutex<(Vec<Handle>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
+struct ReapRequest {
+    frame: u64,
+    need_bg: bool,
+    presents: Vec<(u64, u64)>,
+}
 
-fn kick_reap_worker(frame: u64) {
+static REAP_WORKER_STATE: Mutex<ReapRequest> = Mutex::new(ReapRequest {
+    frame: 0,
+    need_bg: false,
+    presents: Vec::new(),
+});
+static REAP_WORKER_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn start_reap_worker() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal reap".into()).spawn(|| {
-            let mut last_seen = 0u64;
             loop {
-                let (frame, objects, memories) = {
+                let (frame, need_bg, pending_presents) = {
                     let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        let (objs, mems) = {
-                            let mut fq = REAP_FREE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            (std::mem::take(&mut fq.0), std::mem::take(&mut fq.1))
-                        };
-                        if *g > last_seen || !objs.is_empty() || !mems.is_empty() {
-                            let f = *g;
-                            last_seen = f;
-                            break (f, objs, mems);
+                        if g.need_bg || !g.presents.is_empty() {
+                            let f = g.frame;
+                            let bg = g.need_bg;
+                            g.need_bg = false;
+                            let p = std::mem::take(&mut g.presents);
+                            break (f, bg, p);
                         }
                         g = REAP_WORKER_CV.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                if (!objects.is_empty() || !memories.is_empty())
+                if !pending_presents.is_empty()
                     && let Some(m) = super::metal()
                 {
-                    for handle in objects {
-                        m.release(handle);
+                    let done = m.completed();
+                    drain_deferred_ids();
+                    let mut finished = None;
+                    {
+                        let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+                        presents.extend(pending_presents);
+                        while presents.front().is_some_and(|&(_, serial)| serial <= done) {
+                            finished = presents.pop_front().map(|(f, _)| f);
+                        }
                     }
-                    for at in memories {
-                        // SAFETY: memory of ours, no longer read.
-                        unsafe {
-                            windows_sys::Win32::System::Memory::VirtualFree(
-                                at as *mut _,
-                                0,
-                                windows_sys::Win32::System::Memory::MEM_RELEASE,
-                            )
-                        };
+                    if let Some(finished) = finished {
+                        let mut popped = Vec::new();
+                        {
+                            let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
+                            while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
+                                if let Some((_, item)) = grave.pop_front() {
+                                    popped.push(item);
+                                }
+                            }
+                        }
+                        if !popped.is_empty() {
+                            let mut objects = Vec::new();
+                            let mut memories = Vec::new();
+                            for item in popped {
+                                match item {
+                                    Gone::Object(h) => objects.push(h),
+                                    Gone::Memory(at) => memories.push(at),
+                                }
+                            }
+                            if !objects.is_empty() {
+                                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                                let state = state.get_or_insert_with(PinState::default);
+                                objects.retain(|&h| {
+                                    if state.counts.contains_key(&h) {
+                                        state.buried.insert(h);
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            }
+                            for handle in objects {
+                                m.release(handle);
+                            }
+                            for at in memories {
+                                // SAFETY: memory of ours, no longer read.
+                                unsafe {
+                                    windows_sys::Win32::System::Memory::VirtualFree(
+                                        at as *mut _,
+                                        0,
+                                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                                    )
+                                };
+                            }
+                        }
                     }
                 }
-                if frame == 0 {
+                if !need_bg || frame == 0 {
                     continue;
                 }
                 let phase = frame % 30;
@@ -1816,83 +1865,33 @@ fn kick_reap_worker(frame: u64) {
             }
         });
     });
-    let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if frame > *g {
-        *g = frame;
-    }
-    REAP_WORKER_CV.notify_one();
 }
 
-/// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
-/// a frame whose submitted work the GPU has run (it runs frames behind:
-/// waiting for all of it to be done, the grave never emptied).
+/// Once a frame: schedules deferred releases and periodic eviction onto the
+/// background `macbox metal reap` worker so `macbox metal submit` never stalls
+/// on `PAGES`/`GRAVE`/`PIN_STATE` locks or `m.completed()` bridge calls.
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame > 0 {
+    if super::metal().is_none() {
+        return;
+    }
+    start_reap_worker();
+    let need_bg = if frame > 0 {
         let phase = frame % 30;
-        let need_bg = phase == 0
+        phase == 0
             || phase == 10
             || phase == 20
             || (frame.is_multiple_of(4) && has_buried_pins())
-            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure());
-        if need_bg {
-            kick_reap_worker(frame);
-        }
+            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure())
+    } else {
+        false
+    };
+    let mut g = REAP_WORKER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if frame > g.frame {
+        g.frame = frame;
     }
-    let Some(m) = super::metal() else { return };
-    let done = m.completed();
-    drain_deferred_ids();
-    // The newest present whose work has all run.
-    let mut finished = None;
-    {
-        let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        presents.push_back((frame, last_serial));
-        while presents.front().is_some_and(|&(_, serial)| serial <= done) {
-            finished = presents.pop_front().map(|(f, _)| f);
-        }
-    }
-    let Some(finished) = finished else { return };
-    let mut popped = Vec::new();
-    {
-        let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
-            }
-        }
-    }
-    if popped.is_empty() {
-        return;
-    }
-    let mut objects = Vec::new();
-    let mut memories = Vec::new();
-    for item in popped {
-        match item {
-            Gone::Object(h) => objects.push(h),
-            Gone::Memory(at) => memories.push(at),
-        }
-    }
-    // Never release a handle that is still pinned; move it to `buried` so
-    // it returns to the grave once its last pin drops.
-    if !objects.is_empty() {
-        let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let state = state.get_or_insert_with(PinState::default);
-        objects.retain(|&h| {
-            if state.counts.contains_key(&h) {
-                state.buried.insert(h);
-                false
-            } else {
-                true
-            }
-        });
-    }
-    if !objects.is_empty() || !memories.is_empty() {
-        {
-            let mut fq = REAP_FREE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            fq.0.extend(objects);
-            fq.1.extend(memories);
-        }
-        kick_reap_worker(frame);
-    }
+    g.need_bg |= need_bg;
+    g.presents.push((frame, last_serial));
+    REAP_WORKER_CV.notify_one();
 }
 
 /// Waits for the GPU to finish the work submitted so far, however long it

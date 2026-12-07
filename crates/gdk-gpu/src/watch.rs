@@ -709,15 +709,77 @@ static OPENED_SEQ: AtomicU64 = AtomicU64::new(0);
 fn open_under_lock(page: usize) {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    let mut old = 0;
-    // SAFETY: a block of this process; fails harmlessly if it is gone.
-    unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+    if crate::metal::unix_watch_protect(page, page + 1, false).is_none() {
+        let mut old = 0;
+        // SAFETY: a block of this process; fails harmlessly if it is gone.
+        unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
+    }
     OPENED_SEQ.fetch_add(1, Release);
     if OPENED_UNDER_LOCK.iter().any(|s| s.compare_exchange(0, page, AcqRel, Relaxed).is_ok()) {
         OPENED.store(true, Release);
     } else {
         static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         LOST.fetch_add(1, Relaxed);
+    }
+}
+
+/// Consumer cursor for the lock-free Unix `SIGSEGV` dirty ring in `macbox_metal.so`.
+/// Guarded by `GUARDS` write lock (`drain_unix_faults` runs inside `guards()`).
+static UNIX_WATCH_HEAD: AtomicU64 = AtomicU64::new(0);
+const UNIX_RING_MASK: u64 = (1u64 << 17) - 1;
+
+#[inline]
+fn unix_faults_pending() -> bool {
+    let Some((_, tail_ptr, _)) = crate::metal::unix_watch_ptrs() else {
+        return false;
+    };
+    // SAFETY: `tail_ptr` points to a process-lifetime `atomic_uint_fast64_t` in `macbox_metal.so`.
+    let tail = unsafe { (*tail_ptr).load(Ordering::Acquire) };
+    UNIX_WATCH_HEAD.load(Ordering::Relaxed) != tail
+}
+
+fn drain_unix_faults(held: &mut Guards) {
+    let Some((ring_ptr, tail_ptr, _)) = crate::metal::unix_watch_ptrs() else {
+        return;
+    };
+    // SAFETY: `tail_ptr` points to a process-lifetime `atomic_uint_fast64_t` in `macbox_metal.so`.
+    let tail = unsafe { (*tail_ptr).load(Ordering::Acquire) };
+    let mut head = UNIX_WATCH_HEAD.load(Ordering::Relaxed);
+    if head == tail {
+        return;
+    }
+    let mut drained = 0u64;
+    let frame = crate::frame::current();
+    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
+    while head != tail {
+        let idx = (head & UNIX_RING_MASK) as usize;
+        // SAFETY: `ring_ptr` points to `WATCH_RING_LEN` process-lifetime `atomic_uint_fast64_t` slots.
+        let slot = unsafe { &*ring_ptr.add(idx) };
+        let mut page = slot.load(Ordering::Acquire);
+        if page == 0 {
+            let mut spins = 0u32;
+            while page == 0 && spins < 10_000 {
+                std::hint::spin_loop();
+                page = slot.load(Ordering::Acquire);
+                spins += 1;
+            }
+            if page == 0 {
+                break;
+            }
+        }
+        slot.store(0, Ordering::Relaxed);
+        head = head.wrapping_add(1);
+        let p = page as usize;
+        held.protected.remove(&p);
+        mark_changed_with_aliases(held, p, p + 1, true);
+        fault(0);
+        crate::memory_kinds::faulted(p * PAGE);
+        let _ = faulted_this_frame(p, frame);
+        drained += 1;
+    }
+    UNIX_WATCH_HEAD.store(head, Ordering::Relaxed);
+    if drained > 0 {
+        OPENED_SEQ.fetch_add(drained, Ordering::Release);
     }
 }
 
@@ -790,6 +852,7 @@ fn guards() -> Held {
             }
         }
     }
+    drain_unix_faults(&mut held);
     held
 }
 
@@ -841,7 +904,7 @@ impl std::ops::Deref for Look {
 /// would hang them both).
 #[track_caller]
 fn guards_read() -> Look {
-    if !crate::nmt_copies::locks() {
+    if !crate::nmt_copies::locks() || unix_faults_pending() {
         return Look::Sole(guards());
     }
     let guard = match GUARDS.try_read() {
@@ -1239,22 +1302,26 @@ fn protect_rw_raw(first: usize, last: usize) {
     if first >= last {
         return;
     }
-    let mut old = 0;
+    let set_rw = |a: usize, b: usize| {
+        timed_protect(|| {
+            if let Some(ok) = crate::metal::unix_watch_protect(a, b, false) {
+                ok
+            } else {
+                let mut old = 0;
+                // SAFETY: blocks we made read-only (failing harmlessly if gone).
+                unsafe { VirtualProtect((a * PAGE) as *const _, (b - a) * PAGE, PAGE_READWRITE, &mut old) != 0 }
+            }
+        })
+    };
     if last - first == 1 {
-        // SAFETY: a block we made read-only (failing harmlessly if it is gone).
-        timed_protect(|| unsafe { VirtualProtect((first * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) } != 0);
+        set_rw(first, last);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::OpenPages, 1);
         return;
     }
-    // SAFETY: blocks we made read-only.
-    if !timed_protect(|| unsafe {
-        VirtualProtect((first * PAGE) as *const _, (last - first) * PAGE, PAGE_READWRITE, &mut old)
-    } != 0)
-    {
+    if !set_rw(first, last) {
         for page in first..last {
-            // SAFETY: a block we made read-only (failing harmlessly if it is gone).
-            timed_protect(|| unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) } != 0);
+            set_rw(page, page + 1);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -1618,7 +1685,7 @@ fn hot_open_with_default(value: Option<&str>, default_metal: bool) -> Option<u32
 }
 
 /// Takes of an open page after which it is guarded again.
-const RECHECK: u32 = 180;
+const RECHECK: u32 = 1800;
 
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.
@@ -2854,8 +2921,12 @@ fn protect_ro_runs(to_guard: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usi
         forget_opened(from, to);
         crate::memory_kinds::guarded(from * PAGE, to - from);
         // SAFETY: title memory; only its protection changes.
-        timed_protect(|| unsafe {
-            VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0
+        timed_protect(|| {
+            if let Some(ok) = crate::metal::unix_watch_protect(from, to, true) {
+                ok
+            } else {
+                unsafe { VirtualProtect((from * PAGE) as *const _, (to - from) * PAGE, PAGE_READONLY, &mut old) != 0 }
+            }
         })
     };
     let is_unmapped = |page: usize| {

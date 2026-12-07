@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 21;
+pub(crate) const ABI: u64 = 22;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +51,21 @@ pub(crate) enum Call {
     RtPrebuild = 20,
     #[allow(dead_code)]
     RtBuild = 21,
+    WatchOp = 22,
+}
+
+/// Fast Unix-side SIGSEGV/SIGBUS + direct `mprotect` write-watch arguments (`watch_op`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct WatchOpArgs {
+    /// `0` = init, `1` = protect_ro, `2` = protect_rw.
+    pub(crate) op: u64,
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) ring_ptr: u64,
+    pub(crate) tail_ptr: u64,
+    pub(crate) faults_ptr: u64,
+    pub(crate) ok: u64,
 }
 
 /// Triangle geometry descriptor for `RtPrebuild` / `RtBuild` (BLAS).

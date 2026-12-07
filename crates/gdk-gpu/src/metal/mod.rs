@@ -134,7 +134,52 @@ fn make() -> Result<Metal, String> {
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
     crate::texback::announce();
+    let mut wargs = bridge::WatchOpArgs { op: 0, ..Default::default() };
+    // SAFETY: `WatchOpArgs` op=0 initializes the Unix SIGSEGV/mprotect write-watch fast path.
+    unsafe { bridge.call(Call::WatchOp, &mut wargs) };
+    if wargs.ok != 0 && wargs.ring_ptr != 0 && wargs.tail_ptr != 0 {
+        let _ = UNIX_WATCH.set(UnixWatch {
+            ring: wargs.ring_ptr as usize,
+            tail: wargs.tail_ptr as usize,
+            faults: wargs.faults_ptr as usize,
+        });
+        tracing::info!("MACBOX_UNIX_WATCH: Unix-side SIGSEGV + direct mprotect fast-path active");
+    }
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+}
+
+struct UnixWatch {
+    ring: usize,
+    tail: usize,
+    faults: usize,
+}
+
+static UNIX_WATCH: OnceLock<UnixWatch> = OnceLock::new();
+
+/// Shared pointers `(ring_ptr, tail_ptr, faults_ptr)` for the Unix-side
+/// `SIGSEGV` dirty ring when active on native Metal.
+#[inline]
+pub(crate) fn unix_watch_ptrs() -> Option<(*const AtomicU64, *const AtomicU64, *const AtomicU64)> {
+    let w = UNIX_WATCH.get()?;
+    Some((w.ring as *const AtomicU64, w.tail as *const AtomicU64, w.faults as *const AtomicU64))
+}
+
+/// Applies direct POSIX `mprotect` (`ro = true` → `PROT_READ`, `false` → `PROT_READ|PROT_WRITE`)
+/// and updates the lock-free Unix guard bitmap via `macbox_metal.so`, bypassing Wine's
+/// `VirtualProtect` / `virtual_mutex`. Returns `None` if the Unix watch fast-path is inactive.
+#[inline]
+pub(crate) fn unix_watch_protect(from: usize, to: usize, ro: bool) -> Option<bool> {
+    UNIX_WATCH.get()?;
+    let m = metal()?;
+    let mut a = bridge::WatchOpArgs {
+        op: if ro { 1 } else { 2 },
+        from: from as u64,
+        to: to as u64,
+        ..Default::default()
+    };
+    // SAFETY: `WatchOpArgs` op=1/2 updates the guard bitmap and calls `mprotect`.
+    unsafe { m.bridge.call(Call::WatchOp, &mut a) };
+    Some(a.ok != 0)
 }
 
 /// A compute pipeline: its handle and thread-group size.

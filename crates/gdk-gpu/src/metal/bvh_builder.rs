@@ -87,16 +87,45 @@ const RT_STAGING_SIZE: usize = 32 << 20;
 
 /// Returns true if `[va, va + len)` is committed readable memory in the title's
 /// address space (`VirtualQuery`), preventing access violations on GPU-only or
-/// unmapped addresses.
+/// unmapped addresses. Uses a per-TLAS-epoch 16-entry thread-local region cache
+/// so repeated checks within the same committed heap avoid Wine `VirtualQuery`
+/// (`virtual_mutex`) round-trips.
 fn is_readable(va: u64, len: usize) -> bool {
     if va == 0 || len == 0 {
         return false;
     }
     #[cfg(windows)]
     {
+        use std::cell::RefCell;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
         };
+        struct VqCache {
+            epoch: u64,
+            next: usize,
+            slots: [(usize, usize); 16],
+        }
+        thread_local! {
+            static VQ_CACHE: RefCell<VqCache> = const {
+                RefCell::new(VqCache { epoch: u64::MAX, next: 0, slots: [(0, 0); 16] })
+            };
+        }
+        let va_u = va as usize;
+        let req_end = va_u.saturating_add(len);
+        let epoch = TLAS_BUILT.load(Ordering::Relaxed);
+        let hit = VQ_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.epoch != epoch {
+                c.epoch = epoch;
+                c.next = 0;
+                c.slots = [(0, 0); 16];
+                return false;
+            }
+            c.slots.iter().any(|&(b, e)| b != 0 && va_u >= b && req_end <= e)
+        });
+        if hit {
+            return true;
+        }
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let got = unsafe {
             VirtualQuery(
@@ -111,8 +140,19 @@ fn is_readable(va: u64, len: usize) -> bool {
         if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
             return false;
         }
-        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-        (va as usize).saturating_add(len) <= end
+        let base = info.BaseAddress as usize;
+        let end = base.saturating_add(info.RegionSize);
+        if req_end <= end {
+            VQ_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                let idx = c.next & 15;
+                c.slots[idx] = (base, end);
+                c.next = c.next.wrapping_add(1);
+            });
+            true
+        } else {
+            false
+        }
     }
     #[cfg(not(windows))]
     {
