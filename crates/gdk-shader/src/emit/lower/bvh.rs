@@ -383,31 +383,20 @@ impl Lower<'_> {
             [is16; 3]
         };
         if fast {
-            // Unpack box16 (24 f16s) only when `is16` is true; box32 skips all
-            // 24 f16_to_f32 conversions and bit-shifts.
-            let wide_all: Vec<V> = (0..24)
-                .map(|idx| self.as_float(w[4 + idx]))
-                .collect();
-            let at16 = self.begin_guarded(Some(is16));
-            let c16 = self.cur;
-            let k16 = self.s.m.i32(16);
-            let mut half_all = Vec::with_capacity(24);
             for i in 0..4 {
-                for j in 0..6 {
+                let mut b = [zero; 6];
+                for (j, x) in b.iter_mut().enumerate() {
+                    let wide = self.as_float(w[4 + 6 * i + j]);
                     let half = w[4 + 3 * i + j / 2];
                     let half = if j % 2 == 1 {
-                        self.s.m.bin(c16, Bin::LShr, half, k16)
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, half, k16)
                     } else {
                         half
                     };
-                    half_all.push(self.f16_to_f32(c16, half));
+                    let half = self.f16_to_f32(c, half);
+                    *x = self.s.m.select(c, is16, half, wide);
                 }
-            }
-            let pairs: Vec<(V, V)> = half_all.into_iter().zip(wide_all).collect();
-            let bounds = self.end_guarded(at16, &pairs);
-            let c = self.cur;
-            for i in 0..4 {
-                let b = &bounds[6 * i..6 * (i + 1)];
                 let (mut near, mut far) = (zero, ray.extent);
                 for a in 0..3 {
                     let tlo = self.fmad(b[a], ray.inv[a], neg_orig_inv[a]);
