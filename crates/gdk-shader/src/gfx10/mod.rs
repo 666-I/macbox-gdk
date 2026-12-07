@@ -63,6 +63,17 @@ pub struct Instruction {
 }
 
 impl Instruction {
+    /// Constructs a synthetic IR marker instruction for `emit::sites`.
+    pub(crate) fn synthetic(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
+        Self {
+            offset,
+            encoding,
+            opcode,
+            words,
+            name: Some("s_nop"),
+        }
+    }
+
     /// AMD's name for the opcode, if it is in our table.
     pub fn name(&self) -> Option<&'static str> {
         self.name

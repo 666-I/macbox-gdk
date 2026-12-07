@@ -269,6 +269,7 @@ mod census_tests;
 mod bvh_tests;
 mod container;
 mod rayquery_match;
+pub(crate) mod sites;
 #[cfg(test)]
 mod code_table_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.
@@ -1211,6 +1212,12 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    if let Some(q) = sites::substituted(container, &p)
+        && let Ok(qst) = structure::structure(&q)
+    {
+        p = q;
+        st = Ok(qst);
+    }
     if thread_counts && native.stage == HwStage::Cs {
         p.thread_counts = true;
         st = structure::structure(&p);
