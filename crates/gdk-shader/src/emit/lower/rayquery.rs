@@ -1,16 +1,22 @@
-//! Lowers [`sites::Synthetic`] instructions into DXIL 6.5+ inline `RayQuery`
-//! (`AllocateRayQuery`, `rayQuery_TraceRayInline`, `rayQuery_Proceed.i1`,
-//! `rayQuery_StateScalar`) reading the TLAS directly from Metal's
-//! `ResourceDescriptorHeap` via `createHandleFromHeap` + `annotate(16, 0)`.
+//! Lowers [`sites::Synthetic`] instructions (both opaque and candidate-body
+//! loops) into DXIL 6.5+ inline `RayQuery` reading the TLAS directly from
+//! Metal's `ResourceDescriptorHeap` via `createHandleFromHeap` + `annotate(16, 0)`.
 
-use super::super::sites::{self, Kind, Meaning, Synthetic, Tmin};
+use super::super::sites::{self, Commit, Kind, Meaning, SPARES, Synthetic, Tmin};
 use super::{Lower, Why};
-use crate::emit::bitcode::{Attr, Bin, Term, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use crate::ir::{Inst, Reg};
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): enables Apple Silicon's
 /// hardware triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+/// Live state of an open candidate-body `RayQuery` between `Trace` and `Committed`.
+#[derive(Clone, Copy)]
+pub(super) struct OpenQuery {
+    rq: V,
+    traced: V,
+}
 
 struct Traced {
     hit: V,
@@ -36,6 +42,13 @@ impl Lower<'_> {
     ) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
         match s.kind {
+            Kind::Init => {
+                let zero = self.s.m.i32(0);
+                for k in 0..SPARES {
+                    self.write(inst, Reg::V(s.spare + k), zero, None);
+                }
+                Ok(())
+            }
             Kind::Query => {
                 let guard = self.guard(b, i)?;
                 let q = self.ray_query(inst, site, guard)?;
@@ -45,6 +58,11 @@ impl Lower<'_> {
                 }
                 Ok(())
             }
+            Kind::Trace => self.ray_trace(inst, b, i, s, site),
+            Kind::Proceed => self.ray_proceed(inst, s),
+            Kind::Candidate => self.ray_candidate(inst, b, i, s, site),
+            Kind::Commit => self.ray_commit(inst, b, i, s, site),
+            Kind::Committed => self.ray_committed(inst, b, i, s, site),
         }
     }
 
@@ -58,7 +76,7 @@ impl Lower<'_> {
     ) -> Result<V, Why> {
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         Ok(match meaning {
-            Meaning::Hit => self.s.m.select(self.cur, hit, one, zero),
+            Meaning::Hit | Meaning::Instance => self.s.m.select(self.cur, hit, one, zero),
             Meaning::Zero => zero,
             Meaning::CommittedTOrEntry => {
                 let entry = inst.read(Reg::V(reg)).ok_or("an unread committed-t output")?;
@@ -194,5 +212,264 @@ impl Lower<'_> {
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
         valid
+    }
+
+    fn ray_trace(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        s: Synthetic,
+        site: &sites::Site,
+    ) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        let Ray {
+            handle,
+            tmax,
+            origin,
+            direction,
+            tmin,
+        } = self.site_ray(inst, site)?;
+        self.s.flags |= super::flags::RAY_QUERY;
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let c = self.cur;
+        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let traced = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, valid),
+            None => valid,
+        };
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(traced, trace, join));
+        let mask = self.s.m.i32(site.mask);
+        let mut args = vec![rq, handle, flags, mask];
+        args.extend(origin);
+        args.push(tmin);
+        args.extend(direction);
+        args.push(tmax);
+        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        self.s.m.terminate(trace, Term::Br(join));
+        self.cur = join;
+        self.ray_queries.insert(s.site, OpenQuery { rq, traced });
+        Ok(())
+    }
+
+    fn open_query(&self, s: Synthetic) -> Result<(V, V), Why> {
+        let q = self
+            .ray_queries
+            .get(&s.site)
+            .ok_or("a ray query used before its trace")?;
+        Ok((q.rq, q.traced))
+    }
+
+    fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
+        let (rq, traced) = self.open_query(s)?;
+        let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let c = self.cur;
+        let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        self.s.m.terminate(step, Term::Br(join));
+        self.cur = join;
+        let fls = self.s.m.bool(false);
+        let phi = self.s.m.phi(join, i1);
+        self.s.m.set_phi(phi, vec![(fls, c), (more, step)]);
+        let flag = self.s.m.cast(join, Cast::ZExt, phi, i32t);
+        self.write(inst, s.proceed(), flag, None);
+        Ok(())
+    }
+
+    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+        let i32t = self.s.t.i32;
+        let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
+        let mut out = Vec::with_capacity(ops.len());
+        for (slot, &(candidate, commit)) in ops.iter().enumerate() {
+            let op = if committed { commit } else { candidate };
+            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
+            if slot == 3 {
+                let eight = self.s.m.i32(8);
+                v = self.s.m.bin(c, Bin::Shl, v, eight);
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    fn query_barycentrics(&mut self, c: usize, rq: V, committed: bool) -> [V; 2] {
+        let f32t = self.s.t.f32;
+        let op = if committed { 194 } else { 193 };
+        let (i, j) = (self.s.m.i8(0), self.s.m.i8(1));
+        let bi = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
+        let bj = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
+        [bi, bj]
+    }
+
+    fn hit_kind(&mut self, c: usize, front: V) -> V {
+        let (f, k) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+        self.s.m.select(c, front, f, k)
+    }
+
+    fn ray_candidate(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        s: Synthetic,
+        site: &sites::Site,
+    ) -> Result<(), Why> {
+        let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+        let (rq, _) = self.open_query(s)?;
+        let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
+        let guard = self.guard(b, i)?;
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
+        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
+        let bary = body
+            .candidates
+            .iter()
+            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ))
+            .then(|| self.query_barycentrics(c, rq, false));
+        let mut regs = Vec::new();
+        let mut values = Vec::new();
+        for &(reg, meaning) in body.candidates {
+            let v = match meaning {
+                Meaning::T => self.as_int(t),
+                Meaning::HitKind => self.hit_kind(c, front),
+                Meaning::Hit | Meaning::Instance => self.s.m.i32(1),
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let [bi, bj] = bary.ok_or("barycentrics not read")?;
+                    self.as_int(if meaning == Meaning::BaryI { bi } else { bj })
+                }
+                Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry => return Err("a candidate register the query cannot give"),
+            };
+            regs.push(Reg::V(reg));
+            values.push((v, zero));
+        }
+        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
+            regs.push(reg);
+            values.push((v, zero));
+        }
+        let out = self.end_guarded(gate, &values);
+        for (reg, v) in regs.into_iter().zip(out) {
+            self.write(inst, reg, v, guard);
+        }
+        Ok(())
+    }
+
+    fn ray_commit(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        s: Synthetic,
+        site: &sites::Site,
+    ) -> Result<(), Why> {
+        let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
+        let (rq, _) = self.open_query(s)?;
+        let void = self.s.t.void;
+        let guard = self.guard(b, i)?;
+        let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
+        let d = self.i32_of(d)?;
+        let c = self.cur;
+        let (p, value) = match body.commit {
+            Commit::Eq(k) => (pred::EQ, k),
+            Commit::Ne(k) => (pred::NE, k),
+        };
+        let want = self.s.m.i32(value);
+        let yes = self.s.m.cmp(c, p, d, want);
+        let yes = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, yes),
+            None => yes,
+        };
+        let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(yes, commit, join));
+        self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+        self.s.m.terminate(commit, Term::Br(join));
+        self.cur = join;
+        Ok(())
+    }
+
+    fn ray_committed(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        s: Synthetic,
+        site: &sites::Site,
+    ) -> Result<(), Why> {
+        let (rq, traced) = self.open_query(s)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
+        let guard = self.guard(b, i)?;
+        let c = self.cur;
+        let run = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, traced),
+            None => traced,
+        };
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(d, pred::EQ, status, one);
+        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let needs_bary = site
+            .outputs
+            .iter()
+            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
+        let fields = self.query_fields(d, rq, true);
+        let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
+        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        values.extend(fields.iter().map(|&v| (v, zero)));
+        let out = self.end_guarded(gate, &values);
+        let j = self.cur;
+        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
+        let bary: Vec<V> = out[3..3 + 2 * usize::from(needs_bary)]
+            .iter()
+            .map(|&v| self.as_int(v))
+            .collect();
+        let fields: Vec<V> = out[3 + 2 * usize::from(needs_bary)..]
+            .iter()
+            .map(|&v| self.s.m.select(j, hit, v, zero))
+            .collect();
+        let kind = self.hit_kind(j, front);
+        let (mut regs, mut vals) = (Vec::new(), Vec::new());
+        for &(reg, meaning) in site.outputs {
+            let at_e = |l: &mut Self| -> Result<V, Why> {
+                let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                l.i32_of(v)
+            };
+            let v = match meaning {
+                Meaning::Hit | Meaning::Instance => self.s.m.select(j, hit, one, zero),
+                Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, t, e)
+                }
+                Meaning::HitKind => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, kind, e)
+                }
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let e = at_e(self)?;
+                    let v = bary[usize::from(meaning == Meaning::BaryJ)];
+                    self.s.m.select(j, hit, v, e)
+                }
+                Meaning::T => return Err("an output the committed hit cannot give"),
+            };
+            regs.push(Reg::V(reg));
+            vals.push(v);
+        }
+        regs.extend(s.committed_fields());
+        vals.extend(fields.iter().copied());
+        for (reg, v) in regs.into_iter().zip(vals) {
+            self.write(inst, reg, v, guard);
+        }
+        Ok(())
     }
 }

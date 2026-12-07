@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use crate::gfx10::{Encoding, Fields, Instruction};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg};
+use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg};
 use crate::ShaderError;
 
 /// Whether `RayQuery` site substitution is enabled (`MACBOX_METAL_HW_RT_SHADERS=1`).
@@ -25,6 +25,16 @@ const FORCE_NON_OPAQUE: u32 = 0x2;
 const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+
+/// Spare VGPR layout per candidate-body site:
+/// - `0`: `PROCEED` flag
+/// - `1..=5`: `CANDIDATE_FIELDS` (5 dwords)
+/// - `6..=10`: `COMMITTED_FIELDS` (5 dwords)
+pub(crate) const PROCEED: u8 = 0;
+pub(crate) const CANDIDATE_FIELDS: u8 = 1;
+pub(crate) const COMMITTED_FIELDS: u8 = 6;
+pub(crate) const FIELD_SLOTS: u8 = 5;
+pub(crate) const SPARES: u8 = 11;
 
 /// What a register holds after X (committed hit) or at C (candidate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +67,20 @@ pub(crate) enum Field {
     InstanceIndex,
     Geometry,
     Primitive,
+}
+
+impl Field {
+    /// Slot index `0..5` in `CANDIDATE_FIELDS` / `COMMITTED_FIELDS`, or `None` for constant 0 (`Base`).
+    pub(crate) fn slot(self) -> Option<u8> {
+        match self {
+            Field::InstanceId => Some(0),
+            Field::Contribution => Some(1),
+            Field::Base => None,
+            Field::InstanceIndex => Some(2),
+            Field::Geometry => Some(3),
+            Field::Primitive => Some(4),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,13 +152,20 @@ const SYNTH_MAGIC: u32 = 0x5251_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Query,
+    Query = 0,
+    Init = 1,
+    Trace = 2,
+    Proceed = 3,
+    Candidate = 4,
+    Commit = 5,
+    Committed = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Synthetic {
     pub(crate) kind: Kind,
     pub(crate) site: u32,
+    pub(crate) spare: u8,
 }
 
 impl Synthetic {
@@ -143,35 +174,82 @@ impl Synthetic {
             && inst.words.len() == 2
             && (inst.words[0] & 0xFFFF_0000) == SYNTH_MAGIC
         {
-            let kind = match inst.words[0] & 0xFFFF {
+            let kind = match inst.words[0] & 0xFF {
                 0 => Kind::Query,
+                1 => Kind::Init,
+                2 => Kind::Trace,
+                3 => Kind::Proceed,
+                4 => Kind::Candidate,
+                5 => Kind::Commit,
+                6 => Kind::Committed,
                 _ => return None,
             };
+            let spare = ((inst.words[0] >> 8) & 0xFF) as u8;
             Some(Self {
                 kind,
                 site: inst.words[1],
+                spare,
             })
         } else {
             None
         }
     }
 
+    pub(crate) fn proceed(self) -> Reg {
+        Reg::V(self.spare + PROCEED)
+    }
+
+    pub(crate) fn candidate_fields(self) -> [Reg; 5] {
+        std::array::from_fn(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k as u8))
+    }
+
+    pub(crate) fn committed_fields(self) -> [Reg; 5] {
+        std::array::from_fn(|k| Reg::V(self.spare + COMMITTED_FIELDS + k as u8))
+    }
+
     pub(crate) fn operand_reads(self, lanes: u8) -> Vec<Reg> {
         let mut regs: Vec<Reg> = (0..lanes).map(|k| Reg::S(EXEC + k)).collect();
-        if let Some(s) = site(self.site) {
-            for &r in &s.ray {
-                if !regs.contains(&Reg::V(r)) {
-                    regs.push(Reg::V(r));
+        let Some(s) = site(self.site) else {
+            return regs;
+        };
+        let mut add = |r: Reg| {
+            if !regs.contains(&r) {
+                regs.push(r);
+            }
+        };
+        match self.kind {
+            Kind::Query => {
+                for &r in &s.ray {
+                    add(Reg::V(r));
+                }
+                if let Tmin::Reg { reg, .. } = s.tmin {
+                    add(Reg::V(reg));
+                }
+                for &(r, m) in s.outputs {
+                    if m.reads_entry() {
+                        add(Reg::V(r));
+                    }
                 }
             }
-            if let Tmin::Reg { reg, .. } = s.tmin
-                && !regs.contains(&Reg::V(reg))
-            {
-                regs.push(Reg::V(reg));
+            Kind::Init | Kind::Proceed | Kind::Candidate => {}
+            Kind::Trace => {
+                for &r in &s.ray {
+                    add(Reg::V(r));
+                }
+                if let Tmin::Reg { reg, .. } = s.tmin {
+                    add(Reg::V(reg));
+                }
             }
-            for &(r, m) in s.outputs {
-                if m.reads_entry() && !regs.contains(&Reg::V(r)) {
-                    regs.push(Reg::V(r));
+            Kind::Commit => {
+                if let Some(body) = &s.body {
+                    add(Reg::V(body.decision));
+                }
+            }
+            Kind::Committed => {
+                for &(r, m) in s.outputs {
+                    if m.reads_entry() {
+                        add(Reg::V(r));
+                    }
                 }
             }
         }
@@ -182,24 +260,57 @@ impl Synthetic {
         let lanes = 1 + u8::from(wave64);
         let mut reads = self.operand_reads(lanes);
         let mut writes = Vec::new();
-        if let Some(s) = site(self.site) {
-            for &(r, _) in s.outputs {
-                let vr = Reg::V(r);
-                if !writes.contains(&vr) {
-                    writes.push(vr);
+        let mut add_w = |r: Reg| {
+            if !writes.contains(&r) {
+                writes.push(r);
+            }
+            if !reads.contains(&r) {
+                reads.push(r);
+            }
+        };
+        match self.kind {
+            Kind::Init => {
+                for k in 0..SPARES {
+                    add_w(Reg::V(self.spare + k));
                 }
-                if !reads.contains(&vr) {
-                    reads.push(vr);
+            }
+            Kind::Query => {
+                if let Some(s) = site(self.site) {
+                    for &(r, _) in s.outputs {
+                        add_w(Reg::V(r));
+                    }
+                }
+            }
+            Kind::Trace | Kind::Commit => {}
+            Kind::Proceed => {
+                add_w(self.proceed());
+            }
+            Kind::Candidate => {
+                if let Some(s) = site(self.site)
+                    && let Some(body) = &s.body
+                {
+                    for &(r, _) in body.candidates {
+                        add_w(Reg::V(r));
+                    }
+                }
+                for r in self.candidate_fields() {
+                    add_w(r);
+                }
+            }
+            Kind::Committed => {
+                if let Some(s) = site(self.site) {
+                    for &(r, _) in s.outputs {
+                        add_w(Reg::V(r));
+                    }
+                }
+                for r in self.committed_fields() {
+                    add_w(r);
                 }
             }
         }
+        let tag = SYNTH_MAGIC | (u32::from(self.spare) << 8) | (self.kind as u32);
         Inst {
-            machine: Instruction::synthetic(
-                offset,
-                Encoding::Sopp,
-                0,
-                vec![SYNTH_MAGIC, self.site],
-            ),
+            machine: Instruction::synthetic(offset, Encoding::Sopp, 0, vec![tag, self.site]),
             fields: Fields::Sopp { imm: 0 },
             reads: reads.into_iter().map(|r| (r, crate::ir::NONE)).collect(),
             writes: writes.into_iter().map(|r| (r, crate::ir::NONE)).collect(),
@@ -220,7 +331,66 @@ fn first_ordinal(hash: u64) -> u32 {
         .sum()
 }
 
-/// Substitutes listed opaque ray-query sites (`body.is_none() && loads.is_empty()`)
+fn highest_vgpr(p: &Program) -> u16 {
+    let mut hi = 0u16;
+    for b in &p.blocks {
+        for inst in &b.insts {
+            for &(r, _) in inst.reads.iter().chain(&inst.writes) {
+                if let Reg::V(v) = r {
+                    hi = hi.max(u16::from(v) + 1);
+                }
+            }
+        }
+    }
+    hi
+}
+
+#[derive(Clone, Copy)]
+enum LoadSrc {
+    Const(u8),
+    Reg(u8),
+}
+
+fn replace_load(blocks: &mut [Block], offset: usize, from: LoadSrc, wave64: bool) -> bool {
+    let mut found = false;
+    let src = match from {
+        LoadSrc::Const(k) if k <= 64 => 128 + u32::from(k),
+        LoadSrc::Reg(v) => 256 + u32::from(v),
+        LoadSrc::Const(_) => return false,
+    };
+    for block in blocks.iter_mut() {
+        for inst in block.insts.iter_mut().filter(|i| i.machine.offset == offset) {
+            let word = match (inst.writes.first().map(|w| w.0), from) {
+                (Some(Reg::V(dst)), _) => 0x7E00_0000 | (u32::from(dst) << 17) | (1 << 9) | src,
+                (Some(Reg::S(dst)), LoadSrc::Const(_)) if dst < 106 => {
+                    0xBE80_0000 | (u32::from(dst) << 16) | (3 << 8) | src
+                }
+                _ => continue,
+            };
+            if let Ok(decoded) = crate::gfx10::decode(&word.to_le_bytes())
+                && let Some(mut m) = decoded.into_iter().next()
+            {
+                m.offset = offset;
+                if let Ok(Some(new_inst)) = crate::ir::inst_of(m, wave64, 256) {
+                    *inst = new_inst;
+                    found = true;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn decode_word(word: u32, offset: usize, wave64: bool) -> Result<Inst, &'static str> {
+    let decoded = crate::gfx10::decode(&word.to_le_bytes()).map_err(|_| "decode synthetic")?;
+    let mut m = decoded.into_iter().next().ok_or("decode empty")?;
+    m.offset = offset;
+    crate::ir::inst_of(m, wave64, 256)
+        .map_err(|_| "inst_of synthetic")?
+        .ok_or("dropped synthetic")
+}
+
+/// Substitutes listed ray-query sites (both opaque and candidate-body sites)
 /// in `p` when `MACBOX_METAL_HW_RT_SHADERS=1`.
 pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
     if !enabled() {
@@ -229,13 +399,19 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
     let hash = hash_container(container_raw);
     let entry = TABLE.iter().find(|e| e.hash == hash)?;
     let base_ord = first_ordinal(hash);
+    let mut next_spare = highest_vgpr(p);
 
-    // Match opaque sites (body: None, loads: empty) whose entry/exit blocks exist in `p`.
-    let mut matched: Vec<(u32, &Site, usize, usize)> = Vec::new();
+    struct MatchedSite {
+        ord: u32,
+        site: &'static Site,
+        eb: usize,
+        xb: usize,
+        spare: u8,
+        cj: Option<((usize, usize), (usize, usize))>,
+    }
+
+    let mut matched: Vec<MatchedSite> = Vec::new();
     for (idx, s) in entry.sites.iter().enumerate() {
-        if s.body.is_some() || !s.loads.is_empty() {
-            continue;
-        }
         let Some(eb) = p.blocks.iter().position(|b| b.offset == s.entry) else {
             continue;
         };
@@ -255,49 +431,172 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             .blocks
             .iter()
             .any(|b| b.insts.iter().any(|i| i.machine.offset == s.view));
-        if has_bvh && has_view {
-            matched.push((base_ord + idx as u32, s, eb, xb));
+        if !has_bvh || !has_view {
+            continue;
         }
+        let (spare, cj) = if let Some(body) = &s.body {
+            if next_spare + u16::from(SPARES) > 256 {
+                continue;
+            }
+            let find_inst = |off: usize| -> Option<(usize, usize)> {
+                p.blocks.iter().enumerate().find_map(|(bi, blk)| {
+                    blk.insts
+                        .iter()
+                        .position(|ins| ins.machine.offset == off)
+                        .map(|ii| (bi, ii))
+                })
+            };
+            let (Some(c_pos), Some(j_pos)) = (find_inst(body.c), find_inst(body.j)) else {
+                continue;
+            };
+            let sp = next_spare as u8;
+            next_spare += u16::from(SPARES);
+            (sp, Some((c_pos, j_pos)))
+        } else {
+            if !s.loads.is_empty() {
+                continue;
+            }
+            (0, None)
+        };
+        matched.push(MatchedSite {
+            ord: base_ord + idx as u32,
+            site: s,
+            eb,
+            xb,
+            spare,
+            cj,
+        });
     }
     if matched.is_empty() {
         return None;
     }
 
     let rebuilt = crate::ir::rebuilt(p, |blocks| {
-        for &(ord, s, eb, xb) in &matched {
-            // Replace root-pointer header loads with constant 1 (`s_mov_b32 dst, 1`).
+        for ms in &matched {
+            let s = ms.site;
+            // Replace root-pointer header loads with constant 1.
             for &root_off in s.roots {
-                for block in blocks.iter_mut() {
-                    for inst in &mut block.insts {
-                        if inst.machine.offset == root_off
-                            && let Some(&(Reg::S(dst), _)) = inst.writes.first()
-                        {
-                            // `s_mov_b32 s<dst>, 1` (SOP1 opcode 3, src0 = 0x81 = inline int 1)
-                            let word = 0xBE80_0381 | (u32::from(dst) << 16);
-                            if let Ok(decoded) = crate::gfx10::decode(&word.to_le_bytes())
-                                && let Some(mut m) = decoded.into_iter().next()
-                            {
-                                m.offset = root_off;
-                                if let Ok(Some(new_inst)) =
-                                    crate::ir::inst_of(m, p.wave64, 256)
-                                {
-                                    *inst = new_inst;
-                                }
-                            }
-                        }
-                    }
-                }
+                let _ = replace_load(blocks, root_off, LoadSrc::Const(1), p.wave64);
             }
-            // Replace entry block `eb` with the single synthetic hardware RayQuery jumping to `xb`.
-            let synth = Synthetic {
-                kind: Kind::Query,
-                site: ord,
-            };
-            blocks[eb].insts = vec![synth.make_inst(s.entry, p.wave64)];
-            blocks[eb].exit = Exit::Jump(xb);
+            if let (Some(body), Some((c_pos, j_pos))) = (&s.body, ms.cj) {
+                // Insert Init at start of block 0.
+                let init_s = Synthetic {
+                    kind: Kind::Init,
+                    site: ms.ord,
+                    spare: ms.spare,
+                };
+                let b0_off = blocks[0].offset;
+                blocks[0].insts.insert(0, init_s.make_inst(b0_off, p.wave64));
+
+                // Rewrite committed and candidate field loads to read spare VGPRs.
+                for &(o, field) in s.loads {
+                    let from = field
+                        .slot()
+                        .map_or(LoadSrc::Const(0), |k| LoadSrc::Reg(ms.spare + COMMITTED_FIELDS + k));
+                    let _ = replace_load(blocks, o, from, p.wave64);
+                }
+                for &(o, field) in body.loads {
+                    let from = field
+                        .slot()
+                        .map_or(LoadSrc::Const(0), |k| LoadSrc::Reg(ms.spare + CANDIDATE_FIELDS + k));
+                    let _ = replace_load(blocks, o, from, p.wave64);
+                }
+
+                let n = blocks.len();
+                let (head, cand, commit, out) = (n, n + 1, n + 2, n + 3);
+                let mk_blk = |offset: usize, insts: Vec<Inst>, exit: Exit| Block {
+                    offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts,
+                    exit,
+                };
+
+                let into = if c_pos.1 == 0 {
+                    c_pos.0
+                } else {
+                    let end = if c_pos.0 == j_pos.0 {
+                        j_pos.1
+                    } else {
+                        blocks[c_pos.0].insts.len()
+                    };
+                    let tail = blocks[c_pos.0].insts[c_pos.1..end].to_vec();
+                    let exit = if c_pos.0 == j_pos.0 {
+                        Exit::Jump(commit)
+                    } else {
+                        blocks[c_pos.0].exit
+                    };
+                    blocks.push(mk_blk(body.c, tail, exit));
+                    n + 4
+                };
+                if c_pos.1 == 0 || c_pos.0 != j_pos.0 {
+                    blocks[j_pos.0].insts.truncate(j_pos.1);
+                    blocks[j_pos.0].exit = Exit::Jump(commit);
+                }
+
+                let trace_s = Synthetic {
+                    kind: Kind::Trace,
+                    site: ms.ord,
+                    spare: ms.spare,
+                };
+                blocks[ms.eb].insts = vec![trace_s.make_inst(s.entry, p.wave64)];
+                blocks[ms.eb].exit = Exit::Jump(head);
+
+                let proceed_s = Synthetic {
+                    kind: Kind::Proceed,
+                    site: ms.ord,
+                    spare: ms.spare,
+                };
+                let flag = u32::from(ms.spare + PROCEED);
+                // v_cmp_ne_u32_e32 vcc, 0, v<flag>; s_cbranch_vccz
+                let test = decode_word(0x7C00_0000 | (0xC5 << 17) | (flag << 9) | 128, s.entry, p.wave64)?;
+                let branch = decode_word(0xBF80_0000 | (6 << 16), s.entry, p.wave64)?;
+                let cand_s = Synthetic {
+                    kind: Kind::Candidate,
+                    site: ms.ord,
+                    spare: ms.spare,
+                };
+                let commit_s = Synthetic {
+                    kind: Kind::Commit,
+                    site: ms.ord,
+                    spare: ms.spare,
+                };
+                let committed_s = Synthetic {
+                    kind: Kind::Committed,
+                    site: ms.ord,
+                    spare: ms.spare,
+                };
+                let mut added = vec![
+                    mk_blk(
+                        s.entry,
+                        vec![proceed_s.make_inst(s.entry, p.wave64), test, branch],
+                        Exit::Branch {
+                            taken: out,
+                            not_taken: cand,
+                        },
+                    ),
+                    mk_blk(body.c, vec![cand_s.make_inst(body.c, p.wave64)], Exit::Jump(into)),
+                    mk_blk(body.j, vec![commit_s.make_inst(body.j, p.wave64)], Exit::Jump(head)),
+                    mk_blk(
+                        s.exit,
+                        vec![committed_s.make_inst(s.exit, p.wave64)],
+                        Exit::Jump(ms.xb),
+                    ),
+                ];
+                let tail: Vec<Block> = blocks.drain(n..).collect();
+                blocks.append(&mut added);
+                blocks.extend(tail);
+            } else {
+                let synth = Synthetic {
+                    kind: Kind::Query,
+                    site: ms.ord,
+                    spare: 0,
+                };
+                blocks[ms.eb].insts = vec![synth.make_inst(s.entry, p.wave64)];
+                blocks[ms.eb].exit = Exit::Jump(ms.xb);
+            }
         }
-        // Clear any blocks made unreachable by replacing the BVH walk loops so
-        // `resource::track` does not see dead `image_bvh*_intersect_ray` ops.
+        // Clear blocks made unreachable so `resource::track` never sees dead BVH ops.
         let nb = blocks.len();
         let mut seen = vec![false; nb];
         let mut stack = vec![0usize];
@@ -326,5 +625,4 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
     rebuilt.ok()
 }
 
-/// Ensures `ShaderError` import stays referenced.
 fn _check(_: ShaderError) {}
