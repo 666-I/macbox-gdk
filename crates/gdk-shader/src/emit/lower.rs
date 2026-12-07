@@ -2898,12 +2898,16 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
+        let flushed = self.known.flushed.contains(&f);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        }
+        if flushed {
+            self.note_flushed(f);
         }
         Ok(f)
     }
@@ -3008,22 +3012,26 @@ impl<'a> Lower<'a> {
     }
 
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
-    /// sign, decided on the bits (the host's own denormal mode varies).
+    /// sign, decided on the bits (the host's own denormal mode varies), or
+    /// by a compare with zero on a host that compares denormals as zeros
+    /// ([`Self::daz`]).
     fn ftz(&mut self, f: V) -> V {
         if let Some(r) = self.ftz_known(f) {
             return r;
         }
         let c = self.cur;
         let x = self.as_int(f);
-        let (exp, sign, zero) = (
-            self.s.m.i32(0x7F80_0000),
-            self.s.m.i32(0x8000_0000),
-            self.s.m.i32(0),
-        );
-        let e = self.s.m.bin(c, Bin::And, x, exp);
-        let den = self.s.m.cmp(c, pred::EQ, e, zero);
+        let tiny = if self.daz(&[f]) {
+            let zero = self.s.m.f32(0);
+            self.s.m.cmp(c, pred::OEQ, f, zero)
+        } else {
+            let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+            let e = self.s.m.bin(c, Bin::And, x, exp);
+            self.s.m.cmp(c, pred::EQ, e, zero)
+        };
+        let sign = self.s.m.i32(0x8000_0000);
         let s = self.s.m.bin(c, Bin::And, x, sign);
-        let r = self.s.m.select(c, den, s, x);
+        let r = self.s.m.select(c, tiny, s, x);
         let r = self.as_float(r);
         self.note_flushed(r);
         r
@@ -3034,8 +3042,15 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        let flushed = |l: &Self, v: V| l.known.flushed.contains(&v) || l.known.from_int.contains(&v);
         let r = match self.max_min_known(max, a, b) {
             Some(r) => r,
+            None if flushed(self, a) && flushed(self, b) => self.max_min_flushed(max, a, b),
+            // Equal operands are the host's equal ones, denormals among them.
+            None if self.daz(&[a, b]) => {
+                let r = self.max_min_flushed(max, a, b);
+                self.ftz(r)
+            }
             None => {
                 let (a, b) = (self.ftz(a), self.ftz(b));
                 self.max_min_flushed(max, a, b)
@@ -3045,21 +3060,24 @@ impl<'a> Lower<'a> {
         r
     }
 
-    /// [`Self::max_min`] of operands without denormals.
+    /// Whether the host compares and adds `operands` with denormals read as
+    /// zeros where it may (Apple GPUs, [`Mac::fast_flush`]): none is a
+    /// constant, which its compiler would fold as IEEE numbers.
+    fn daz(&self, operands: &[V]) -> bool {
+        self.x.mac.fast_flush && !operands.iter().any(|&v| self.s.m.maybe_constant(v))
+    }
+
+    /// [`Self::max_min`] of operands without denormals: the host's, except
+    /// that of equal operands (two zeros, the one place it may choose) it
+    /// is +0 unless both are -0 (max), -0 unless neither (min).
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        let tie = self.s.m.bin(c, if max { Bin::And } else { Bin::Or }, ia, ib);
+        let tie = self.as_float(tie);
+        let equal = self.s.m.cmp(c, pred::OEQ, a, b);
+        self.s.m.select(c, equal, tie, r)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -3293,11 +3311,12 @@ impl<'a> Lower<'a> {
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
-        let lo = self.max_min_flushed(false, a, b);
-        let hi = self.max_min_flushed(true, a, b);
-        let t = self.max_min_flushed(false, hi, third);
-        let median = self.max_min_flushed(true, lo, t);
-        let least = self.max_min_flushed(false, lo, third);
+        let mm = Self::max_min_flushed;
+        let lo = mm(self, false, a, b);
+        let hi = mm(self, true, a, b);
+        let t = mm(self, false, hi, third);
+        let median = mm(self, true, lo, t);
+        let least = mm(self, false, lo, third);
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
@@ -3698,6 +3717,10 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
+        // The host flushes its float arithmetic's denormal results (Apple GPUs).
+        if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
+            self.note_flushed(f);
+        }
         let mut f = f;
         match v.omod {
             0 => {}

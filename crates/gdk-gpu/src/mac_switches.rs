@@ -167,8 +167,10 @@ pub(crate) fn lds_rounds() -> bool {
 /// loads a UAV after a UAV store with no group barrier between gets group
 /// barriers where every lane of the group runs together
 /// (`gdk_shader::emit::Options::halves_order`): only with
-/// `MACBOX_HALVES_ORDER=1`. The console wave's lockstep orders such a load
-/// after another lane's store; two 32-lane host waves do not. The programs
+/// `MACBOX_HALVES_ORDER=1` (`tools/macos/run.sh` turns it on: distant
+/// geometry stops popping between frames, fps unchanged). The console
+/// wave's lockstep orders such a load after another lane's store; two
+/// 32-lane host waves do not. The programs
 /// that have it are logged at translation either way ("UAV order across
 /// 32-lane halves").
 pub(crate) fn halves_order() -> bool {
