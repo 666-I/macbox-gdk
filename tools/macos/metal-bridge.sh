@@ -1108,6 +1108,8 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskLeftMouseUp
         | NSEventMaskRightMouseDown
         | NSEventMaskRightMouseUp
+        | NSEventMaskOtherMouseDown
+        | NSEventMaskOtherMouseUp
         | NSEventMaskScrollWheel
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
@@ -1123,7 +1125,7 @@ static void install_mouse_monitor_main(void)
         NSEventType type = event.type;
         if (type == NSEventTypeKeyDown) {
             unsigned short kc = event.keyCode;
-            if (kc == 53) { // Escape releases capture
+            if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
                 if (mouse_captured) set_mouse_captured_main(0);
             } else if (kc == 100) { // F8 toggles capture
                 if (mouse_captured) {
@@ -1143,6 +1145,12 @@ static void install_mouse_monitor_main(void)
         if (type == NSEventTypeRightMouseUp) {
             os_unfair_lock_lock(&mouse_lock);
             mouse_held &= ~2u;
+            os_unfair_lock_unlock(&mouse_lock);
+            return event;
+        }
+        if (type == NSEventTypeOtherMouseUp) {
+            os_unfair_lock_lock(&mouse_lock);
+            mouse_held &= ~4u;
             os_unfair_lock_unlock(&mouse_lock);
             return event;
         }
@@ -1166,6 +1174,15 @@ static void install_mouse_monitor_main(void)
                 os_unfair_lock_lock(&mouse_lock);
                 mouse_held |= 2u;
                 mouse_pressed |= 2u;
+                os_unfair_lock_unlock(&mouse_lock);
+            }
+            return event;
+        }
+        if (type == NSEventTypeOtherMouseDown) {
+            if (mouse_captured) {
+                os_unfair_lock_lock(&mouse_lock);
+                mouse_held |= 4u;
+                mouse_pressed |= 4u;
                 os_unfair_lock_unlock(&mouse_lock);
             }
             return event;

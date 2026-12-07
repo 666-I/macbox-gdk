@@ -138,6 +138,8 @@ d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
 d MACBOX_INPUT_LATCH 1
+d MACBOX_INPUT_REFOCUS 1
+d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.

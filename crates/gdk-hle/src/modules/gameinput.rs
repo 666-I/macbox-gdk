@@ -83,8 +83,7 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
-/// lists it under Controls.
+/// Legacy stand-in gamepad layout (`MACBOX_KEYMAP=legacy`, `docs/macos.md`).
 /// Sticks: W/A/S/D left, I/J/K/L (or mouse) right; triggers Z/RMB and C/LMB.
 const FALLBACK_BUTTONS: [(u8, u32); 16] = [
     (0x09, MENU), // Tab
@@ -104,6 +103,73 @@ const FALLBACK_BUTTONS: [(u8, u32); 16] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+/// PC-ergonomic stand-in gamepad layout (`MACBOX_KEYMAP=pc`, default in `run.sh`):
+/// WASD move/steer (`LAlt` walks), `LShift`/Enter=A (sprint/confirm), Space=X (jump/handbrake),
+/// `F`=Y (enter vehicle), `R`/Backspace=B (reload/cancel), `Tab`=LB (weapon wheel),
+/// `Q`/`E`=RB (cover/interact), `LCtrl`/`C`=L3 (crouch/horn), `Z`/MMB=R3 (look behind),
+/// `V`=View (camera), `Esc`/`P`=Menu (pause), Arrows=D-Pad, LMB=RT, RMB=LT.
+const PC_BUTTONS: [(u8, u32); 20] = [
+    (0x1B, MENU),           // Esc -> Pause
+    (b'P', MENU),           // P -> Pause
+    (b'V', VIEW),           // V -> Camera view
+    (0xA0, A),              // Left Shift -> Sprint / Confirm
+    (0xA1, A),              // Right Shift -> Sprint / Confirm
+    (0x0D, A),              // Enter -> Confirm
+    (b'R', B),              // R -> Reload / Cancel
+    (0x08, B),              // Backspace -> Cancel
+    (0x20, X),              // Space -> Jump / Handbrake
+    (b'F', Y),              // F -> Enter / Exit vehicle
+    (0x09, LEFT_SHOULDER),  // Tab -> Weapon wheel / LB
+    (b'Q', RIGHT_SHOULDER), // Q -> Cover / RB
+    (b'E', RIGHT_SHOULDER), // E -> Interact / RB
+    (0xA2, LEFT_STICK),     // Left Ctrl -> Crouch / Horn (L3)
+    (b'C', LEFT_STICK),     // C -> Crouch (L3)
+    (b'Z', RIGHT_STICK),    // Z -> Look behind (R3)
+    (0x26, UP),             // Arrows -> D-Pad
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+];
+
+fn pc_keymap_enabled() -> bool {
+    static PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PC.get_or_init(|| {
+        std::env::var("MACBOX_KEYMAP")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("pc"))
+    })
+}
+
+fn steer_ramp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("MACBOX_STEER_RAMP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// Smoothly ramps digital keyboard steering `left_x` toward `target` so tapping
+/// A/D in vehicles gives controllable lane corrections instead of instant 100%
+/// full-lock snaps (~110 ms to full lock, ~60 ms to recenter).
+fn ramp_steer(cur: f32, target: f32, dt_s: f32) -> f32 {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return target;
+    }
+    let rate = if target.abs() > cur.abs() && (cur == 0.0 || target.signum() == cur.signum()) {
+        1.0 / 0.11 // ramp up in ~110 ms
+    } else {
+        1.0 / 0.06 // snap back / counter-steer in ~60 ms
+    };
+    let step = rate * dt_s;
+    let delta = target - cur;
+    if delta.abs() <= step {
+        target
+    } else {
+        (cur + delta.signum() * step).clamp(-1.0, 1.0)
+    }
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -150,18 +216,44 @@ trait Source: Send {
 }
 
 /// Default right-stick deflection per unit of mouse delta (`MACBOX_MOUSE_SENS`;
-/// `0.025` = 40 px per poll tick for full deflection).
+/// `0.025` = 40 px per poll tick for full deflection in legacy mode).
 #[cfg(any(windows, test))]
 const DEFAULT_MOUSE_SENS: f64 = 0.025;
 
+/// Default radial deadzone compensation for mouse-to-right-stick (`MACBOX_MOUSE_DEADZONE`).
+#[cfg(any(windows, test))]
+const DEFAULT_MOUSE_DEADZONE: f64 = 0.16;
+
+/// Reference mouse velocity (px/s) that maps to full `1.0` stick deflection at `sens = 1.0`.
+#[cfg(any(windows, test))]
+const MOUSE_FULL_SPEED_PX_PER_SEC: f64 = 700.0;
+
 /// Converts relative mouse delta `(dx, dy)` into right-stick axes `[-1, 1]`
 /// (mouse up = negative `dy` = positive `right_y`, matching `I - K`).
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn mouse_stick(dx: f64, dy: f64, sens: f64) -> (f32, f32) {
     (
         (dx * sens).clamp(-1.0, 1.0) as f32,
         (-dy * sens).clamp(-1.0, 1.0) as f32,
     )
+}
+
+/// Converts smoothed mouse velocity `(vx, vy)` in px/sec into radial
+/// deadzone-compensated right-stick axes `[-1, 1]` with a responsive curve
+/// (`gamma = 0.80`) so small micro-aim adjustments immediately clear console
+/// stick deadzones while remaining FPS-independent.
+#[cfg(any(windows, test))]
+fn mouse_velocity_stick(vx: f64, vy: f64, sens_mul: f64, deadzone: f64) -> (f32, f32) {
+    let speed = vx.hypot(vy);
+    if !speed.is_finite() || speed < 2.0 {
+        return (0.0, 0.0);
+    }
+    let norm = (speed * sens_mul / MOUSE_FULL_SPEED_PX_PER_SEC).clamp(0.0, 1.0);
+    let dz = deadzone.clamp(0.0, 0.45);
+    let mag = (dz + (1.0 - dz) * norm.powf(0.80)).min(1.0);
+    let ux = vx / speed;
+    let uy = -vy / speed; // mouse up (-dy) -> stick up (+right_y)
+    ((ux * mag).clamp(-1.0, 1.0) as f32, (uy * mag).clamp(-1.0, 1.0) as f32)
 }
 
 /// Maps vertical scroll wheel deltas to `LEFT_SHOULDER` (up) / `RIGHT_SHOULDER`
@@ -180,7 +272,7 @@ fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32) -> u32 {
     out
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -188,18 +280,38 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+    if pc {
+        let walk_scale = if on(0xA4) != 0.0 { 0.42 } else { 1.0 }; // Left Alt -> walk
+        PadState {
+            buttons: PC_BUTTONS
+                .iter()
+                .filter(|(vk, _)| on(*vk) != 0.0)
+                .fold(0, |all, (_, bit)| all | bit),
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            left_x: (on(b'D') - on(b'A')) * walk_scale,
+            left_y: (on(b'W') - on(b'S')) * walk_scale,
+            right_x: on(b'L') - on(b'J'),
+            right_y: on(b'I') - on(b'K'),
+        }
+    } else {
+        PadState {
+            buttons: FALLBACK_BUTTONS
+                .iter()
+                .filter(|(vk, _)| on(*vk) != 0.0)
+                .fold(0, |all, (_, bit)| all | bit),
+            left_trigger: on(b'Z'),
+            right_trigger: on(b'C'),
+            left_x: on(b'D') - on(b'A'),
+            left_y: on(b'W') - on(b'S'),
+            right_x: on(b'L') - on(b'J'),
+            right_y: on(b'I') - on(b'K'),
+        }
     }
+}
+
+fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_with(keys, pc_keymap_enabled())
 }
 
 /// Combines `extra` (from mouse look or `MACBOX_KEYS`) onto `base`.
@@ -425,6 +537,9 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
+    /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp.
+    steer_x: f32,
+    last_steer_us: u64,
 }
 
 pub struct Hub {
@@ -470,6 +585,8 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
+                steer_x: 0.0,
+                last_steer_us: 0,
             }),
             returned: Condvar::new(),
         }));
@@ -593,7 +710,20 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = merge_pad(fallback(&keys), mouse);
+            let mut kb = fallback(&keys);
+            if pc_keymap_enabled() && steer_ramp_enabled() {
+                let dt_s = if self.last_steer_us != 0 {
+                    (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
+                } else {
+                    0.008
+                };
+                self.steer_x = ramp_steer(self.steer_x, kb.left_x, dt_s);
+                kb.left_x = self.steer_x;
+            } else {
+                self.steer_x = kb.left_x;
+            }
+            self.last_steer_us = now;
+            let base = merge_pad(kb, mouse);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -1357,6 +1487,11 @@ mod host {
         last_pos: Option<(i32, i32)>,
         wheel: u32,
         last_wheel: u32,
+        /// Smoothed mouse velocity in px/sec (25 ms EMA) so 8 ms polls never
+        /// discard mouse motion between lower-FPS game frames.
+        vx: f64,
+        vy: f64,
+        last_poll: Option<Instant>,
     }
 
     impl MousePad {
@@ -1368,7 +1503,9 @@ mod host {
                 if on {
                     tracing::info!(
                         sens = Self::sensitivity(),
-                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): click game window to capture cursor for right stick, LMB=RT, RMB=LT, Scroll=LB/RB, Esc or F8 releases"
+                        deadzone = Self::deadzone(),
+                        keymap = if pc_keymap_enabled() { "pc" } else { "legacy" },
+                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): click game window to capture cursor, LMB=RT, RMB=LT, MMB=R3, Scroll=LB/RB, F8 or Option+Esc releases"
                     );
                 }
                 on
@@ -1382,9 +1519,54 @@ mod host {
                     .ok()
                     .and_then(|v| v.trim().parse::<f64>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.clamp(0.001, 1.0))
-                    .unwrap_or(DEFAULT_MOUSE_SENS)
+                    .map(|v| {
+                        // Support legacy tiny values (e.g. 0.025) as relative multiplier around 0.025.
+                        if v < 0.1 {
+                            (v / DEFAULT_MOUSE_SENS).clamp(0.1, 8.0)
+                        } else {
+                            v.clamp(0.1, 8.0)
+                        }
+                    })
+                    .unwrap_or(1.0)
             })
+        }
+
+        fn deadzone() -> f64 {
+            static DZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+            *DZ.get_or_init(|| {
+                std::env::var("MACBOX_MOUSE_DEADZONE")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.clamp(0.0, 0.45))
+                    .unwrap_or(DEFAULT_MOUSE_DEADZONE)
+            })
+        }
+
+        fn step_velocity(&mut self, dx: f64, dy: f64) -> (f32, f32) {
+            let now = Instant::now();
+            let dt = self
+                .last_poll
+                .map_or(0.008, |prev| now.duration_since(prev).as_secs_f64().clamp(0.001, 0.1));
+            self.last_poll = Some(now);
+            let inst_vx = dx / dt;
+            let inst_vy = dy / dt;
+            // 25 ms exponential smoothing time constant: keeps mouse motion
+            // continuous across 8 ms host polls and 20-60 FPS game frames.
+            let alpha = 1.0 - (-dt / 0.025).exp();
+            self.vx = self.vx * (1.0 - alpha) + inst_vx * alpha;
+            self.vy = self.vy * (1.0 - alpha) + inst_vy * alpha;
+            if self.vx.hypot(self.vy) < 2.0 {
+                self.vx = 0.0;
+                self.vy = 0.0;
+            }
+            mouse_velocity_stick(self.vx, self.vy, Self::sensitivity(), Self::deadzone())
+        }
+
+        fn reset_velocity(&mut self) {
+            self.vx = 0.0;
+            self.vy = 0.0;
+            self.last_poll = None;
         }
 
         fn poll(&mut self) -> PadState {
@@ -1397,12 +1579,16 @@ mod host {
                 if !captured {
                     self.wheel = 0;
                     self.last_wheel = 0;
+                    self.reset_velocity();
                     return PadState::default();
                 }
-                let (right_x, right_y) = mouse_stick(dx, dy, Self::sensitivity());
-                let wheel_btns = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
+                let (right_x, right_y) = self.step_velocity(dx, dy);
+                let mut btns = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
+                if buttons & 4 != 0 {
+                    btns |= RIGHT_STICK; // MMB -> R3 (look behind / zoom)
+                }
                 return PadState {
-                    buttons: wheel_btns,
+                    buttons: btns,
                     right_trigger: f32::from(u8::from(buttons & 1 != 0)), // LMB -> RT
                     left_trigger: f32::from(u8::from(buttons & 2 != 0)),  // RMB -> LT
                     right_x,
@@ -1414,6 +1600,7 @@ mod host {
                 self.locked = false;
                 self.toggle_held = false;
                 self.last_pos = None;
+                self.reset_velocity();
                 return PadState::default();
             };
             let mut rect = RECT::default();
@@ -1479,10 +1666,11 @@ mod host {
                 d
             } else {
                 self.last_pos = None;
+                self.reset_velocity();
                 return PadState::default();
             };
 
-            let (right_x, right_y) = mouse_stick(f64::from(dx), f64::from(dy), Self::sensitivity());
+            let (right_x, right_y) = self.step_velocity(f64::from(dx), f64::from(dy));
             let right_trigger = if key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
             let left_trigger = if key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
             PadState {
@@ -2416,5 +2604,31 @@ mod tests {
         assert_eq!(merged.right_trigger, 1.0);
         assert!((merged.right_x - 0.4).abs() < 1e-6);
         assert!((merged.right_y + 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pc_keymap_mouse_deadzone_and_steer_ramp() {
+        // PC keymap: LShift=A (sprint), Space=X (jump/handbrake), F=Y (vehicle),
+        // R=B (reload), Tab=LB (wheel), Q=RB (cover), LCtrl=L3 (crouch), Esc=Menu, LAlt=walk.
+        let pc = fallback_with(
+            &[key(b'W'), key(0xA4), key(0xA0), key(0x20), key(b'F'), key(b'R'), key(0x09), key(b'Q'), key(0xA2), key(0x1B)],
+            true,
+        );
+        assert_eq!(pc.buttons, A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU);
+        assert!((pc.left_y - 0.42).abs() < 1e-5, "LAlt scales movement to walk speed");
+
+        // Mouse velocity deadzone compensation: tiny movement immediately clears default deadzone.
+        let (rx, ry) = mouse_velocity_stick(50.0, 0.0, 1.0, DEFAULT_MOUSE_DEADZONE);
+        assert!(rx > DEFAULT_MOUSE_DEADZONE as f32 && rx < 0.5, "small velocity clears deadzone smoothly: {rx}");
+        assert_eq!(ry, 0.0);
+        assert_eq!(mouse_velocity_stick(0.5, 0.5, 1.0, DEFAULT_MOUSE_DEADZONE), (0.0, 0.0));
+
+        // Steering ramp: 16 ms step ramps smoothly instead of jumping straight to 1.0.
+        let s1 = ramp_steer(0.0, 1.0, 0.016);
+        assert!(s1 > 0.1 && s1 < 0.3, "gradual ramp: {s1}");
+        let s2 = ramp_steer(s1, 1.0, 0.20);
+        assert_eq!(s2, 1.0, "reaches full lock");
+        let s3 = ramp_steer(1.0, 0.0, 0.03);
+        assert!(s3 < 0.6 && s3 > 0.3, "fast recenter: {s3}");
     }
 }

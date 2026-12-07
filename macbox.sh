@@ -53,6 +53,12 @@ Paths & Caches:
   --game-dir <dir>                Override game directory (MACBOX_GAME_DIR)
   --config <file>                 Config file path (MACBOX_CONFIG)
 
+Input (Keyboard & Mouse):
+  --keymap <pc|legacy>            Keyboard layout (default: pc — true PC gaming binds)
+  --mouse-sens <float>            Mouse look sensitivity multiplier (default: 1.0)
+  --mouse-deadzone <float>        Right-stick deadzone compensation (default: 0.16)
+  --no-steer-ramp                 Disable smooth analog steering ramp on A/D
+
 Logging & Debugging:
   --stats <0|1|2|3>               Metal telemetry level (0=off, 2=GPU/CPU breakdown, 3=per-shader)
   --log <off|error|warn|info|debug|trace>  Log level (MACBOX_LOG)
@@ -119,6 +125,10 @@ ENV_CONFIG=""
 ENV_STATS=""
 ENV_LOG=""
 ENV_DIAGNOSTICS=""
+ENV_KEYMAP=""
+ENV_MOUSE_SENS=""
+ENV_MOUSE_DEADZONE=""
+ENV_STEER_RAMP=""
 
 require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
@@ -297,6 +307,22 @@ while [ $# -gt 0 ]; do
             ENV_LOG="${1#*=}"; shift ;;
         --quiet)
             ENV_STATS="0"; ENV_LOG="error"; shift ;;
+        --keymap)
+            require_val "$@"; ENV_KEYMAP="$2"; shift 2 ;;
+        --keymap=*)
+            ENV_KEYMAP="${1#*=}"; shift ;;
+        --mouse-sens)
+            require_val "$@"; ENV_MOUSE_SENS="$2"; shift 2 ;;
+        --mouse-sens=*)
+            ENV_MOUSE_SENS="${1#*=}"; shift ;;
+        --mouse-deadzone)
+            require_val "$@"; ENV_MOUSE_DEADZONE="$2"; shift 2 ;;
+        --mouse-deadzone=*)
+            ENV_MOUSE_DEADZONE="${1#*=}"; shift ;;
+        --no-steer-ramp)
+            ENV_STEER_RAMP="0"; shift ;;
+        --steer-ramp)
+            ENV_STEER_RAMP="1"; shift ;;
         --diagnostics)
             ENV_DIAGNOSTICS="1"; shift ;;
         --dry-run)
@@ -354,6 +380,10 @@ export_if_set MACBOX_CONFIG "$ENV_CONFIG"
 export_if_set MACBOX_METAL_STATS "$ENV_STATS"
 export_if_set MACBOX_LOG "$ENV_LOG"
 export_if_set MACBOX_DIAGNOSTICS "$ENV_DIAGNOSTICS"
+export_if_set MACBOX_KEYMAP "$ENV_KEYMAP"
+export_if_set MACBOX_MOUSE_SENS "$ENV_MOUSE_SENS"
+export_if_set MACBOX_MOUSE_DEADZONE "$ENV_MOUSE_DEADZONE"
+export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
 
 # Build gdk-run argument list while preserving any trailing `-- <title-args>` verbatim.
 if [ "$DRY_RUN" -eq 1 ]; then
