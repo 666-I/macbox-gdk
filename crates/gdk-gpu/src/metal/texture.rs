@@ -1467,7 +1467,9 @@ fn max_tex_dim() -> u64 {
 
 fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
     let cap = max_tex_dim();
-    if cap == 0 || !compressed || mips <= 1 {
+    // Leave low-mip UI / loading-screen art (mips <= 4) crisp while capping
+    // full mipmapped streamed world textures.
+    if cap == 0 || !compressed || mips <= 4 {
         return 0;
     }
     let mut mip = 0u32;

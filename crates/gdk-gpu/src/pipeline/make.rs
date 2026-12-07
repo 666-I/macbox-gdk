@@ -385,47 +385,8 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// `MACBOX_COMPILE_ON_LOAD` (default ON on native Metal, `0`/`off` disables):
-/// drain cold-start shader compilation before dropping draws/dispatches so
-/// one-time initialization passes (water simulation, shadow cascades) are
-/// never dropped and gameplay does not stutter compiling shaders.
-fn compile_on_load() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if cfg!(test) || !crate::metal::on() {
-            return false;
-        }
-        !std::env::var("MACBOX_COMPILE_ON_LOAD")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
-    })
-}
-
-/// Waits for `p` while frame `frame` has budget left (or up to a watchdog-safe
-/// per-frame cap when `MACBOX_COMPILE_ON_LOAD` is enabled on Metal).
+/// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    if compile_on_load() {
-        // Keep each wait well under the title's hang-watchdog timeout while
-        // waiting for the needed pipeline `p` so early init dispatches are not
-        // dropped. The HUD's `Compiling N` counter stays active across frames
-        // until `WAITING == 0`.
-        if p.made.get().is_none() {
-            let started = Instant::now();
-            let limit = Duration::from_secs(4);
-            let (lock, done) = &DONE;
-            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while p.made.get().is_none() && started.elapsed() < limit {
-                let rest = limit.saturating_sub(started.elapsed());
-                if rest.is_zero() {
-                    break;
-                }
-                held = done
-                    .wait_timeout(held, rest.min(Duration::from_millis(200)))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-        }
-        return;
-    }
     if p.screen && wait_long(p) {
         return;
     }
