@@ -579,6 +579,26 @@ impl Metal {
         }
     }
 
+    /// Re-presents a minimal frame with the updated `Compiling N` HUD count
+    /// while `pipeline::make` drains cold-start shader compilation on load.
+    pub(crate) fn pump_compile_hud(&self, waiting: u64) {
+        if !HAS_LAYER.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(_p) = self.presenting.try_lock() else {
+            return;
+        };
+        let mut args = PresentArgs {
+            frame: crate::frame::current(),
+            refit: waiting << 1,
+            texture: 0,
+            overlay: 0,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Present, &mut args) };
+    }
+
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
@@ -587,7 +607,9 @@ impl Metal {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        let waiting = crate::pipeline::waiting();
+        let refit_word = u64::from(refit) | (waiting << 1);
+        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();

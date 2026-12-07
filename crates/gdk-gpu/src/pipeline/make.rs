@@ -385,8 +385,79 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Waits for `p` while frame `frame` has budget left.
+/// `MACBOX_COMPILE_ON_LOAD` (default ON on native Metal, `0`/`off` disables):
+/// drain cold-start shader compilation before dropping draws/dispatches so
+/// one-time initialization passes (water simulation, shadow cascades) are
+/// never dropped and gameplay does not stutter compiling shaders.
+fn compile_on_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) || !crate::metal::on() {
+            return false;
+        }
+        !std::env::var("MACBOX_COMPILE_ON_LOAD")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// Waits for `p` while frame `frame` has budget left (or until ready when
+/// `MACBOX_COMPILE_ON_LOAD` is enabled on Metal).
 fn wait(p: &Pending, frame: u64) {
+    if compile_on_load() {
+        let q = WAITING.load(Ordering::Relaxed);
+        if q >= 16 {
+            let started = Instant::now();
+            tracing::info!(waiting = q, "compile-on-load: draining queued shaders before gameplay");
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = Duration::from_secs(240);
+            while WAITING.load(Ordering::Relaxed) > 0 && started.elapsed() < limit {
+                let left = WAITING.load(Ordering::Relaxed);
+                drop(held);
+                if let Some(m) = crate::metal::metal() {
+                    m.pump_compile_hud(left);
+                }
+                held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if WAITING.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                held = done
+                    .wait_timeout(held, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            drop(held);
+            tracing::info!(
+                ms = started.elapsed().as_millis() as u64,
+                remaining = WAITING.load(Ordering::Relaxed),
+                "compile-on-load: shader batch drained"
+            );
+        }
+        if p.made.get().is_none() {
+            let started = Instant::now();
+            let limit = Duration::from_secs(30);
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while p.made.get().is_none() && started.elapsed() < limit {
+                let left = WAITING.load(Ordering::Relaxed).max(1);
+                drop(held);
+                if started.elapsed() >= Duration::from_millis(200)
+                    && let Some(m) = crate::metal::metal()
+                {
+                    m.pump_compile_hud(left);
+                }
+                held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if p.made.get().is_some() {
+                    break;
+                }
+                held = done
+                    .wait_timeout(held, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        return;
+    }
     if p.screen && wait_long(p) {
         return;
     }

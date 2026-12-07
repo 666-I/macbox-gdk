@@ -129,6 +129,7 @@ static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, a
 static _Atomic u64 archive_hits, archive_misses;
 static _Atomic int hud_compiles_active;
 static _Atomic u64 hud_last_compile_ns;
+static _Atomic u64 hud_waiting_pipelines;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
@@ -1637,11 +1638,18 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->count1 = len1;
 
     u64 last_c = atomic_load(&hud_last_compile_ns);
-    int compiling = (atomic_load(&hud_compiles_active) > 0)
+    u64 waiting = atomic_load(&hud_waiting_pipelines);
+    int compiling = (waiting > 0)
+        || (atomic_load(&hud_compiles_active) > 0)
         || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
     uint32_t len2 = 0;
     if (compiling) {
-        const char *row2 = "Compiling Textures";
+        char row2[32];
+        if (waiting > 0) {
+            snprintf(row2, sizeof(row2), "Compiling %llu", waiting);
+        } else {
+            snprintf(row2, sizeof(row2), "Compiling");
+        }
         len2 = (uint32_t)strlen(row2);
         if (len2 > 32) len2 = 32;
         for (uint32_t i = 0; i < len2; i++) hud->chars[64u + i] = hud_char_code(row2[i]);
@@ -1953,7 +1961,9 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        u64 waiting = a->refit >> 1;
+        atomic_store(&hud_waiting_pipelines, waiting);
+        if (a->refit & 1ull) fit_layer();
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
