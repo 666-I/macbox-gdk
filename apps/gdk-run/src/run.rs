@@ -228,11 +228,17 @@ pub fn run(
         fn resolve(&self, dll: &str, symbol: &gdk_pe::ImportSymbol) -> gdk_loader::Resolution {
             let res = self.0.resolve(dll, symbol);
             if dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
-                && let gdk_loader::Resolution::Title(orig) = res
-                && let gdk_pe::ImportSymbol::Name(name) = symbol
+                && let gdk_loader::Resolution::Found {
+                    address: orig,
+                    provenance: gdk_loader::Provenance::Title,
+                } = res
+                && let gdk_pe::ImportSymbol::Name { name, .. } = symbol
                 && let Some(hook) = gdk_gpu::hook_bvh_builder_symbol(name, orig)
             {
-                return gdk_loader::Resolution::Hle(hook);
+                return gdk_loader::Resolution::Found {
+                    address: hook,
+                    provenance: gdk_loader::Provenance::Hle,
+                };
             }
             res
         }
