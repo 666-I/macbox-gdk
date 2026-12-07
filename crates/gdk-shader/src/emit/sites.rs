@@ -296,6 +296,30 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             blocks[eb].insts = vec![synth.make_inst(s.entry, p.wave64)];
             blocks[eb].exit = Exit::Jump(xb);
         }
+        // Clear any blocks made unreachable by replacing the BVH walk loops so
+        // `resource::track` does not see dead `image_bvh*_intersect_ray` ops.
+        let nb = blocks.len();
+        let mut seen = vec![false; nb];
+        let mut stack = vec![0usize];
+        while let Some(u) = stack.pop() {
+            if u < nb && !seen[u] {
+                seen[u] = true;
+                match blocks[u].exit {
+                    Exit::Jump(t) => stack.push(t),
+                    Exit::Branch { taken, not_taken, .. } => {
+                        stack.push(taken);
+                        stack.push(not_taken);
+                    }
+                    Exit::End | Exit::Indirect => {}
+                }
+            }
+        }
+        for (u, block) in blocks.iter_mut().enumerate() {
+            if !seen[u] {
+                block.insts.clear();
+                block.exit = Exit::End;
+            }
+        }
         Ok(())
     });
 
