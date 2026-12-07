@@ -337,7 +337,6 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             600
         };
-        let large_target_age: u64 = if target_heavy && pressure { 240 } else { 600 };
         let overwrite_age: u64 = if target_heavy && pressure { 45 } else { 120 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
@@ -376,10 +375,6 @@ pub(crate) fn evict_unused(frame: u64) {
             for &(lu, k, mem, sz, ls) in &target_all {
                 let age = frame.saturating_sub(lu);
                 if ls == 0 && age >= min_target_age {
-                    target_cands.push((lu, k, mem, sz));
-                    continue;
-                }
-                if sz >= (2 << 20) && age >= large_target_age {
                     target_cands.push((lu, k, mem, sz));
                     continue;
                 }
