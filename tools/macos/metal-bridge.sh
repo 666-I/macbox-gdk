@@ -6881,9 +6881,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
     }
     MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = arr;
-    MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsageNone;
-    if (flags & 2) usage |= MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild;
-    desc.usage = usage;
+    desc.usage = (flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
     return desc;
 }
 
@@ -6965,8 +6963,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild
-                | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
+            inst_desc.usage = (a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
