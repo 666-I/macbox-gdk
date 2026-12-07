@@ -439,19 +439,12 @@ fn wait(p: &Pending, frame: u64) {
             let (lock, done) = &DONE;
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
             while p.made.get().is_none() && started.elapsed() < limit {
-                let left = WAITING.load(Ordering::Relaxed).max(1);
-                drop(held);
-                if started.elapsed() >= Duration::from_millis(200)
-                    && let Some(m) = crate::metal::metal()
-                {
-                    m.pump_compile_hud(left);
-                }
-                held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if p.made.get().is_some() {
+                let rest = limit.saturating_sub(started.elapsed());
+                if rest.is_zero() {
                     break;
                 }
                 held = done
-                    .wait_timeout(held, Duration::from_millis(200))
+                    .wait_timeout(held, rest.min(Duration::from_millis(200)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
