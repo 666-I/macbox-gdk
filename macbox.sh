@@ -491,48 +491,6 @@ fi
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
 
-# Cold-cache precompile gate with lightweight Dino Runner mini-game:
-# Only runs when the active shader cache has fewer than 800 compiled shaders
-# (skipped automatically on warm caches or when MACBOX_SKIP_PRECOMPILE=1).
-if [ "${MACBOX_SKIP_PRECOMPILE:-0}" != "1" ] && [ -f "$TARGET_EXE" ]; then
-    SHADERS_ROOT="$ENV_CACHE_DIR/shaders"
-    CACHED_COUNT=0
-    if [ -d "$SHADERS_ROOT" ]; then
-        CACHED_COUNT="$(find "$SHADERS_ROOT" -mindepth 3 -maxdepth 3 -type f 2>/dev/null | wc -l | tr -d ' ')"
-    fi
-    if [ "${CACHED_COUNT:-0}" -lt 800 ]; then
-        DINO_SH="$ROOT/tools/macos/dino-precompile.sh"
-        DINO_BIN="$ROOT/target/metal/macbox-dino"
-        if [ -f "$DINO_SH" ] && { [ ! -x "$DINO_BIN" ] || [ "$DINO_SH" -nt "$DINO_BIN" ]; }; then
-            sh "$DINO_SH" "$DINO_BIN" 2>/dev/null || true
-        fi
-        PRECOMPILE_DIR="${ENV_GAME_DIR:-$(dirname "$TARGET_EXE")}"
-        echo "macbox: cold shader cache ($CACHED_COUNT cached) -> precompiling shaders before launch (press K in window to skip)..."
-        sh "$ROOT/tools/macos/run.sh" translate --cache "$PRECOMPILE_DIR" >/tmp/macbox-precompile.log 2>&1 &
-        PC_PID=$!
-        if [ -x "$DINO_BIN" ]; then
-            set +e
-            "$DINO_BIN" "$SHADERS_ROOT" 3000 "$PC_PID"
-            DINO_RC=$?
-            set -e
-            if [ "$DINO_RC" -eq 2 ]; then
-                kill -TERM "$PC_PID" 2>/dev/null || true
-                echo "macbox: precompile cancelled."
-                exit 0
-            elif [ "$DINO_RC" -eq 1 ]; then
-                kill -TERM "$PC_PID" 2>/dev/null || true
-                wait "$PC_PID" 2>/dev/null || true
-                echo "macbox: precompile skipped by user (K) -> launching now."
-            else
-                wait "$PC_PID" 2>/dev/null || true
-                echo "macbox: shader precompile complete -> launching game!"
-            fi
-        else
-            wait "$PC_PID" 2>/dev/null || true
-        fi
-    fi
-fi
-
 if [ "$EXECUTE" -eq 1 ] && [ -n "$CONSOLE" ]; then
     exec sh "$ROOT/tools/macos/run.sh" run --execute --console "$CONSOLE" "$TARGET_EXE" "$@"
 elif [ "$EXECUTE" -eq 1 ]; then
