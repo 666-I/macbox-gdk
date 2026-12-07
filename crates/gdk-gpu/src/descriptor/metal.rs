@@ -2028,7 +2028,9 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     && d[1] == 11
                 {
                     let va = u64::from(d[4]) | (u64::from(d[5]) << 32);
-                    if let Some(header_va) = crate::metal::rt::lookup_tlas_header(va) {
+                    if let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
+                        .or_else(crate::metal::rt::null_tlas_header_va)
+                    {
                         return Entry {
                             gpu: header_va,
                             view: 0,

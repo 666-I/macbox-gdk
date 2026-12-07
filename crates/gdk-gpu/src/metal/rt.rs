@@ -113,6 +113,26 @@ pub(crate) fn unregister_tlas_header(title_va: u64) {
     }
 }
 
+/// Returns the GPU VA of a valid 0-instance Metal TLAS header so unbound
+/// dim-11 RTAS SRV slots miss cleanly in hardware `RayQuery` instead of
+/// triggering `kIOGPUCommandBufferCallbackErrorInvalidResource`.
+pub(crate) fn null_tlas_header_va() -> Option<u64> {
+    static NULL_TLAS: OnceLock<Option<u64>> = OnceLock::new();
+    *NULL_TLAS.get_or_init(|| {
+        let m = crate::metal::metal()?;
+        if !m.supports_raytracing() {
+            return None;
+        }
+        let ibuf = m.new_buffer(64)?;
+        let tlas = m.rt_build_tlas(ibuf.handle, 0, 0, &[], true, false)?;
+        let va = tlas.header_gpu_va;
+        // Keep `tlas` + `ibuf` alive for process lifetime.
+        std::mem::forget(tlas);
+        std::mem::forget(ibuf);
+        Some(va)
+    })
+}
+
 impl Metal {
     /// Returns true if the host Metal device supports hardware ray tracing.
     pub(crate) fn supports_raytracing(&self) -> bool {

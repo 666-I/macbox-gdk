@@ -56,10 +56,46 @@ static TLAS_BUILT: AtomicU64 = AtomicU64::new(0);
 static BLAS_MAP: OnceLock<Mutex<HashMap<u64, Blas>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, Tlas>>> = OnceLock::new();
 
-/// Single 16 MiB ring staging buffer for decoded format 53 indices, format 16
+/// Single 32 MiB ring staging buffer for decoded format 53 indices, format 16
 /// vertices, and TLAS instance descriptors — eliminates per-geometry buffer
 /// allocations and residency-set churn during streaming/load.
-const RT_STAGING_SIZE: usize = 16 << 20;
+const RT_STAGING_SIZE: usize = 32 << 20;
+
+/// Returns true if `[va, va + len)` is committed readable memory in the title's
+/// address space (`VirtualQuery`), preventing access violations on GPU-only or
+/// unmapped addresses.
+fn is_readable(va: u64, len: usize) -> bool {
+    if va == 0 || len == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        };
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            VirtualQuery(
+                va as *const std::ffi::c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.State != MEM_COMMIT {
+            return false;
+        }
+        if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        (va as usize).saturating_add(len) <= end
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (va, len);
+        true
+    }
+}
 struct StagingRing {
     handle: u64,
     cpu: *mut u8,
@@ -387,13 +423,14 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             (vplace.handle, vplace.offset, stride.max(12))
         } else if g.tris.vertex_format == 16 && g.tris.vertex_buffer_va >= 32 {
             let vc = g.tris.vertex_count as usize;
+            let vlen = vc.saturating_mul(stride as usize);
+            if !is_readable(g.tris.vertex_buffer_va - 32, 32 + vlen) {
+                return;
+            }
             let hdr_ptr = (g.tris.vertex_buffer_va - 32) as *const [u32; 8];
             let hdr = unsafe { hdr_ptr.read_unaligned() };
             let vsrc = unsafe {
-                std::slice::from_raw_parts(
-                    g.tris.vertex_buffer_va as *const u8,
-                    vc.saturating_mul(stride as usize),
-                )
+                std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vlen)
             };
             let decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
             let bytes = (decoded.len() * 12).max(16);
@@ -415,12 +452,18 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         let (ihandle, ioff, itype, icount) = if g.tris.index_buffer_va != 0 && g.tris.index_count > 0 {
             if g.tris.index_format == 53 {
                 let tris = (g.tris.index_count as usize) / 3;
+                if !is_readable(g.tris.index_buffer_va, 12) {
+                    return;
+                }
                 let hdr = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, 12)
                 };
                 let blocks = (u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0x1FFFF) as usize;
                 let words = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
                 let est = 12 + blocks * 16 + words * 4 + (tris * 6).max(1024);
+                if !is_readable(g.tris.index_buffer_va, est) {
+                    return;
+                }
                 let isrc = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
                 };
