@@ -556,7 +556,7 @@ impl MetalHeap {
                     unsafe { strides.at.cast::<u32>().add(i).write(4) };
                 }
             }
-            let addresses = Ours::new((entries_count * 16).next_multiple_of(1 << 16));
+            let addresses = Ours::new((count.max(1) as usize * 16).next_multiple_of(1 << 16));
             let marks = pages::shared_unmarked(entries_count);
             heap.memory = pages::table(entries, count).zip(addresses).zip(marks).map(|((t, a), m)| (t, a, m));
             if heap.memory.is_none() {

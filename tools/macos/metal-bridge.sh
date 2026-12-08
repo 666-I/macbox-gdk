@@ -24,7 +24,7 @@ so_tmp="$so.tmp.$$"
 dll_tmp="$dll.tmp.$$"
 trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
@@ -1207,8 +1207,10 @@ static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
-        if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
-            layer.maximumDrawableCount = 3;
+        if (mfx_fg_enabled) {
+            if (layer.maximumDrawableCount < 3) layer.maximumDrawableCount = 3;
+            if (layer.displaySyncEnabled) layer.displaySyncEnabled = NO;
+        }
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
@@ -2806,7 +2808,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
-                    if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
+                    if (ir_cache_dir && ir_cache.count >= 512) {
+                        NSArray *keys = [ir_cache allKeys];
+                        NSUInteger drop = keys.count / 2;
+                        for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+                    }
                     ir_cache[key] = @[library, entry, reflected ?: @""];
                     os_unfair_lock_unlock(&ir_cache_lock);
                 }
@@ -2891,7 +2897,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
-        if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
+        if (ir_cache_dir && ir_cache.count >= 512) {
+            NSArray *keys = [ir_cache allKeys];
+            NSUInteger drop = keys.count / 2;
+            for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+        }
         ir_cache[key] = @[library, entry, reflected ?: @""];
         os_unfair_lock_unlock(&ir_cache_lock);
         if (file_path) {
@@ -2904,7 +2914,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             [out_blob appendData:j_data];
             [out_blob appendData:bytes];
             NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", file_path, (int)getpid(), (u64)(uintptr_t)pthread_self()];
-            if (external_cache_path(tmp) && external_cache_path(file_path) && [out_blob writeToFile:tmp atomically:YES]) {
+            if (external_cache_path(tmp) && external_cache_path(file_path) && [out_blob writeToFile:tmp atomically:NO]) {
                 rename(tmp.UTF8String, file_path.UTF8String);
             } else {
                 unlink(tmp.UTF8String);

@@ -208,7 +208,7 @@ pub(crate) struct MetalPipeline {
     pub(crate) static_samplers: Vec<u64>,
     /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
-    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
 }
 
@@ -227,8 +227,8 @@ impl MetalPipeline {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
-        let src = self.rect_gs_src.as_deref()?;
         *self.rect_gs.get_or_init(|| {
+            let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
             let m = crate::metal::metal()?;
             let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
             let p = m
@@ -533,7 +533,7 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                    rect_gs_src: None,
+                    rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
@@ -623,7 +623,7 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
-            rect_gs_src,
+            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
             rect_gs: std::sync::OnceLock::new(),
         }))
     }

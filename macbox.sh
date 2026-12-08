@@ -20,10 +20,10 @@ Usage:
   ./macbox.sh --help
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
-  low-ram     <=16 GiB Mac:  Series S, 1280x720, no retina, RT compress, max tex 128, FG off
-  balanced    24 GiB Mac:    Series S, 1280x720, no retina, RT compress, max tex 256, FG on
-  quality     32+ GiB Mac:   Series X, 1920x1080, retina, RT compress, full textures, FG on
-  bench       Benchmark:     Series S, 1280x720, no retina, RT compress, max tex 256, FG off, stats=2, log=info
+  low-ram     <=16 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off
+  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
+  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
+  bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
   --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
@@ -182,7 +182,7 @@ apply_preset() {
             CONSOLE="series-s"
             ENV_WINDOW="1280x720"
             ENV_RETINA="0"
-            ENV_RT_COMPRESS="1"
+            ENV_RT_COMPRESS="0"
             ENV_MAX_TEX_DIM="128"
             ENV_FG="0"
             ENV_PAIRED_WAVES="0"
@@ -191,7 +191,7 @@ apply_preset() {
             CONSOLE="series-s"
             ENV_WINDOW="1280x720"
             ENV_RETINA="0"
-            ENV_RT_COMPRESS="1"
+            ENV_RT_COMPRESS="0"
             ENV_MAX_TEX_DIM="256"
             ENV_FG="1"
             ENV_PAIRED_WAVES="0"
@@ -199,8 +199,8 @@ apply_preset() {
         quality)
             CONSOLE="series-x"
             ENV_WINDOW="1920x1080"
-            ENV_RETINA="1"
-            ENV_RT_COMPRESS="1"
+            ENV_RETINA="0"
+            ENV_RT_COMPRESS="0"
             ENV_MAX_TEX_DIM="0"
             ENV_FG="1"
             ENV_PAIRED_WAVES="0"
@@ -209,7 +209,7 @@ apply_preset() {
             CONSOLE="series-s"
             ENV_WINDOW="1280x720"
             ENV_RETINA="0"
-            ENV_RT_COMPRESS="1"
+            ENV_RT_COMPRESS="0"
             ENV_MAX_TEX_DIM="256"
             ENV_FG="0"
             ENV_PAIRED_WAVES="0"

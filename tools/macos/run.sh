@@ -64,24 +64,22 @@ if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_MSC_LIB "$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
     d MACBOX_METAL_CACHE "$HOME/Library/Caches/macbox-gdk/metal-cache"
     d MACBOX_UNIX_WATCH 1
+    d MACBOX_METAL_RETINA 0
+    d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_LAZY_CPU_WRAPS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
-# Auto-tune Metal memory defaults for <=16 GiB and <=24 GiB Apple Silicon Macs
+# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs
 # (explicit user environment variables always win via `d`).
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
     if [ "$HOST_RAM_BYTES" -le 17179869184 ]; then
-        d MACBOX_METAL_RETINA 0
-        d MACBOX_METAL_RT_COMPRESS 1
         d MACBOX_METAL_MAX_TEX_DIM 128
         d MACBOX_WINDOW_MAX 1280x720
         d MACBOX_METALFX_FG 0
-    elif [ "$HOST_RAM_BYTES" -le 25769803776 ]; then
-        d MACBOX_METAL_RT_COMPRESS 1
     fi
 fi
 

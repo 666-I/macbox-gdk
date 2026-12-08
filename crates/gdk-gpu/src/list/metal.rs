@@ -2018,10 +2018,13 @@ impl Recording {
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
-        let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
+        let mut depth = depth.map(|(mut a, t, dims, slice_count, view_format, stencil, writes)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
+            if !writes {
+                a.store = 1;
+            }
             (a, t, view_format, stencil)
         });
         if layers == u32::MAX || layers == 0 {
