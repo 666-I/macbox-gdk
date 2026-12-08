@@ -25,6 +25,9 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+// macOS port: DualSense pads read through HID when XInput has none.
+#[path = "gameinput_hid.rs"]
+mod hid;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
@@ -1700,6 +1703,18 @@ mod host {
         native_last: [Option<PadState>; PADS],
     }
 
+    impl Host {
+        /// macOS port: a slot XInput leaves empty takes the next DualSense
+        /// read through HID (`gameinput_hid.rs`): the first empty slot the
+        /// first such pad, and so on.
+        fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
+            let index = self.empty_until[..slot].iter().filter(|e| e.is_some()).count();
+            let (pad, packet) = super::hid::pad_for(index)?;
+            self.watch.pad(slot, Some((pad, packet)), now());
+            Some(pad)
+        }
+    }
+
     fn key_state(vk: u8) -> KeyState {
         KeyState {
             // SAFETY: plain query.
@@ -1745,6 +1760,9 @@ mod host {
             }
             self.native_last[slot] = None;
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+                if let Some(pad) = self.hid_pad(slot) {
+                    return Some(pad);
+                }
                 self.watch.pad(slot, None, now());
                 return self.rearm.pad(slot, Some(None), now());
             }
@@ -1757,6 +1775,9 @@ mod host {
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                if let Some(pad) = self.hid_pad(slot) {
+                    return Some(pad);
+                }
                 self.watch.pad(slot, None, now());
                 return self.rearm.pad(slot, Some(None), now());
             }

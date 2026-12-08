@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -125,6 +125,7 @@ static id<MTLBinaryArchive> write_archive[ARCHIVE_KINDS];
 static int write_archive_loaded[ARCHIVE_KINDS];
 static int write_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
+static int archive_fail_next_save;
 static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses;
 static _Atomic int hud_compiles_active;
@@ -400,7 +401,14 @@ static void save_archive_kind_on_queue(int kind)
     }
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
+    BOOL saved = NO;
+    if (archive_fail_next_save) {
+        archive_fail_next_save = 0;
+        err = [NSError errorWithDomain:@"macbox" code:1 userInfo:@{NSLocalizedDescriptionKey: @"injected save failure"}];
+    } else {
+        saved = [write_archive[kind] serializeToURL:tmp_url error:&err];
+    }
+    if (!saved) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
         int transient = is_transient_compiler_error(err);
@@ -1091,7 +1099,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1101,6 +1109,8 @@ static NTSTATUS init(void *p)
             a->abi = ABI;
             return 0;
         }
+        // Test switch (bit 0): the next shard save fails once, to test rescue/replay.
+        archive_fail_next_save = (a->test_hooks & 1) != 0;
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
@@ -3456,10 +3466,11 @@ static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
 static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
-// path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
-// index counts to 2^24, instances to 2^26 vertex instances, groups to
-// 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
-// dispatches one-dimensional, and a budget of 2^27 vertex instances or
+// path clamps them (src/indirect-clamp.hlsl, the same rules but for a mesh
+// record's y and z, which are no counts here): vertex and index counts to
+// 2^24, instances to 2^26 vertex instances, groups to 65,535 a dimension
+// (x up to `widest`) and 2^20 a dispatch, mesh dispatches one-dimensional
+// (x groups, one in y and z), and a budget of 2^27 vertex instances or
 // threads per command buffer past which records run empty. Records past
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
@@ -4108,60 +4119,60 @@ static float as_float(u64 bits)
     return f;
 }
 
-// Clamp a float clear channel to the target integer pixel format's exact
-// bounds in double precision (D3D12 ClearRenderTargetView saturation).
-// Under x86_64 Rosetta, Apple's Metal driver converts double MTLClearColor
-// channels to integer formats via unchecked x86 float-to-int conversion,
-// turning +inf or >= 2^32 into 0x00000000 on R32Uint (breaking 0xFFFFFFFF
-// depth sentinels) and 0x80000000 on R32Sint.
-static double clamp_int_clear(MTLPixelFormat fmt, int ch, float v)
+// Whether an integer pixel format's channels are signed, and how wide each
+// is; 0 for a format that isn't an integer colour format.
+static int integer_channels(MTLPixelFormat f, int *is_signed, int bits[4])
 {
-    double d = (double)v;
-    double lo, hi;
-    switch (fmt) {
-    case MTLPixelFormatR8Uint:
-    case MTLPixelFormatRG8Uint:
-    case MTLPixelFormatRGBA8Uint:
-        lo = 0.0; hi = 255.0; break;
-    case MTLPixelFormatR8Sint:
-    case MTLPixelFormatRG8Sint:
-    case MTLPixelFormatRGBA8Sint:
-        lo = -128.0; hi = 127.0; break;
-    case MTLPixelFormatR16Uint:
-    case MTLPixelFormatRG16Uint:
-    case MTLPixelFormatRGBA16Uint:
-        lo = 0.0; hi = 65535.0; break;
-    case MTLPixelFormatR16Sint:
-    case MTLPixelFormatRG16Sint:
-    case MTLPixelFormatRGBA16Sint:
-        lo = -32768.0; hi = 32767.0; break;
-    case MTLPixelFormatR32Uint:
-    case MTLPixelFormatRG32Uint:
-    case MTLPixelFormatRGBA32Uint:
-        lo = 0.0; hi = (double)UINT32_MAX; break;
-    case MTLPixelFormatR32Sint:
-    case MTLPixelFormatRG32Sint:
-    case MTLPixelFormatRGBA32Sint:
-        lo = (double)INT32_MIN; hi = (double)INT32_MAX; break;
+    int b;
+    switch (f) {
+    case MTLPixelFormatR8Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRGBA8Uint: b = 8; *is_signed = 0; break;
+    case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatRGBA8Sint: b = 8; *is_signed = 1; break;
+    case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA16Uint: b = 16; *is_signed = 0; break;
+    case MTLPixelFormatR16Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA16Sint: b = 16; *is_signed = 1; break;
+    case MTLPixelFormatR32Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA32Uint: b = 32; *is_signed = 0; break;
+    case MTLPixelFormatR32Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA32Sint: b = 32; *is_signed = 1; break;
     case MTLPixelFormatRGB10A2Uint:
-        lo = 0.0; hi = (ch == 3) ? 3.0 : 1023.0; break;
+        *is_signed = 0; bits[0] = bits[1] = bits[2] = 10; bits[3] = 2;
+        return 1;
     default:
-        return d;
+        return 0;
     }
-    if (isnan(d)) return 0.0;
-    if (d <= lo) return lo;
-    if (d >= hi) return hi;
-    return trunc(d);
+    bits[0] = bits[1] = bits[2] = bits[3] = b;
+    return 1;
+}
+
+// A float clear value for an integer channel, as the double Metal is given:
+// the closest value in the channel's range, ties to even, NaN as 0 (D3D11.3
+// functional spec 5.2.3.1, 3.2.2 and 5.2.3.3; `int_clear.rs` on the Rust
+// side). Given the raw floats, the conversion seen here (x86_64 under
+// Rosetta) truncates fractions and wraps or saturates out-of-range values by
+// format: -1 cleared a UINT32 target to all ones, +inf a SINT32 target to its
+// minimum. The rounding uses floor, so it doesn't depend on the thread's
+// rounding mode.
+static double integer_clear_value(float v, int is_signed, int bits)
+{
+    double hi = is_signed ? ldexp(1.0, bits - 1) - 1.0 : ldexp(1.0, bits) - 1.0;
+    double lo = is_signed ? -ldexp(1.0, bits - 1) : 0.0;
+    if (isnan(v)) return 0.0;
+    if (isinf(v)) return v > 0 ? hi : lo;
+    double f = floor((double)v), d = (double)v - f; // exact for any float
+    double r = d > 0.5 ? f + 1.0 : d < 0.5 ? f : (fmod(f, 2.0) == 0.0 ? f : f + 1.0);
+    return r < lo ? lo : r > hi ? hi : r;
 }
 
 static MTLClearColor make_clear_color(MTLPixelFormat fmt, u64 w0, u64 w1)
 {
-    return MTLClearColorMake(
-        clamp_int_clear(fmt, 0, as_float(w0)),
-        clamp_int_clear(fmt, 1, as_float(w0 >> 32)),
-        clamp_int_clear(fmt, 2, as_float(w1)),
-        clamp_int_clear(fmt, 3, as_float(w1 >> 32))
-    );
+    float cc[4] = {as_float(w0), as_float(w0 >> 32), as_float(w1), as_float(w1 >> 32)};
+    int is_signed = 0, bits[4];
+    if (integer_channels(fmt, &is_signed, bits)) {
+        return MTLClearColorMake(
+            integer_clear_value(cc[0], is_signed, bits[0]),
+            integer_clear_value(cc[1], is_signed, bits[1]),
+            integer_clear_value(cc[2], is_signed, bits[2]),
+            integer_clear_value(cc[3], is_signed, bits[3])
+        );
+    }
+    return MTLClearColorMake(cc[0], cc[1], cc[2], cc[3]);
 }
 
 // The stages a fence or barrier waits for or covers in a render pass.

@@ -80,6 +80,16 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
+/// The bridge's test switches: a save of the pipeline archive fails once when
+/// `MACBOX_TEST_ARCHIVE_FAIL_SAVE` is set. Only in the test build.
+fn test_hooks() -> u64 {
+    #[cfg(test)]
+    if std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some() {
+        return 1;
+    }
+    0
+}
+
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
     // The pipeline cache folder, from this process's environment (Wine's
@@ -103,6 +113,7 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        test_hooks: test_hooks(),
         cache,
         name: [0; 64],
         err: [0; 128],
@@ -565,6 +576,8 @@ struct Presenting {
     fast_verify_frames: u64,
     cpu_ns: u64,
     since: Option<Instant>,
+    /// Each frame's time since the previous present, for the frame line.
+    times: crate::frame_times::FrameTimes,
     size: (u64, u64),
     /// The last present, the counters then, and the time the report after
     /// it took, for the long-frame line.
@@ -671,6 +684,7 @@ impl Metal {
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
+        p.times.present(now);
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now));
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
@@ -683,6 +697,7 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let times = p.times.summary();
             let (placed_sweeps, placed_sweep_ns) = crate::descriptor::metal::take_placed_sweeps();
             let (zero_page_hits, clean_plan_skips) = texture::take_verify_hits();
             let (bytes, wraps, ..) = memory::counts();
@@ -694,6 +709,11 @@ impl Metal {
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
+                p50_ms = format_args!("{:.1}", times.p50_ms),
+                p95_ms = format_args!("{:.1}", times.p95_ms),
+                p99_ms = format_args!("{:.1}", times.p99_ms),
+                max_ms = format_args!("{:.1}", times.max_ms),
+                over_100ms = times.stalls,
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
@@ -733,8 +753,10 @@ impl Metal {
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );
+                tracing::info!(frame, "{}", p.times.line());
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            p.times.clear();
             p.fast_verify_frames = 0;
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }
