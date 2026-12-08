@@ -1465,9 +1465,36 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
     "}\n"
-    "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], constant float &indoor_lift [[buffer(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-    "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "    float3 c = plane.sample(s, v.uv).rgb;\n"
+    "    if (indoor_lift > 0.0) {\n"
+    "        const float3 luma_w = float3(0.2126, 0.7152, 0.0722);\n"
+    "        float avg_l = (dot(plane.sample(s, float2(0.50, 0.50)).rgb, luma_w)\n"
+    "                     + dot(plane.sample(s, float2(0.25, 0.25)).rgb, luma_w)\n"
+    "                     + dot(plane.sample(s, float2(0.75, 0.25)).rgb, luma_w)\n"
+    "                     + dot(plane.sample(s, float2(0.25, 0.75)).rgb, luma_w)\n"
+    "                     + dot(plane.sample(s, float2(0.75, 0.75)).rgb, luma_w)) * 0.2;\n"
+    "        float dark = smoothstep(0.16, 0.03, avg_l) * indoor_lift;\n"
+    "        if (dark > 0.001) {\n"
+    "            float l = dot(c, luma_w);\n"
+    "            // Soft highlight roll-off to tame blown-out indoor emissive glare.\n"
+    "            float3 over = max(c - 0.68, float3(0.0));\n"
+    "            c = min(c, float3(0.68)) + over / (1.0 + (2.4 * dark) * over);\n"
+    "            // Lift crushed indoor shadow/midtone detail while keeping true UI blacks clean.\n"
+    "            float3 lifted = pow(max(c, float3(0.0)), float3(mix(1.0, 0.60, dark)));\n"
+    "            float floor_w = dark * 0.022 * smoothstep(0.0, 0.015, l) * (1.0 - smoothstep(0.08, 0.35, l));\n"
+    "            c = lifted + float3(floor_w);\n"
+    "            // Tame unnatural blue sky-probe reflection leaks on indoor glass/edges.\n"
+    "            float blue_excess = max(c.b - max(c.r, c.g) * 1.25, 0.0);\n"
+    "            if (blue_excess > 0.02 && l > 0.12) {\n"
+    "                float desat = clamp(blue_excess * 2.5 * dark, 0.0, 0.70);\n"
+    "                float nl = dot(c, luma_w);\n"
+    "                c = mix(c, float3(nl * 0.85), desat);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    return float4(c, 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -1787,6 +1814,21 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     } else {
         hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
     }
+}
+
+static float indoor_lift_strength(void)
+{
+    static float val = -1.0f;
+    if (val < 0.0f) {
+        const char *v = getenv("MACBOX_METAL_INDOOR_LIFT");
+        if (!v || !v[0]) val = 1.0f;
+        else if (!strcmp(v, "0") || !strcasecmp(v, "off") || !strcasecmp(v, "false")) val = 0.0f;
+        else {
+            float f = strtof(v, NULL);
+            val = (isfinite(f) && f >= 0.0f) ? (f > 2.0f ? 2.0f : f) : 1.0f;
+        }
+    }
+    return val;
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -2266,6 +2308,8 @@ static NTSTATUS present(void *p)
                                     [ienc setScissorRect:isc];
                                 }
                                 [ienc setRenderPipelineState:pipeline];
+                                float lift = indoor_lift_strength();
+                                [ienc setFragmentBytes:&lift length:sizeof(lift) atIndex:0];
                                 [ienc setFragmentTexture:out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
@@ -2366,6 +2410,8 @@ static NTSTATUS present(void *p)
         }
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
+            float lift = indoor_lift_strength();
+            [encoder setFragmentBytes:&lift length:sizeof(lift) atIndex:0];
             [encoder setFragmentTexture:present_src atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {

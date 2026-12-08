@@ -350,11 +350,14 @@ pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mo
         rt::register_tlas_header(dest, hdr);
     }
     if dest != 0 && source != 0 {
-        BLAS_ALIAS
+        let mut aliases = BLAS_ALIAS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(dest, source);
+            .unwrap_or_else(|e| e.into_inner());
+        let root = aliases.get(&source).copied().unwrap_or(source);
+        if root != dest {
+            aliases.insert(dest, root);
+        }
     }
     let orig = ORIG_COPY.load(Ordering::Acquire);
     if orig != 0 {
@@ -673,6 +676,12 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     }
     if let Some(blas) = m.rt_build_blas(&geoms, false, allow_refit || perform_update) {
         BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
+        if let Some(aliases) = BLAS_ALIAS.get() {
+            aliases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&d.dest_va);
+        }
         // Defer freeing replaced BLAS handles until after two TLAS rebuilds so
         // no active TLAS references a freed BLAS (`Invalid Resource`) while
         // preventing unbounded residency growth.
