@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 22
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -7345,6 +7345,7 @@ struct watch_op_args {
     u64 ring_ptr;   // out (op=0)
     u64 tail_ptr;   // out (op=0)
     u64 faults_ptr; // out (op=0)
+    u64 l1_ptr;     // out (op=0)
     u64 ok;         // out
 };
 
@@ -7378,6 +7379,7 @@ static NTSTATUS watch_op(void *p)
         a->ring_ptr = (u64)(uintptr_t)watch_dirty_ring;
         a->tail_ptr = (u64)(uintptr_t)&watch_dirty_tail;
         a->faults_ptr = (u64)(uintptr_t)&watch_unix_faults;
+        a->l1_ptr = (u64)(uintptr_t)watch_l1;
         a->ok = 1;
         return 0;
     }

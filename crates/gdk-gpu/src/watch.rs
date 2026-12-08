@@ -738,6 +738,16 @@ fn unix_faults_pending() -> bool {
     UNIX_WATCH_HEAD.load(Ordering::Relaxed) != tail
 }
 
+#[inline]
+fn has_pending_opens() -> bool {
+    OPENED.load(Ordering::Acquire) || unix_faults_pending()
+}
+
+#[inline]
+fn unix_page_still_guarded(page: usize) -> bool {
+    crate::metal::unix_watch_is_guarded(page).unwrap_or(true)
+}
+
 fn drain_unix_faults(held: &mut Guards) {
     let Some((ring_ptr, tail_ptr, _)) = crate::metal::unix_watch_ptrs() else {
         return;
@@ -749,7 +759,6 @@ fn drain_unix_faults(held: &mut Guards) {
         return;
     }
     let mut drained = 0u64;
-    let frame = crate::frame::current();
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
     while head != tail {
         let idx = (head & UNIX_RING_MASK) as usize;
@@ -772,9 +781,15 @@ fn drain_unix_faults(held: &mut Guards) {
         let p = page as usize;
         held.protected.remove(&p);
         mark_changed_with_aliases(held, p, p + 1, true);
+        note_faulted(p);
+        if let Some(others) = held.alias_of.get(&p) {
+            for &a in others {
+                note_faulted(a);
+            }
+        }
         fault(0);
+        crate::hot_pages::faulted(p);
         crate::memory_kinds::faulted(p * PAGE);
-        let _ = faulted_this_frame(p, frame);
         drained += 1;
     }
     UNIX_WATCH_HEAD.store(head, Ordering::Relaxed);
@@ -2359,7 +2374,7 @@ impl Tracked {
                         check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
                     };
                     let chunk_need_start = need_write.len();
-                    if !OPENED.load(Ordering::Acquire) {
+                    if !has_pending_opens() {
                         let mut i = 0;
                         while i < chunk.len() {
                             let mut j = i + 1;
@@ -2375,7 +2390,7 @@ impl Tracked {
                                 while prot_it.peek().is_some_and(|&q| q < p) {
                                     prot_it.next();
                                 }
-                                let is_guarded = prot_it.peek() == Some(&p);
+                                let is_guarded = prot_it.peek() == Some(&p) && unix_page_still_guarded(p);
                                 while alias_it.peek().is_some_and(|&(&q, _)| q < p) {
                                     alias_it.next();
                                 }
@@ -2398,7 +2413,11 @@ impl Tracked {
                                 } else if !is_hot
                                     && is_guarded
                                     && !busy(&p)
-                                    && aliases.is_none_or(|o| o.iter().all(|a| g.protected.contains(a) && !busy(a)))
+                                    && aliases.is_none_or(|o| {
+                                        o.iter().all(|a| {
+                                            g.protected.contains(a) && unix_page_still_guarded(*a) && !busy(a)
+                                        })
+                                    })
                                 {
                                     read_taken.push(p);
                                 } else {
@@ -2415,7 +2434,7 @@ impl Tracked {
                         clear_taken(&read_taken);
                     }
                     if need_write.len() > chunk_need_start {
-                        let guarded = |p: &usize| g.protected.contains(p);
+                        let guarded = |p: &usize| g.protected.contains(p) && unix_page_still_guarded(*p);
                         let need_ask =
                             |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && g.vetted.contains_key(p));
                         for &p in &need_write[chunk_need_start..] {
@@ -2432,6 +2451,11 @@ impl Tracked {
                                 }
                             }
                         }
+                    }
+                    drop(g);
+                    if !read_taken.is_empty() && unix_faults_pending() {
+                        // A lock-free Unix SIGSEGV fault raced during `clear_taken`; drain and re-mark it dirty.
+                        let _ = guards();
                     }
                 }
                 if let Some(t0) = t_rd {
@@ -2493,7 +2517,7 @@ impl Tracked {
                     // Pages in `need_write` that were already guarded (only queued
                     // because their alias was unguarded) can now clear under a
                     // single shared `GUARDS.read()` without locking `PAGE_LOCKS`.
-                    if use_locks && !need_write.is_empty() && !OPENED.load(Ordering::Acquire) {
+                    if use_locks && !need_write.is_empty() && !has_pending_opens() {
                         let mut ready = Vec::new();
                         let mut rest = Vec::new();
                         {
@@ -2501,10 +2525,12 @@ impl Tracked {
                             let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
                             for &p in &need_write {
                                 if g.protected.contains(&p)
+                                    && unix_page_still_guarded(p)
                                     && !busy(&p)
                                     && g.alias_of.get(&p).is_none_or(|o| {
                                         o.iter().all(|a| {
-                                            (g.protected.contains(a) || alias_unmapped.binary_search(a).is_ok())
+                                            ((g.protected.contains(a) && unix_page_still_guarded(*a))
+                                                || alias_unmapped.binary_search(a).is_ok())
                                                 && !busy(a)
                                         })
                                     })
@@ -2519,6 +2545,9 @@ impl Tracked {
                                 crate::nmt_copies::add(crate::nmt_copies::C::ReadTakes, 1);
                                 clear_taken(&ready);
                             }
+                        }
+                        if !ready.is_empty() && unix_faults_pending() {
+                            let _ = guards();
                         }
                         if crate::nmt_copies::counting() && !ready.is_empty() {
                             count_aliased(&ready);
@@ -2682,12 +2711,12 @@ impl Tracked {
                 kept = 0;
                 whole
             };
-            let guarded = |p: &usize| g.protected.contains(p);
+            let guarded = |p: &usize| g.protected.contains(p) && unix_page_still_guarded(*p);
             let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
             let stays_open = |p: &usize| {
                 hot_on && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
             };
-            let all = !OPENED.load(Ordering::Acquire)
+            let all = !has_pending_opens()
                 && whole.iter().all(|p| {
                     stays_open(p)
                         || (guarded(p)
@@ -2706,6 +2735,11 @@ impl Tracked {
                     }
                 }
                 set_dirty(self.changed.2, !changed.is_empty());
+                drop(changed);
+                drop(g);
+                if unix_faults_pending() {
+                    let _ = guards();
+                }
                 add(C::ReadTakes, 1);
                 crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
                 return Ok(());
@@ -3044,7 +3078,7 @@ fn protect_pages_by_stripe(
         let _pl = page_lock(stripe);
         let _ps = ProtectingStripe::enter(stripe);
         let (already, to_guard) = {
-            let g = if OPENED.load(Ordering::Acquire) { Look::Sole(guards()) } else { guards_read() };
+            let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
             plan_stripe_protect(&g, &spages, asked, false, &[])
         };
         if to_guard.is_empty() {
@@ -3058,7 +3092,7 @@ fn protect_pages_by_stripe(
             let mut g = guards();
             let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
             for &(p, end) in &succeeded {
-                if !opened_raced || read_only(p * PAGE) {
+                if crate::metal::unix_watch_is_guarded(p).unwrap_or(!opened_raced || read_only(p * PAGE)) {
                     g.protected.insert(p);
                     if vetted {
                         g.vetted.insert(p, end);
@@ -3066,6 +3100,7 @@ fn protect_pages_by_stripe(
                     guarded_local.push(p);
                 }
             }
+            drain_unix_faults(&mut g);
         }
         taken.extend(already);
         taken.extend(guarded_local);
@@ -3098,11 +3133,15 @@ fn protect_and_clear_by_stripe(
         let _pl = page_lock(stripe);
         let _ps = ProtectingStripe::enter(stripe);
         let (already, to_guard) = {
-            let g = if OPENED.load(Ordering::Acquire) { Look::Sole(guards()) } else { guards_read() };
+            let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
             let (already, to_guard) = plan_stripe_protect(&g, &spages, asked, true, alias_unmapped);
             if to_guard.is_empty() {
                 if !already.is_empty() {
                     on_taken(&already);
+                }
+                drop(g);
+                if !already.is_empty() && unix_faults_pending() {
+                    let _ = guards();
                 }
                 all_taken.extend(already);
                 continue;
@@ -3121,11 +3160,12 @@ fn protect_and_clear_by_stripe(
             // alias opened on another stripe or an `open_under_lock` during
             // `VirtualProtect` leaves the page dirty.
             stripe_taken.retain(|&p| {
-                (g.protected.contains(&p) || unmapped_local.binary_search(&p).is_ok())
+                ((g.protected.contains(&p) && unix_page_still_guarded(p)) || unmapped_local.binary_search(&p).is_ok())
                     && !g.busy.iter().any(|&(a, b)| (a..b).contains(&p))
                     && g.alias_of.get(&p).is_none_or(|o| {
                         o.iter().all(|a| {
-                            (g.protected.contains(a) || alias_unmapped.binary_search(a).is_ok())
+                            ((g.protected.contains(a) && unix_page_still_guarded(*a))
+                                || alias_unmapped.binary_search(a).is_ok())
                                 && !g.busy.iter().any(|&(x, y)| (x..y).contains(a))
                         })
                     })
@@ -3139,7 +3179,7 @@ fn protect_and_clear_by_stripe(
             let mut g = guards();
             let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
             for &(p, end) in &succeeded {
-                if !opened_raced || read_only(p * PAGE) {
+                if crate::metal::unix_watch_is_guarded(p).unwrap_or(!opened_raced || read_only(p * PAGE)) {
                     g.protected.insert(p);
                     if vetted {
                         g.vetted.insert(p, end);
@@ -3148,9 +3188,16 @@ fn protect_and_clear_by_stripe(
                 }
             }
             filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
+            // Re-drain after `on_taken` so any Unix SIGSEGV fault that raced during
+            // publish/clear immediately removes `p` from `g.protected` and re-marks it dirty.
+            drain_unix_faults(&mut g);
         } else if !stripe_taken.is_empty() {
-            let g = if OPENED.load(Ordering::Acquire) { Look::Sole(guards()) } else { guards_read() };
+            let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
             filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
+            drop(g);
+            if unix_faults_pending() {
+                let _ = guards();
+            }
         }
         if let Some(newly) = newly_out.as_deref_mut() {
             for &(p, _) in &succeeded {
@@ -3945,6 +3992,9 @@ fn install() {
 /// Whether `at` is committed memory that is read-only, as our guards make
 /// it.
 fn read_only(at: usize) -> bool {
+    if let Some(guarded) = crate::metal::unix_watch_is_guarded(at / PAGE) {
+        return guarded;
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
     };
