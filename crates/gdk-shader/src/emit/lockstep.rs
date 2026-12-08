@@ -165,12 +165,10 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
 
-    if options.paired_waves {
-        if let Some(shader) = paired_exact(input, options, threads) {
-            return Some(shader);
-        }
-    }
-
+    // Try the fast multi-wave whole-wave walk first; only fall back to paired
+    // wave64 lowering (which doubles per-lane VGPR pressure) when the walk
+    // cannot lower the shader exactly.
+    let walked = (|| -> Option<HostShader> {
     // Find which blocks still need cross-half hand-overs.
     let (made, wanted) =
         lower::exchanges_wanted(|| emit_form_with(input, strict_opts(true), None, None));
@@ -323,6 +321,14 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         res: &res,
     };
     emit_form_with(&form, strict_opts(false), None, Some(&plan)).ok()
+    })();
+    if walked.is_some() {
+        return walked;
+    }
+    if options.paired_waves {
+        return paired_exact(input, options, threads);
+    }
+    None
 }
 
 /// Whole-program lockstep lowering for a compute shader whose entire thread

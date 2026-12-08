@@ -1847,7 +1847,6 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
-static _Atomic int fg_inflight_drawables;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -2077,8 +2076,7 @@ static NTSTATUS present(void *p)
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                       && atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire) <= 1);
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2287,9 +2285,7 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
-                                atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                    atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
@@ -2394,9 +2390,7 @@ static NTSTATUS present(void *p)
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
-        atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
