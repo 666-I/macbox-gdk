@@ -75,12 +75,12 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let _ = HOST.set(host());
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            print(info);
             append_to_log(&format!(
                 "MacBox: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 report_end()
             ));
+            print(info);
         }));
     }
 }
@@ -935,6 +935,37 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+fn write_raw_stderr(bytes: &[u8]) {
+    use std::ffi::c_void;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn WriteFile(
+            file: *mut c_void,
+            buffer: *const u8,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    if bytes.is_empty() {
+        return;
+    }
+    // SAFETY: queries the process stderr handle and writes a valid slice to it,
+    // bypassing `std::io::StderrLock`'s `RefCell` which panics if a VEH fires
+    // while stderr is already borrowed on this thread.
+    unsafe {
+        let handle = GetStdHandle(STD_ERROR_HANDLE);
+        if handle.is_null() || handle as isize == -1 {
+            return;
+        }
+        let mut written = 0u32;
+        let len = bytes.len().min(u32::MAX as usize) as u32;
+        let _ = WriteFile(handle, bytes.as_ptr(), len, &mut written, std::ptr::null_mut());
+    }
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -963,9 +994,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
-        text.push_str(&l);
-        text.push('\n');
+        let mut out = String::with_capacity(l.len() + 1);
+        out.push_str(&l);
+        out.push('\n');
+        write_raw_stderr(out.as_bytes());
+        text.push_str(&out);
     };
     line(format!(
         "MacBox: {what} {:#010x} at {}{detail}",
@@ -999,7 +1032,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let end = report_end();
-        eprint!("{end}");
+        write_raw_stderr(end.as_bytes());
         text.push_str(&end);
         append_to_log(&text);
     }
@@ -1008,10 +1041,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         // SAFETY: the caller of `save_on_crash` named readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
         let saved = std::fs::write(file, bytes);
-        eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+        let msg = format!(
+            "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
             file.display()
         );
+        write_raw_stderr(msg.as_bytes());
     }
 }
 

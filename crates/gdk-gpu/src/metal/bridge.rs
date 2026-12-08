@@ -280,7 +280,7 @@ pub(crate) struct ReleaseArgs {
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute; bit 32: keep its bounds checks.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,

@@ -416,7 +416,7 @@ mod tests {
         }
 
         let pipe = m
-            .compute_pipeline(RAYQUERY_DXIL)
+            .compute_pipeline(RAYQUERY_DXIL, false)
             .expect("metal-shaderconverter must compile cs_6_6 RayQuery");
         let mut s = crate::metal::Stream::default();
         s.dispatch(pipe.handle, [2, 1, 1], (heap.handle, 0), &[], [1, 1, 1]);

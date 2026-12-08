@@ -136,7 +136,7 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
         return;
     }
     let Some(m) = bridge(NAME) else { return };
-    match m.compute_pipeline(BINDING) {
+    match m.compute_pipeline(BINDING, false) {
         Ok(p) => m.release(p.handle),
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {NAME}: {e}");
@@ -190,7 +190,7 @@ const ARCHIVE_PHASE: &str = "MACBOX_TEST_ARCHIVE_PHASE";
 /// One phase of the archive test, in a child process with its own cache.
 #[cfg(macbox_dxc_metal)]
 fn archive_phase(phase: &str) {
-    let draw = || draw_triangle("archive phase", false, None);
+    let draw = || draw_triangle("archive phase", false, None, format::mtl::RGBA8_UNORM);
     let m = metal().expect("the child has the bridge");
     let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
     // The bridge's own folder in the cache (named for the GPU family).
@@ -317,7 +317,7 @@ const BARE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding-bare
 /// with every binding filled, and checks every output.
 #[cfg(macbox_dxc_metal)]
 fn run_binding(m: &Metal, container: &[u8], name: &str) {
-    let pipeline = match m.compute_pipeline(container) {
+    let pipeline = match m.compute_pipeline(container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -394,7 +394,7 @@ const DRAW_MS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ms.d
 /// its root signature as the backend gives it, and checks every pixel took
 /// the pixel program's colour from its user data.
 #[cfg(macbox_dxc_metal)]
-fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
+fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>, declared_format: u64) {
     use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let Some(m) = bridge(name) else { return };
     // The pipeline's root signature: 4 dwords of user data for the pixel
@@ -407,9 +407,9 @@ fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
     let first_stage = if mesh { Visibility::Mesh } else { Visibility::Vertex };
     let first = with_root_signature(if mesh { DRAW_MS } else { DRAW_VS }, &layout.for_stage(first_stage).serialize()).unwrap();
     let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
-    const RGBA8_UNORM: u64 = 70;
+    use format::mtl::{RG11B10_FLOAT, RGB10A2_UNORM, RGBA8_UNORM};
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
-    targets.colors[0] = RGBA8_UNORM;
+    targets.colors[0] = declared_format;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = if mesh { crate::metal::Program::Mesh(&first) } else { crate::metal::Program::Vertex(&first) };
     let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
@@ -423,57 +423,80 @@ fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
     if mesh {
         assert_eq!(pipeline.threads, [1, 1, 1]);
     }
-    // Shader read, render target; shared, so the CPU reads it back.
-    let target = m
-        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
-        .expect("target");
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
-    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    let mut s = Stream::default();
-    let record_memory = Memory::new(1 << 16);
-    let mut record_wrap = None;
-    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
-    s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
-    s.render_pipeline(pipeline.handle, 0);
-    s.raster(0, 0, 0, [0.0; 3], 0);
-    s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
-    s.scissors(&[[0, 0, 64, 64]]);
-    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-    const TRIANGLE: u64 = 3;
-    match (mesh, record) {
-        (true, None) => s.draw_mesh([1, 1, 1], pipeline.threads),
-        (true, Some(groups)) => {
-            record_memory.words()[..3].copy_from_slice(&groups);
-            let w = m.wrap(record_memory.at, record_memory.len).expect("wrap");
-            s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, 1, None, 1 << 20);
-            record_wrap = Some(w);
+    // Switch away from the packed pipeline's declared format and back, reusing the same PSO.
+    let attachments: &[u64] = if declared_format == RGB10A2_UNORM {
+        &[RG11B10_FLOAT, RGBA8_UNORM, RGB10A2_UNORM, RG11B10_FLOAT]
+    } else {
+        &[RGBA8_UNORM]
+    };
+    for &target_format in attachments {
+        // Shader read, render target; shared, so the CPU reads it back.
+        let target = m
+            .texture(TextureArgs { kind: 2, format: target_format, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let colour = if declared_format == RGB10A2_UNORM { [1.0f32, 0.0, 1.0, 1.0] } else { [0.25, 0.5, 0.75, 1.0] };
+        let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut s = Stream::default();
+        let record_memory = Memory::new(1 << 16);
+        let mut record_wrap = None;
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        const TRIANGLE: u64 = 3;
+        match (mesh, record) {
+            (true, None) => s.draw_mesh([1, 1, 1], pipeline.threads),
+            (true, Some(groups)) => {
+                record_memory.words()[..3].copy_from_slice(&groups);
+                let w = m.wrap(record_memory.at, record_memory.len).expect("wrap");
+                s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, 1, None, 1 << 20);
+                record_wrap = Some(w);
+            }
+            (false, _) => s.draw(TRIANGLE, 0, 3, 1, 0),
         }
-        (false, _) => s.draw(TRIANGLE, 0, 3, 1, 0),
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        if declared_format == RGB10A2_UNORM {
+            let expected: u32 = match target_format {
+                RG11B10_FLOAT => (0x1e0 << 22) | 0x3c0,
+                RGB10A2_UNORM => (3 << 30) | (1023 << 20) | 1023,
+                RGBA8_UNORM => u32::from_le_bytes([255, 0, 255, 255]),
+                _ => unreachable!(),
+            };
+            assert!(pixels.chunks_exact(4).all(|p| p == expected.to_le_bytes()), "incorrect pixels for Metal format {target_format}");
+        } else {
+            let want = [64u8, 128, 191, 255];
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+        }
+        for h in [target.handle].into_iter().chain(record_wrap.map(|w| w.handle)) {
+            m.release(h);
+        }
     }
-    s.end_pass();
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
-    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
-    let mut pixels = vec![0u8; 64 * 64 * 4];
-    m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [64u8, 128, 191, 255];
-    let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-    assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
-    for h in [target.handle, pipeline.handle].into_iter().chain(record_wrap.map(|w| w.handle)) {
-        m.release(h);
-    }
+    m.release(pipeline.handle);
 }
 
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
-    draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false, None);
+    for format in [format::mtl::RGBA8_UNORM, format::mtl::RGB10A2_UNORM] {
+        draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false, None, format);
+    }
 }
 
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
-    draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true, None);
+    for format in [format::mtl::RGBA8_UNORM, format::mtl::RGB10A2_UNORM] {
+        draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true, None, format);
+    }
 }
 
 /// An indirect mesh record of one group in x and none in y or z draws the
@@ -482,7 +505,7 @@ fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups() {
-    draw_triangle("a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups", true, Some([1, 0, 0]));
+    draw_triangle("a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups", true, Some([1, 0, 0]), format::mtl::RGBA8_UNORM);
 }
 
 /// Mesh records of 65,535 x groups and no y or z groups each cost their
@@ -809,7 +832,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container) {
+    let pipeline = match m.compute_pipeline(&container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -892,7 +915,7 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
         flags: RootLayout::flags_for(false),
     };
     let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container) {
+    let pipeline = match m.compute_pipeline(&container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -1570,7 +1593,7 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
         let sh = emit::emit_with(&container_in, &fp16_native, &f_ir, &f_st, &f_io, &f_res, opts).expect("emit fp16");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont) {
+        let pipe = match m.compute_pipeline(&cont, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");

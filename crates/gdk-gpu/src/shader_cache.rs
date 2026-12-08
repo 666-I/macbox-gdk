@@ -157,14 +157,24 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 }
 
 /// Whether compute shaders' biased samples run as scaled gradient samples:
-/// under Wine, whose D3DMetal ignores the bias there .
-/// `MACBOX_BIAS_AS_GRADIENTS=0` or `1` overrides.
+/// under Wine with D3D12/D3DMetal (`!crate::metal::on()`), where D3DMetal
+/// ignores the bias in compute; on native Metal (`MACBOX_GPU=metal`)
+/// `libmetalirconverter` supports `sampleBias` directly, whereas rewriting it
+/// to `DerivFineX/Y` `sampleGrad` breaks non-quad compute threads and cubemap
+/// face edges. `MACBOX_BIAS_AS_GRADIENTS=0` or `1` overrides.
+fn bias_as_gradients_for(var: Option<&str>, under_wine: bool, metal_on: bool) -> bool {
+    match var {
+        Some("0") => false,
+        Some("1") => true,
+        _ => under_wine && !metal_on,
+    }
+}
+
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("MACBOX_BIAS_AS_GRADIENTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
+    *ON.get_or_init(|| {
+        let var = std::env::var("MACBOX_BIAS_AS_GRADIENTS").ok();
+        bias_as_gradients_for(var.as_deref(), under_wine(), crate::metal::on())
     })
 }
 

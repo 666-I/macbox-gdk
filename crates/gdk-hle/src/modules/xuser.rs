@@ -1,7 +1,7 @@
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! adding a user completes through `xasync` like any other async call. Every
+//! input device belongs to the user, so a title's "press A" screen pairs it.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -248,9 +248,10 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+/// Every input device belongs to the only user.
+extern "system" fn find_for_device(_: This, _device: *const c_void, out: *mut Handle) -> HRESULT {
+    tracing::debug!("XUserFindForDevice: the offline local user");
+    found(true, out)
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,

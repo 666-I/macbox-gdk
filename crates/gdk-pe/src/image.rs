@@ -30,6 +30,8 @@ pub struct ImageInfo {
     pub tls: Option<TlsInfo>,
     pub has_relocations: bool,
     pub has_exception_table: bool,
+    /// The exception directory (`.pdata`): its RVA and size.
+    pub exception_table: Option<(u32, u32)>,
     pub has_load_config: bool,
     pub codeview: Option<CodeViewInfo>,
 }
@@ -220,6 +222,10 @@ impl ImageInfo {
                     layout::file_flags::RELOCS_STRIPPED,
                 ),
             has_exception_table: dir_present(dir::EXCEPTION),
+            exception_table: file
+                .data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+                .map(|d| (d.virtual_address.get(LE), d.size.get(LE)))
+                .filter(|&(rva, size)| rva != 0 && size != 0),
             has_load_config: dir_present(dir::LOAD_CONFIG),
             codeview,
         })

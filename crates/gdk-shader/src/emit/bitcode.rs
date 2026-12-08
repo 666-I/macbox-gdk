@@ -695,6 +695,19 @@ impl Module {
         blocks
     }
 
+    /// Count calls reached only through one arm of a runtime branch.
+    #[cfg(test)]
+    pub fn guarded_call_count(&self, name: &str) -> usize {
+        self.written_call_blocks(name).into_iter().filter(|&block| {
+            let mut incoming = self.blocks.iter().filter_map(|b| match b.term {
+                Some(Term::CondBr(_, a, b)) if a == block || b == block => Some(a != b),
+                Some(Term::Br(to)) if to == block => Some(false),
+                _ => None,
+            });
+            incoming.next() == Some(true) && incoming.next().is_none()
+        }).count()
+    }
+
     /// [`Module::written_call_blocks`] of the calls whose first operand
     /// after the `dx.op` opcode is `x`.
     #[cfg(test)]

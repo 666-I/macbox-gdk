@@ -529,7 +529,13 @@ impl MetalPipeline {
                 .translated()
                 .map_or(ComputeAccess::CONSERVATIVE, |t| ComputeAccess::from_translated(&t));
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            return match m.compute_pipeline(&c) {
+            // MACBOX_METAL_BOUNDS_SHADERS: compute shaders (hashes, `*` for all) that read a
+            // buffer past its end and need the zeros D3D12 reads there keep the converter's
+            // bounds checks, which MACBOX_METAL_FAST_IR drops for speed.
+            static BOUNDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let list = BOUNDS.get_or_init(|| std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default());
+            let checked = list.split(|c: char| c == ',' || c.is_whitespace()).any(|h| h == "*" || h == stages[0].0.hash);
+            return match m.compute_pipeline(&c, checked) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,

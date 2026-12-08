@@ -191,6 +191,8 @@ pub(crate) struct Lowered {
     /// title-memory page table, one entry per load.
     #[cfg(test)]
     pub raw_loads: [Vec<usize>; 2],
+    #[cfg(test)]
+    pub guarded_half_decodes: usize,
     /// Mac: the written raw buffer loads' offset (where a constant) and
     /// mask of the dwords each reads.
     #[cfg(test)]
@@ -382,6 +384,7 @@ struct Lower<'a> {
     /// Float constants and values from integers the lowering made
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
+    mask_uses: std::cell::OnceCell<unused_masks::MaskUses>,
     ray_queries: Map<u32, rayquery::OpenQuery>,
     ray_query_pool: Map<u32, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
@@ -1093,6 +1096,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             known: Default::default(),
+            mask_uses: Default::default(),
             ray_queries: Map::default(),
             ray_query_pool: Map::default(),
             low16: Map::default(),
@@ -2091,6 +2095,8 @@ impl<'a> Lower<'a> {
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
+            #[cfg(test)]
+            guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
             dxil: {
@@ -4981,6 +4987,25 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, one, a);
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // D = {S1 half, S0 half}, `ll`/`lh`/`hh` naming the S0 and S1
+                // halves (RDNA2 ISA, SOP2 opcodes 50-52); no SCC.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let k16 = self.s.m.i32(16);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    let low = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xFFFF_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             _ => return Err(name),
         };
@@ -11877,6 +11902,11 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        None if self.x.native.stage == HwStage::Cs && !self.x.native.wave64
+                            && self.unused_mask_input(b, n, phi.value) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };
@@ -11887,6 +11917,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+mod unused_masks;
 
 #[cfg(test)]
 mod tests;

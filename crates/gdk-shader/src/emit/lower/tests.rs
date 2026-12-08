@@ -1928,6 +1928,8 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     // buffer_store_dwordx4 v[20:23], off, s[8:11], 0
     w.extend([0xE078_0000, 0x8002_1400]);
     let l = lower_memory(&w);
+    // Packed bounds are widened only on the box16 branch.
+    assert_eq!(l.guarded_half_decodes, 24);
     let [loads, table] = &l.raw_loads;
     let at = |b: usize| loads.iter().filter(|&&x| x == b).count();
     assert_eq!(table.len(), 1 + 2 + 2, "{table:?}");

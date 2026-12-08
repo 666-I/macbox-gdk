@@ -31,6 +31,7 @@
 //! shortcut: at most [`IDS`] wraps and `CAPACITY` 256 MiB regions are
 //! named; past that, memory reads as missing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -151,8 +152,18 @@ impl Table {
     /// address `va`, or nothing.
     fn name(&self, entry: usize, owner: Option<(u32, u64)>) {
         let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
-        self.set(LEVEL1 + 2 * entry, index);
-        self.set(LEVEL1 + 2 * entry + 1, low);
+        let packed = u64::from(index) | (u64::from(low) << 32);
+        debug_assert!(LEVEL1 + 2 * entry + 1 < TABLE_DWORDS);
+        // SAFETY: `dwords.at` is 64 KiB-aligned via `VirtualAlloc`, `LEVEL1` (4096) is even,
+        // so `LEVEL1 + 2 * entry` is always 8-byte aligned and inside `TABLE_DWORDS`.
+        unsafe {
+            (&*self
+                .dwords
+                .at
+                .cast::<AtomicU64>()
+                .add(LEVEL1 / 2 + entry))
+                .store(packed, Ordering::Release);
+        }
     }
 
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
@@ -179,6 +190,8 @@ struct Named {
     len: u64,
     /// True once at least one page owned by this wrap was exposed in a page table.
     exposed: bool,
+    /// True once this wrap's full `[va, va + len)` range was covered (`o.cover(..., 1)`).
+    covered: bool,
 }
 
 /// One block's pages past the null block: who holds each, and how many
@@ -195,13 +208,15 @@ struct Owners {
     level1: Vec<u32>,
     blocks: Vec<Block>,
     /// Windows made for root addresses outside buffers, by start.
-    windows: std::collections::BTreeSet<u64>,
+    windows: BTreeSet<u64>,
     /// Title buffers named, by (start, length).
-    named: std::collections::BTreeSet<(u64, u64)>,
+    named: BTreeSet<(u64, u64)>,
     /// Wraps by id, and the ids free (FIFO so a freshly unmapped id is not
     /// reused immediately).
     ids: Vec<Option<Named>>,
     free: std::collections::VecDeque<u32>,
+    /// Clamped chunk spans covered for wraps exceeding [`MAX_PROACTIVE_WRAP`].
+    huge_spans: BTreeMap<u32, BTreeSet<(u64, u64)>>,
     tables: Vec<Weak<Table>>,
 }
 
@@ -228,19 +243,51 @@ fn is_page_covered(address: u64) -> bool {
     (bits[page >> 6].load(Ordering::Acquire) & (1u64 << (page & 63))) != 0
 }
 
+#[inline]
+fn is_range_covered(address: u64, len: u64) -> bool {
+    let Some(bits) = COVERED.get() else { return false };
+    let end = address.saturating_add(len.max(1)).min(TOP);
+    if address >= end {
+        return true;
+    }
+    let first = (address >> PAGE_SHIFT) as usize;
+    let last = ((end - 1) >> PAGE_SHIFT) as usize;
+    if first == last {
+        return (bits[first >> 6].load(Ordering::Acquire) & (1u64 << (first & 63))) != 0;
+    }
+    let first_word = first >> 6;
+    let last_word = last >> 6;
+    for w in first_word..=last_word {
+        let lo = if w == first_word { first & 63 } else { 0 };
+        let hi = if w == last_word { last & 63 } else { 63 };
+        let width = hi - lo + 1;
+        let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+        if (bits[w].load(Ordering::Acquire) & mask) != mask {
+            return false;
+        }
+    }
+    true
+}
+
 static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     level1: Vec::new(),
     blocks: Vec::new(),
-    windows: std::collections::BTreeSet::new(),
-    named: std::collections::BTreeSet::new(),
+    windows: BTreeSet::new(),
+    named: BTreeSet::new(),
     ids: Vec::new(),
     free: std::collections::VecDeque::new(),
+    huge_spans: BTreeMap::new(),
     tables: Vec::new(),
 });
 
 /// The bytes of a window made for a root address outside buffers, as the
 /// D3D12 path's (`crate::shadow`, loose windows).
 const WINDOW: u64 = 4 << 20;
+const FOUR_GIB: u64 = 1 << 32;
+const MIN_PROACTIVE_WRAP: u64 = 4 << 20;
+const MAX_PROACTIVE_WRAP: u64 = 128 << 20;
+const MAX_CONTIGUOUS_WALK: u64 = 64 << 20;
+const HUGE_WRAP_CHUNK: u64 = 16 << 20;
 
 fn owners() -> std::sync::MutexGuard<'static, Owners> {
     let mut o = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,6 +353,17 @@ impl Owners {
         block != 0 && self.covered(block as usize * BLOCK + (page as usize & (BLOCK - 1)))
     }
 
+    /// What the tables name at the page of `address`, if covered and owned.
+    #[cfg(test)]
+    fn named_at(&self, address: u64) -> Option<(u32, u64)> {
+        let page = address >> PAGE_SHIFT;
+        let block = self.level1.get((page >> 12) as usize).copied().unwrap_or(0);
+        if block == 0 {
+            return None;
+        }
+        self.named(block as usize * BLOCK + (page as usize & (BLOCK - 1)))
+    }
+
     /// What the tables name at `entry`: its owner, where the page is covered.
     fn named(&self, entry: usize) -> Option<(u32, u64)> {
         let word = self.owner(entry);
@@ -344,19 +402,99 @@ impl Owners {
                 let p = page as usize;
                 let mask = 1u64 << (p & 63);
                 if after {
+                    let named = self.named(entry);
+                    if let Some((id, _)) = named
+                        && let Some(Some(n)) = self.ids.get_mut(id as usize)
+                    {
+                        n.exposed = true;
+                    }
+                    for t in self.live() {
+                        t.name(entry, named);
+                    }
                     bits[p >> 6].fetch_or(mask, Ordering::Release);
                 } else {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
+                    for t in self.live() {
+                        t.name(entry, None);
+                    }
                 }
-                let named = self.named(entry);
-                if let Some((id, _)) = named
-                    && let Some(Some(n)) = self.ids.get_mut(id as usize)
-                {
-                    n.exposed = true;
+            }
+        }
+    }
+
+    /// Covers wrap `id` in full if `<= MAX_PROACTIVE_WRAP`, else the
+    /// `HUGE_WRAP_CHUNK`-aligned chunk containing `address`.
+    fn cover_wrap(&mut self, id: u32, address: u64) {
+        let Some(mut n) = self.ids.get(id as usize).copied().flatten() else {
+            return;
+        };
+        if n.len == 0 || n.covered {
+            return;
+        }
+        if n.len <= MAX_PROACTIVE_WRAP {
+            if !n.covered {
+                n.covered = true;
+                self.ids[id as usize] = Some(n);
+                self.cover(n.va, n.len, 1);
+            }
+        } else {
+            let base = address & !(HUGE_WRAP_CHUNK - 1);
+            let start = base.max(n.va);
+            let end = base.saturating_add(HUGE_WRAP_CHUNK).min(n.va.saturating_add(n.len));
+            if end > start {
+                let spans = self.huge_spans.entry(id).or_default();
+                if spans.insert((start, end)) {
+                    self.cover(start, end - start, 1);
                 }
-                for t in self.live() {
-                    t.name(entry, named);
-                }
+            }
+        }
+    }
+
+    /// Covers the wrap owning `address` and any contiguous owned wraps
+    /// adjacent to it up to [`MAX_CONTIGUOUS_WALK`] in each direction.
+    fn cover_contiguous_wraps(&mut self, address: u64) {
+        let center_page = address >> PAGE_SHIFT;
+        let Some(center_entry) = self.entry(center_page, false) else {
+            return;
+        };
+        let center_word = self.owner(center_entry);
+        if center_word == 0 {
+            return;
+        }
+        let center_id = (center_word & 0xffff_ffff) as u32 - 1;
+        self.cover_wrap(center_id, address);
+
+        let max_steps = MAX_CONTIGUOUS_WALK >> PAGE_SHIFT;
+        let mut seen_last = center_id;
+        for step in 1..=max_steps {
+            let Some(p) = center_page.checked_sub(step) else { break };
+            let Some(e) = self.entry(p, false) else { break };
+            let w = self.owner(e);
+            if w == 0 {
+                break;
+            }
+            let id = (w & 0xffff_ffff) as u32 - 1;
+            if id != seen_last {
+                seen_last = id;
+                self.cover_wrap(id, p << PAGE_SHIFT);
+            }
+        }
+        let max_page = TOP >> PAGE_SHIFT;
+        seen_last = center_id;
+        for step in 1..=max_steps {
+            let p = center_page + step;
+            if p >= max_page {
+                break;
+            }
+            let Some(e) = self.entry(p, false) else { break };
+            let w = self.owner(e);
+            if w == 0 {
+                break;
+            }
+            let id = (w & 0xffff_ffff) as u32 - 1;
+            if id != seen_last {
+                seen_last = id;
+                self.cover_wrap(id, p << PAGE_SHIFT);
             }
         }
     }
@@ -381,23 +519,47 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 }
 
 /// Names the memory draws use at `address` (`len` bytes), as the D3D12 path
-/// copies it on first use: the title buffer holding it, else a window of
-/// [`WINDOW`] bytes around it, kept for the run.
+/// copies it on first use: the title buffer holding it, else the wraps holding
+/// it (and contiguous slices) or [`WINDOW`] bytes around any still-uncovered
+/// span, kept for the run.
 pub(crate) fn name_holding(address: u64, len: u64) {
-    if address < 0x10000 || address >= TOP {
+    if !(0x10000..TOP).contains(&address) {
         return;
     }
-    if is_page_covered(address) {
+    let check_len = len.max(1);
+    if is_range_covered(address, check_len) {
         return;
     }
-    if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
-        name_buffer(start, len);
+    if let Some((start, buf_len)) = crate::shadow::buffer_holding(address, check_len) {
+        name_buffer(start, buf_len);
         return;
     }
     let mut o = owners();
-    let start = address & !(WINDOW - 1);
-    if o.windows.insert(start) {
-        o.cover(start, WINDOW, 1);
+    let end = address.saturating_add(check_len).min(TOP);
+    if address < end {
+        let last_page = (end - 1) & !((1u64 << PAGE_SHIFT) - 1);
+        let mut cur = address;
+        loop {
+            o.cover_contiguous_wraps(cur);
+            if cur >= last_page {
+                break;
+            }
+            let next_chunk = (cur & !(HUGE_WRAP_CHUNK - 1)).saturating_add(HUGE_WRAP_CHUNK);
+            cur = next_chunk.min(last_page);
+        }
+    }
+    if is_range_covered(address, check_len) {
+        return;
+    }
+    let first_win = address & !(WINDOW - 1);
+    let last_win = end.saturating_sub(1) & !(WINDOW - 1);
+    let mut win = first_win;
+    while win <= last_win {
+        if o.windows.insert(win) {
+            o.cover(win, WINDOW, 1);
+        }
+        let Some(next) = win.checked_add(WINDOW) else { break };
+        win = next;
     }
 }
 
@@ -414,7 +576,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false });
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false, covered: false });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -423,6 +585,14 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
         if o.owner(entry) >> 32 < u64::from(bytes) {
             o.own(entry, Some((id, bytes)));
         }
+    }
+    if (FOUR_GIB..TOP).contains(&va)
+        && len >= MIN_PROACTIVE_WRAP
+        && let Some(Some(mut n)) = o.ids.get(id as usize).copied()
+    {
+        n.covered = true;
+        o.ids[id as usize] = Some(n);
+        o.cover(n.va, n.len, 1);
     }
     Some(id)
 }
@@ -451,6 +621,14 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
     for t in o.live() {
         t.pair(id, 0, 0);
     }
+    if was.covered {
+        o.cover(was.va, was.len, -1);
+    }
+    if let Some(spans) = o.huge_spans.remove(&id) {
+        for (start, end) in spans {
+            o.cover(start, end - start, -1);
+        }
+    }
     (true, was.exposed)
 }
 
@@ -467,7 +645,7 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true });
+    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true, covered: false });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -512,7 +690,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         t.set(region, block);
     }
     for (id, named) in o.ids.iter().enumerate() {
-        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false });
+        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false, covered: false });
         t.pair(id as u32, n.gpu, n.len);
     }
     for b in 0..o.blocks.len() {
@@ -549,34 +727,45 @@ pub(crate) fn bitmap() -> Option<u64> {
 /// Highest completed Metal submission serial already drained from [`BITMAP_BUF`].
 static LAST_DRAINED_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-/// Drains every 64 KiB page marked in [`BITMAP_BUF`] by GPU shaders writing
-/// through the title-memory page table and notifies `crate::watch` so tracked
-/// textures and descriptor heaps over those pages refresh.
-pub(crate) fn drain_bitmap() -> u64 {
-    let Some(Some(b)) = BITMAP_BUF.get() else { return 0 };
-    let done = super::metal().map_or(0, |m| m.completed());
-    if done != 0 && done == LAST_DRAINED_SERIAL.load(Ordering::Acquire) {
-        return 0;
-    }
-    let n_blocks = BLOCK_COUNT.load(Ordering::Acquire).min(CAPACITY);
-    if n_blocks == 0 {
-        return 0;
-    }
+/// `MACBOX_POINTER_PAGES != "0"` (enabled by default on Metal because wraps are
+/// zero-copy): uncovers/learns wrapped pages hit via GPU pointer chasing.
+fn pointer_pages_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_POINTER_PAGES")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        tracing::info!(on, "Metal pointer-page miss learning");
+        on
+    })
+}
+
+/// Drains block 0 (`256 MiB` region misses) and blocks `1..=n_blocks` (`64 KiB`
+/// page marks) from `words`. Returns `(marked, written_runs, missed_pages)`.
+fn drain_bitmap_words(
+    words: &[AtomicU64],
+    n_blocks: usize,
+    learning: bool,
+) -> (u64, Vec<(usize, usize)>, Vec<u64>) {
     const WORDS_PER_BLOCK: usize = BLOCK / 64;
-    let total_words = (n_blocks + 1) * WORDS_PER_BLOCK;
-    // SAFETY: `b.at` holds `BITMAP_BYTES` bytes of shared memory (`>= (CAPACITY+1)*BLOCK/8`),
-    // 64 KiB aligned; `AtomicU64` shares the layout of `u64`.
-    let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), total_words) };
+    // Drain block 0 so 256 MiB region-miss bits never stay stale.
+    for slot in &words[..WORDS_PER_BLOCK] {
+        if slot.load(Ordering::Relaxed) != 0 {
+            slot.swap(0, Ordering::AcqRel);
+        }
+    }
     let mut marked = 0u64;
-    for blk in 1..=n_blocks {
-        let region = u64::from(BLOCK_REGION[blk].load(Ordering::Acquire)) << 28;
+    let mut written = Vec::new();
+    let mut missed_pages = Vec::new();
+    for (blk, reg_slot) in BLOCK_REGION.iter().enumerate().take(n_blocks + 1).skip(1) {
+        let region = u64::from(reg_slot.load(Ordering::Acquire)) << 28;
         let base_word = blk * WORDS_PER_BLOCK;
         let mut run: Option<(usize, usize)> = None;
         for w in 0..WORDS_PER_BLOCK {
             let slot = &words[base_word + w];
             if slot.load(Ordering::Relaxed) == 0 {
-                if let Some((from, to)) = run.take() {
-                    crate::watch::notify_written(from, to - from);
+                if let Some(r) = run.take() {
+                    written.push(r);
                 }
                 continue;
             }
@@ -588,22 +777,89 @@ pub(crate) fn drain_bitmap() -> u64 {
                 let from = (region | ((page as u64) << 16)) as usize;
                 let to = from + (1 << 16);
                 marked += 1;
-                match run {
-                    Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
-                    Some((r_from, r_to)) => {
-                        crate::watch::notify_written(r_from, r_to - r_from);
-                        run = Some((from, to));
+                if is_page_covered(from as u64) {
+                    match run {
+                        Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
+                        Some(r) => {
+                            written.push(r);
+                            run = Some((from, to));
+                        }
+                        None => run = Some((from, to)),
                     }
-                    None => run = Some((from, to)),
+                } else {
+                    if let Some(r) = run.take() {
+                        written.push(r);
+                    }
+                    if learning {
+                        missed_pages.push(from as u64);
+                    }
                 }
             }
         }
-        if let Some((from, to)) = run.take() {
-            crate::watch::notify_written(from, to - from);
+        if let Some(r) = run.take() {
+            written.push(r);
+        }
+    }
+    (marked, written, missed_pages)
+}
+
+/// Covers the owning wraps of uncovered pages marked in [`BITMAP_BUF`] so
+/// GPU pointer-chased allocations (e.g. `XMemVirtualAlloc` BLAS arenas)
+/// resolve on subsequent submissions, while leaving unwrapped pages null.
+fn learn_missed_pages(missed: &[u64]) -> usize {
+    if missed.is_empty() {
+        return 0;
+    }
+    let mut o = owners();
+    let mut learned = 0usize;
+    for &addr in missed {
+        if !(0x10000..TOP).contains(&addr) || is_page_covered(addr) {
+            continue;
+        }
+        let Some(entry) = o.entry(addr >> PAGE_SHIFT, false) else {
+            continue;
+        };
+        if o.owner(entry) == 0 {
+            continue;
+        }
+        o.cover_contiguous_wraps(addr);
+        if is_page_covered(addr) {
+            learned += 1;
+        }
+    }
+    learned
+}
+
+/// Drains every 64 KiB page marked in [`BITMAP_BUF`] by GPU shaders writing
+/// through the title-memory page table, notifies `crate::watch` for covered
+/// pages, and learns uncovered wrapped pages when [`pointer_pages_on`] holds.
+pub(crate) fn drain_bitmap() -> u64 {
+    let Some(Some(b)) = BITMAP_BUF.get() else { return 0 };
+    let done = super::metal().map_or(0, |m| m.completed());
+    if done != 0 && done <= LAST_DRAINED_SERIAL.load(Ordering::Acquire) {
+        return 0;
+    }
+    let n_blocks = BLOCK_COUNT.load(Ordering::Acquire).min(CAPACITY);
+    if n_blocks == 0 {
+        return 0;
+    }
+    const WORDS_PER_BLOCK: usize = BLOCK / 64;
+    let total_words = (n_blocks + 1) * WORDS_PER_BLOCK;
+    // SAFETY: `b.at` holds `BITMAP_BYTES` bytes of shared memory (`>= (CAPACITY+1)*BLOCK/8`),
+    // 64 KiB aligned; `AtomicU64` shares the layout of `u64`.
+    let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), total_words) };
+    let (marked, written, missed_pages) = drain_bitmap_words(words, n_blocks, pointer_pages_on());
+    for (from, to) in written {
+        crate::watch::notify_written(from, to - from);
+    }
+    if !missed_pages.is_empty() {
+        let learned = learn_missed_pages(&missed_pages);
+        if learned > 0 {
+            tracing::debug!(learned, missed = missed_pages.len(), "Metal pointer-page miss learning covered wraps");
         }
     }
     if done != 0 {
-        LAST_DRAINED_SERIAL.store(done, Ordering::Release);
+        LAST_DRAINED_SERIAL.fetch_max(done, Ordering::AcqRel);
     }
     marked
 }
@@ -711,5 +967,268 @@ mod tests {
         let none = gdk_shader::emit::VIEW_MARK_NONE;
         assert_eq!(words, [none, 0, none, 0, none, 0]);
         assert!(view_writes().is_some());
+    }
+
+    #[test]
+    fn name_holding_covers_over_4mib_wrap_and_unmap_clears_coverage() {
+        let va = 0x81_0000_0000u64;
+        let len = 16 << 20;
+        let id = added(va, len, 0x10_0000_0000).expect("wrap id");
+        name_holding(va + 0x100, 1);
+        {
+            let o = owners();
+            assert!(o.covered_at(va));
+            assert!(o.covered_at(va + (4 << 20)));
+            assert!(o.covered_at(va + (15 << 20)));
+            assert_eq!(o.named_at(va), Some((id, va)));
+            assert_eq!(o.named_at(va + (15 << 20)), Some((id, va)));
+        }
+        let (was_live, was_exposed) = unmap(id, va, len, |_, _| None);
+        assert!(was_live && was_exposed);
+        free_ids(&[id]);
+        let o = owners();
+        assert!(!o.covered_at(va));
+        assert!(!o.covered_at(va + (4 << 20)));
+        assert!(!o.covered_at(va + (15 << 20)));
+    }
+
+    #[test]
+    fn name_holding_covers_contiguous_64k_slices_past_4mib() {
+        let va = 0x82_0000_0000u64;
+        let slice_len = 1u64 << 16;
+        let slices = 96u64;
+        let mut ids = Vec::with_capacity(slices as usize);
+        for i in 0..slices {
+            let slice_va = va + i * slice_len;
+            let id = added(slice_va, slice_len, 0x20_0000_0000 + i * slice_len).expect("slice id");
+            ids.push((id, slice_va));
+        }
+        name_holding(va, 1);
+        {
+            let o = owners();
+            assert!(o.covered_at(va));
+            assert!(o.covered_at(va + (4 << 20)));
+            assert!(o.covered_at(va + (5 << 20) + (512 << 10)));
+        }
+        for (id, slice_va) in ids {
+            let _ = unmap(id, slice_va, slice_len, |_, _| None);
+            free_ids(&[id]);
+        }
+    }
+
+    #[test]
+    fn name_holding_large_len_past_already_covered_first_page() {
+        let va = 0x83_0000_0000u64;
+        name_holding(va, 1);
+        assert!(owners().covered_at(va));
+        assert!(!owners().covered_at(va + (4 << 20)));
+        name_holding(va, 8 << 20);
+        let o = owners();
+        assert!(o.covered_at(va + (4 << 20)));
+        assert!(o.covered_at(va + (7 << 20)));
+    }
+
+    #[test]
+    fn drain_bitmap_learns_missed_wrapped_pages_and_clears_block0() {
+        let va_uncovered_wrap = 0x84_0000_0000u64;
+        let va_unwrapped = 0x84_0010_0000u64;
+        let va_covered_wrap = 0x84_0100_0000u64;
+        let id1 = added(va_uncovered_wrap, 0x2_0000, 0x30_0000_0000).expect("wrap1");
+        let id2 = added(va_covered_wrap, 0x1_0000, 0x31_0000_0000).expect("wrap2");
+        name_buffer(va_covered_wrap, 0x1_0000);
+
+        let region = (va_uncovered_wrap >> 28) as usize;
+        let (blk, n_blocks) = {
+            let o = owners();
+            (o.level1[region] as usize, BLOCK_COUNT.load(Ordering::Acquire))
+        };
+        assert!(blk > 0 && blk <= n_blocks);
+
+        const WORDS_PER_BLOCK: usize = BLOCK / 64;
+        let words: Vec<AtomicU64> = (0..(n_blocks + 1) * WORDS_PER_BLOCK)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        // Mark a stale region bit in block 0.
+        words[0].store(1u64 << 3, Ordering::Relaxed);
+        // Mark all three pages in block `blk`.
+        for addr in [va_uncovered_wrap, va_unwrapped, va_covered_wrap] {
+            let page = ((addr >> PAGE_SHIFT) as usize) & (BLOCK - 1);
+            words[blk * WORDS_PER_BLOCK + (page >> 6)].fetch_or(1u64 << (page & 63), Ordering::Relaxed);
+        }
+
+        let (marked, written, missed) = drain_bitmap_words(&words, n_blocks, true);
+        assert_eq!(words[0].load(Ordering::Relaxed), 0, "block 0 cleared");
+        assert_eq!(marked, 3);
+        assert_eq!(written, vec![(va_covered_wrap as usize, va_covered_wrap as usize + 0x1_0000)]);
+        assert_eq!(missed, vec![va_uncovered_wrap, va_unwrapped]);
+
+        let learned = learn_missed_pages(&missed);
+        assert_eq!(learned, 1);
+        {
+            let o = owners();
+            assert!(o.covered_at(va_uncovered_wrap));
+            assert!(o.covered_at(va_uncovered_wrap + 0x1_0000));
+            assert!(!o.covered_at(va_unwrapped), "unwrapped page remains null");
+        }
+
+        buffer_released(va_covered_wrap, 0x1_0000);
+        let _ = unmap(id1, va_uncovered_wrap, 0x2_0000, |_, _| None);
+        let _ = unmap(id2, va_covered_wrap, 0x1_0000, |_, _| None);
+        free_ids(&[id1, id2]);
+    }
+
+    #[test]
+    fn owners_cover_publishes_covered_after_table_name() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED owners_cover_publishes_covered_after_table_name: no Metal bridge");
+            return;
+        }
+        let mut entries = vec![Entry::default(); PAIR_ENTRIES as usize];
+        let t = table(entries.as_mut_ptr(), 0).expect("table");
+        let base_va = 0x85_0000_0000u64;
+        let wrap_len = 2u64 << 20;
+        let n_wraps = 4u64;
+        let pages_per_wrap = (wrap_len >> PAGE_SHIFT) as usize;
+        let mut wraps = Vec::with_capacity(n_wraps as usize);
+        let mut page_info = Vec::with_capacity(n_wraps as usize * pages_per_wrap);
+        for w in 0..n_wraps {
+            let wrap_va = base_va + w * wrap_len;
+            let id = added(wrap_va, wrap_len, 0x35_0000_0000 + w * wrap_len).expect("wrap id");
+            wraps.push((id, wrap_va));
+            let expected_index = t.first() + 2 * id;
+            for p in 0..pages_per_wrap {
+                let va = wrap_va + ((p as u64) << PAGE_SHIFT);
+                let region = (va >> 28) as usize;
+                let page = va >> PAGE_SHIFT;
+                let blk = owners().level1[region] as usize;
+                let entry = blk * BLOCK + (page as usize & (BLOCK - 1));
+                page_info.push((va, entry, expected_index));
+            }
+        }
+
+        let t_reader = t.clone();
+        let info_reader = page_info.clone();
+        let null_index = t.null();
+        let reader = std::thread::spawn(move || {
+            for (va, entry, expected_index) in info_reader {
+                while !is_range_covered(va, 1u64 << PAGE_SHIFT) {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: `t_reader.dwords.at` is live and `LEVEL1 / 2 + entry` is in bounds.
+                let packed = unsafe {
+                    (&*t_reader
+                        .dwords
+                        .at
+                        .cast::<AtomicU64>()
+                        .add(LEVEL1 / 2 + entry))
+                        .load(Ordering::Acquire)
+                };
+                let index = packed as u32;
+                assert_ne!(index, null_index, "COVERED published before Table::name for va={va:#x}");
+                assert_eq!(index, expected_index, "unexpected table index for va={va:#x}");
+            }
+        });
+
+        for &(va, _, _) in &page_info {
+            name_buffer(va, 1u64 << PAGE_SHIFT);
+        }
+        reader.join().expect("reader thread");
+
+        for &(va, _, _) in &page_info {
+            buffer_released(va, 1u64 << PAGE_SHIFT);
+        }
+        for (id, wrap_va) in wraps {
+            let _ = unmap(id, wrap_va, wrap_len, |_, _| None);
+            free_ids(&[id]);
+        }
+        forget(&t);
+        drop(t);
+        drop(entries);
+    }
+
+    #[test]
+    fn name_holding_huge_wrap_over_16mib_does_not_leak_windows() {
+        let va = 0x86_0000_0000u64;
+        let len = 256u64 << 20;
+        let id = added(va, len, 0x36_0000_0000).expect("huge wrap id");
+        {
+            let mut o = owners();
+            if let Some(Some(n)) = o.ids.get_mut(id as usize)
+                && n.covered
+            {
+                n.covered = false;
+                let (n_va, n_len) = (n.va, n.len);
+                o.cover(n_va, n_len, -1);
+            }
+        }
+        name_holding(va, 48 << 20);
+        {
+            let o = owners();
+            let first_win = va & !(WINDOW - 1);
+            let last_win = (va + (48 << 20) - 1) & !(WINDOW - 1);
+            assert!(
+                o.windows.range(first_win..=last_win).next().is_none(),
+                "name_holding must cover huge wrap chunks without leaking permanent windows"
+            );
+            assert!(o.covered_at(va));
+            assert!(o.covered_at(va + (16 << 20)));
+            assert!(o.covered_at(va + (20 << 20)));
+            assert!(o.covered_at(va + (32 << 20)));
+            assert!(o.covered_at(va + (47 << 20)));
+            assert!(!o.covered_at(va + (48 << 20)));
+        }
+        let (was_live, was_exposed) = unmap(id, va, len, |_, _| None);
+        assert!(was_live && was_exposed);
+        free_ids(&[id]);
+        let o = owners();
+        for off in [0u64, 16 << 20, 20 << 20, 32 << 20, 47 << 20] {
+            assert!(!o.covered_at(va + off), "offset {off:#x} still covered after unmap");
+        }
+    }
+
+    #[test]
+    fn added_proactively_covers_large_high_va_wrap_and_unmaps_cleanly() {
+        let va1 = 0x87_0000_0000u64;
+        let len1 = 16u64 << 20;
+        let va2 = 0x88_0000_0000u64;
+        let len2 = 192u64 << 20;
+        let id1 = added(va1, len1, 0x40_0000_0000).expect("16 MiB wrap");
+        let id2 = added(va2, len2, 0x50_0000_0000).expect("192 MiB wrap");
+
+        assert!(is_range_covered(va1, len1));
+        assert!(is_range_covered(va2, len2));
+        {
+            let o = owners();
+            assert!(o.covered_at(va1));
+            assert!(o.covered_at(va1 + len1 - (1 << PAGE_SHIFT)));
+            assert_eq!(o.named_at(va1), Some((id1, va1)));
+            assert!(o.covered_at(va2));
+            assert!(o.covered_at(va2 + (96 << 20)));
+            assert!(o.covered_at(va2 + len2 - (1 << PAGE_SHIFT)));
+            assert_eq!(o.named_at(va2 + (96 << 20)), Some((id2, va2)));
+        }
+
+        // Calling name_holding on a proactively covered huge wrap must not double-cover via huge_spans.
+        name_holding(va2, 48 << 20);
+
+        let (live1, exp1) = unmap(id1, va1, len1, |_, _| None);
+        let (live2, exp2) = unmap(id2, va2, len2, |_, _| None);
+        assert!(live1 && exp1);
+        assert!(live2 && exp2);
+        free_ids(&[id1, id2]);
+
+        let o = owners();
+        for addr in [
+            va1,
+            va1 + (8 << 20),
+            va1 + len1 - (1 << PAGE_SHIFT),
+            va2,
+            va2 + (16 << 20),
+            va2 + (96 << 20),
+            va2 + len2 - (1 << PAGE_SHIFT),
+        ] {
+            assert!(!is_page_covered(addr), "COVERED bit still set at {addr:#x}");
+            assert!(!o.covered_at(addr), "owners still covered at {addr:#x}");
+        }
     }
 }

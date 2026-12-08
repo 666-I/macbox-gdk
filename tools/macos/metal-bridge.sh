@@ -53,6 +53,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <errno.h>
 #include <math.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -2675,15 +2676,17 @@ static int fast_ir_mode(void)
 
 static uint64_t ir_compat_flags(void)
 {
+    const char *env = getenv("MACBOX_METAL_IR_FLAGS");
+    if (env && env[0]) return (uint64_t)strtoull(env, NULL, 0);
     int family = gpu_family;
     int fast = fast_ir_mode();
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
-    // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80, and 0x600.
+    // (below Apple 10), position invariance 16, sample NaN to zero 32,
+    // D3DMetal's 0x80, and 0x600.
     // Bit 0x100 is omitted on Apple 7/8/9 GPUs where it causes flat-colour panels
     // and zeroed deferred lighting/sky HDR outputs.
-    uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32;
+    uint64_t flags = 1 | 2 | 4 | 16 | 32 | 0x80 | 0x600;
+    if (family < 1010) flags |= 8;
     if (fast == 3) {
         // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
         // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
@@ -2694,21 +2697,41 @@ static uint64_t ir_compat_flags(void)
         // sample-NaN-to-zero (bit 32) so NaNs cannot hang compute loops.
         flags &= ~(uint64_t)1;
     } else if (fast >= 1) {
-        flags &= ~(uint64_t)(1 | 32);
+        flags &= ~(uint64_t)1;
     }
-    if (fast == 2) flags &= ~(uint64_t)(2 | 16);
+    if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 32);
     return flags;
+}
+
+// Programs whose bounds checks stay whatever the level drops (a caller asks for
+// it with bit 32 of a compute pipeline's kind), by a hash of their DXIL.
+static u64 dxil_hash(u64 dxil, u64 len)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)dxil;
+    u64 h = 14695981039346656037ull;
+    for (u64 i = 0; i < len && i < 4096; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h ^ (len * 1099511628211ull);
+}
+static u64 checked[256];
+static _Atomic int n_checked;
+static uint64_t ir_checked(u64 dxil, u64 len)
+{
+    int n = atomic_load(&n_checked);
+    if (!n) return 0;
+    u64 h = dxil_hash(dxil, len);
+    for (int i = 0; i < n; i++) if (checked[i] == h) return 1;
+    return 0;
 }
 
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler)
+static void configure(IRCompiler *compiler, uint64_t extra)
 {
     int family = gpu_family;
     int fast = fast_ir_mode();
     int yield = (fast == 0) && (family == 1009 || family == 1010);
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_compat_flags() | extra;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -2759,7 +2782,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
-    uint64_t flags = ir_compat_flags();
+    uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {
@@ -2841,7 +2864,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler);
+        configure(compiler, ir_checked(dxil, len));
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -3082,6 +3105,17 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
+    if (a->kind >> 32) {
+        static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&lock);
+        int n = atomic_load(&n_checked);
+        if (n < 256 && !ir_checked(a->dxil, a->len)) {
+            checked[n] = dxil_hash(a->dxil, a->len);
+            atomic_store(&n_checked, n + 1);
+        }
+        os_unfair_lock_unlock(&lock);
+        a->kind &= 0xffffffff;
+    }
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -3161,6 +3195,47 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+// A guest can reuse an RGB10A2 pipeline with an RG11B10 or RGBA8 RTV.
+// Metal encodes fragment outputs according to the pipeline's attachment format.
+static char rgb10_descriptor_key, rg11_pipeline_key, rgba8_pipeline_key;
+static id<MTLRenderPipelineState> pipeline_for_color_target(id<MTLRenderPipelineState> original, MTLPixelFormat format)
+{
+    id descriptor = objc_getAssociatedObject(original, &rgb10_descriptor_key);
+    if (!descriptor) return original;
+    const void *key = format == MTLPixelFormatRG11B10Float ? &rg11_pipeline_key : &rgba8_pipeline_key;
+    id cached = objc_getAssociatedObject(original, key);
+    if (cached) return cached;
+    @synchronized (original) {
+        cached = objc_getAssociatedObject(original, key);
+        if (!cached) {
+            NSError *error = nil;
+            id<MTLRenderPipelineState> variant;
+            if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class]) {
+                MTLRenderPipelineDescriptor *d = [descriptor copy];
+                d.colorAttachments[0].pixelFormat = format;
+                d.binaryArchives = nil;
+                variant = compile_with_retry("render color-format variant", &error, ^id(NSError **e) {
+                    return [device newRenderPipelineStateWithDescriptor:d error:e];
+                });
+            } else {
+                MTLMeshRenderPipelineDescriptor *d = [descriptor copy];
+                d.colorAttachments[0].pixelFormat = format;
+                d.binaryArchives = nil;
+                variant = compile_with_retry("mesh color-format variant", &error, ^id(NSError **e) {
+                    return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                });
+            }
+            if (!variant) {
+                fprintf(stderr, "macbox_metal: color pipeline variant (format %lu): %s\n", (unsigned long)format, error.localizedDescription.UTF8String ?: "unavailable");
+                return nil;
+            }
+            cached = variant;
+            objc_setAssociatedObject(original, key, cached, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return cached;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -3189,6 +3264,7 @@ static NTSTATUS make_graphics(void *p)
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
             NSError *error = nil;
+            id descriptor = nil;
             id<MTLRenderPipelineState> pipeline = nil;
             void (^targets)(MTLRenderPipelineColorAttachmentDescriptorArray *) = ^(MTLRenderPipelineColorAttachmentDescriptorArray *colors) {
                 for (int i = 0; i < 8; i++) {
@@ -3208,6 +3284,7 @@ static NTSTATUS make_graphics(void *p)
             };
             if (a->kind == 1) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                descriptor = d;
                 d.vertexFunction = first;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
@@ -3273,6 +3350,7 @@ static NTSTATUS make_graphics(void *p)
             } else if (a->kind == 2) {
                 three(json, "num_threads", a->threads);
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                descriptor = d;
                 d.meshFunction = first;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
@@ -3314,6 +3392,7 @@ static NTSTATUS make_graphics(void *p)
                     return 0;
                 }
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                descriptor = d;
                 d.objectFunction = first;
                 d.meshFunction = geometry;
                 d.fragmentFunction = fragment;
@@ -3363,6 +3442,12 @@ static NTSTATUS make_graphics(void *p)
             if (!pipeline) {
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
                 return 0;
+            }
+            if (fragment && a->colors[0] == MTLPixelFormatRGB10A2Unorm && a->samples <= 1 &&
+                !a->depth && !a->stencil) {
+                BOOL single = YES;
+                for (int i = 1; i < 8; ++i) if (a->colors[i]) single = NO;
+                if (single) objc_setAssociatedObject(pipeline, &rgb10_descriptor_key, descriptor, OBJC_ASSOCIATION_RETAIN);
             }
             a->handle = hand_out(pipeline);
             a->ok = 1;
@@ -4215,6 +4300,7 @@ static NTSTATUS submit(void *p)
         id<MTLRenderCommandEncoder> render = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
+        MTLPixelFormat packed_color_target = MTLPixelFormatInvalid;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         u64 cur_vp_n = 0, cur_vp[48] = {0}, cur_sc_n = 0, cur_sc[32] = {0};
@@ -5111,6 +5197,7 @@ static NTSTATUS submit(void *p)
                 }
                 END_COMPUTE
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                packed_color_target = MTLPixelFormatInvalid;
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
                 for (int i = 0; i < 8; i++) {
@@ -5119,6 +5206,12 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = pass.colorAttachments[i];
                     __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
                     d.texture = ct;
+                    if (i == 0 && !o[40] && !o[44] && ct.sampleCount == 1 &&
+                        (ct.pixelFormat == MTLPixelFormatRG11B10Float || ct.pixelFormat == MTLPixelFormatRGBA8Unorm)) {
+                        packed_color_target = ct.pixelFormat;
+                    } else {
+                        packed_color_target = MTLPixelFormatInvalid;
+                    }
                     d.level = c[1] & 0xffff;
                     // A 3D texture's slices are its depth planes.
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
@@ -5272,7 +5365,15 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) { fn_r_pipe(render, sel_r_pipe, OBJ(o[0])); cur_rpipe = o[0]; }
+                if (cur_rpipe != o[0]) {
+                    id<MTLRenderPipelineState> pipeline = OBJ(o[0]);
+                    if (packed_color_target != MTLPixelFormatInvalid) {
+                        pipeline = pipeline_for_color_target(pipeline, packed_color_target);
+                        if (!pipeline) { ok = 0; break; }
+                    }
+                    fn_r_pipe(render, sel_r_pipe, pipeline);
+                    cur_rpipe = o[0];
+                }
                 if (cur_rdstate != o[1]) { fn_r_dstate(render, sel_r_dstate, o[1] ? OBJ(o[1]) : default_depth); cur_rdstate = o[1]; }
                 break;
             case K_RASTER:

@@ -3,11 +3,58 @@
 //!
 //! Rosetta cannot resume a masked store after a partial page fault.
 //! The scanner identifies stores that need compatibility handling. It
-//! reads bytes, not decoded instructions, so a match inside another
-//! instruction's bytes is possible, though rare.
+//! matches bytes, then keeps a match only where decoding forward from the
+//! nearest function boundary in `.pdata` lands on it, so bytes inside
+//! another instruction (an immediate such as `mov eax, 0x397dc3c4`) are
+//! never patched.
 
 use gdk_pe::ImageInfo;
 use gdk_pe::layout::section_flags;
+
+/// Function starts and ends from `.pdata`, sorted: points where an
+/// instruction starts (or padding before one).
+fn function_bounds(info: &ImageInfo, bytes: &[u8]) -> Vec<u32> {
+    let Some((rva, size)) = info.exception_table else {
+        return Vec::new();
+    };
+    let Some(table) = info
+        .rva_to_file_offset(rva)
+        .and_then(|at| bytes.get(at as usize..)?.get(..size as usize))
+    else {
+        return Vec::new();
+    };
+    let word = |e: &[u8; 12], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+    let mut bounds: Vec<u32> = table
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .flat_map(|e| [word(e, 0), word(e, 4)])
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+}
+
+/// Whether an instruction starts at `rva`, decoding `code` (at `code_rva`)
+/// from the last bound in it before `rva`. With none, the match is kept.
+fn starts_instruction(code: &[u8], code_rva: u32, bounds: &[u32], rva: u32) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, Instruction};
+    let before = &bounds[..bounds.partition_point(|&b| b <= rva)];
+    let Some(&from) = before.last().filter(|&&b| b >= code_rva) else {
+        return true;
+    };
+    let mut decoder = Decoder::with_ip(
+        64,
+        &code[(from - code_rva) as usize..],
+        u64::from(from),
+        DecoderOptions::NONE,
+    );
+    let mut ins = Instruction::default();
+    while decoder.can_decode() && decoder.ip() < u64::from(rva) {
+        decoder.decode_out(&mut ins);
+    }
+    decoder.ip() == u64::from(rva)
+}
 
 /// One masked store found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +105,7 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
 /// Every masked store in the executable sections of `bytes` (the image
 /// file `info` was parsed from), by RVA.
 pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
+    let bounds = function_bounds(info, bytes);
     let mut found = Vec::new();
     for s in info
         .sections
@@ -68,7 +116,9 @@ pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
         let end = start.saturating_add(s.file_size as usize).min(bytes.len());
         let code = &bytes[start..end];
         for at in 0..code.len() {
-            if let Some((kind, wide)) = decode(code, at) {
+            if let Some((kind, wide)) = decode(code, at)
+                && starts_instruction(code, s.rva, &bounds, s.rva + at as u32)
+            {
                 found.push(MaskedStore {
                     rva: s.rva + at as u32,
                     kind,
@@ -144,6 +194,20 @@ mod tests {
         assert_eq!(decode(&[0xc4, 0xe2, 0x44, 0x8e, 0x30], 0), None);
         // Too short.
         assert_eq!(decode(&[0xc4, 0xe2, 0x45, 0x8e], 0), None);
+    }
+
+    #[test]
+    fn a_match_inside_an_immediate_is_not_an_instruction() {
+        // test bl, bl; mov eax, 0x397dc3c4; mov ecx, 0x11223344: bytes 3..
+        // read as `vextracti128 [rcx + disp32], ymm7, imm`.
+        let code = [
+            0x84, 0xdb, 0xb8, 0xc4, 0xc3, 0x7d, 0x39, 0xb9, 0x44, 0x33, 0x22, 0x11,
+        ];
+        assert!(decode(&code, 3).is_some());
+        assert!(!starts_instruction(&code, 0x1000, &[0x1000], 0x1003));
+        assert!(starts_instruction(&code, 0x1000, &[0x1000], 0x1002));
+        // No bound before it: kept, as before.
+        assert!(starts_instruction(&code, 0x1000, &[], 0x1003));
     }
 
     #[test]
