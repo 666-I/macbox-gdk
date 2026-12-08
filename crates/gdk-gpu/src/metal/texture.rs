@@ -161,8 +161,23 @@ unsafe impl Send for MetalTexture {}
 // SAFETY: as above.
 unsafe impl Sync for MetalTexture {}
 
+/// Reusable pool of writable depth-twin plane textures (`R16_UINT`/`R32_UINT`/`R8_UINT`)
+/// recycled when parent depth textures are dropped/evicted so recycled shadow-map
+/// addresses never allocate fresh `MTLTexture`s or commit residency mid-frame.
+static DEPTH_TWIN_POOL: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+const MAX_DEPTH_TWIN_POOL: usize = 64;
+
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        if let Some(Some(twin)) = self.twin.take() {
+            if let Ok(mut pool) = DEPTH_TWIN_POOL.lock() {
+                for plane in twin.planes {
+                    if pool.len() < MAX_DEPTH_TWIN_POOL && Arc::strong_count(&plane) == 1 {
+                        pool.push(plane);
+                    }
+                }
+            }
+        }
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
@@ -2201,7 +2216,25 @@ impl MetalTexture {
                 };
                 let m = super::metal()?;
                 let mut planes = Vec::with_capacity(formats.len());
+                let mut reused = 0usize;
                 for &fmt in formats {
+                    let pooled = DEPTH_TWIN_POOL.lock().ok().and_then(|mut pool| {
+                        let pos = pool.iter().position(|p| {
+                            p.kind == self.kind
+                                && p.format == fmt
+                                && p.width == self.width
+                                && p.height == self.height
+                                && p.depth_or_layers == self.depth_or_layers
+                                && p.mips == self.mips
+                                && p.usage == (1 | 2 | 0x10)
+                        })?;
+                        Some(pool.swap_remove(pos))
+                    });
+                    if let Some(plane) = pooled {
+                        reused += 1;
+                        planes.push(plane);
+                        continue;
+                    }
                     let made = m.texture(TextureArgs {
                         kind: self.kind,
                         format: fmt,
@@ -2255,17 +2288,20 @@ impl MetalTexture {
                         evicted: AtomicBool::new(false),
                     }));
                 }
-                tracing::info!(
-                    console = self.console_format,
-                    format = self.format,
-                    w = self.width,
-                    h = self.height,
-                    layers = self.depth_or_layers,
-                    mips = self.mips,
-                    is_u16,
-                    planes = planes.len(),
-                    "metal: created writable depth twin"
-                );
+                if reused < planes.len() {
+                    tracing::info!(
+                        console = self.console_format,
+                        format = self.format,
+                        w = self.width,
+                        h = self.height,
+                        layers = self.depth_or_layers,
+                        mips = self.mips,
+                        is_u16,
+                        planes = planes.len(),
+                        reused,
+                        "metal: created writable depth twin"
+                    );
+                }
                 Some(DepthTwin { planes, is_u16, newer: AtomicU8::new(DEPTH) })
             })
             .as_ref()

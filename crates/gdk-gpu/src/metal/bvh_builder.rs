@@ -472,6 +472,31 @@ pub(crate) fn decode_format16_vertices(
     out
 }
 
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x3FF);
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3FF) << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (frac << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
 fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     let t0 = std::time::Instant::now();
     if d.inputs.data == 0 {
@@ -505,10 +530,11 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
         let swap_corners = (g.tris.vertex_stride & 0x8000) != 0;
         let stride = (g.tris.vertex_stride & 0x7FFF).max(8);
 
-        // Decode quantized vertex format 16 or use standard R32G32B32_FLOAT (format 6).
-        let (vhandle, voff, vstride) = if g.tris.vertex_format == 6 {
-            let eff_stride = stride.max(12);
-            let vbytes = u64::from(g.tris.vertex_count).saturating_mul(eff_stride).max(12);
+        // Decode standard float3/float4 (6, 2), half4 (10), snorm16x4 (13), or quantized format 16.
+        let (vhandle, voff, vstride) = if g.tris.vertex_format == 6 || g.tris.vertex_format == 2 {
+            let min_stride = if g.tris.vertex_format == 2 { 16 } else { 12 };
+            let eff_stride = stride.max(min_stride);
+            let vbytes = u64::from(g.tris.vertex_count).saturating_mul(eff_stride).max(min_stride);
             if let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) {
                 (vplace.handle, vplace.offset, eff_stride)
             } else if is_readable(g.tris.vertex_buffer_va, vbytes as usize)
@@ -525,6 +551,44 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             } else {
                 continue;
             }
+        } else if g.tris.vertex_format == 10 || g.tris.vertex_format == 13 {
+            let vc = g.tris.vertex_count as usize;
+            let eff_stride = (stride as usize).max(8);
+            let vlen = vc.saturating_mul(eff_stride);
+            if !is_readable(g.tris.vertex_buffer_va, vlen) {
+                continue;
+            }
+            let vsrc = unsafe {
+                std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vlen)
+            };
+            let is_f16 = g.tris.vertex_format == 10;
+            let mut decoded = Vec::with_capacity(vc);
+            for vi in 0..vc {
+                let off = vi * eff_stride;
+                let mut xyz = [0.0f32; 3];
+                for k in 0..3 {
+                    let bits = u16::from_le_bytes([vsrc[off + k * 2], vsrc[off + k * 2 + 1]]);
+                    let f = if is_f16 {
+                        f16_bits_to_f32(bits)
+                    } else {
+                        ((bits as i16) as f32 / 32767.0).clamp(-1.0, 1.0)
+                    };
+                    xyz[k] = if f.is_finite() { f } else { 0.0 };
+                }
+                decoded.push(xyz);
+            }
+            let bytes = (decoded.len() * 12).max(16);
+            let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
+                continue;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    decoded.as_ptr().cast::<u8>(),
+                    sptr,
+                    decoded.len() * 12,
+                );
+            }
+            (sh, soff, 12)
         } else if g.tris.vertex_format == 16 && g.tris.vertex_buffer_va >= 32 {
             let vc = g.tris.vertex_count as usize;
             let vlen = vc.saturating_mul(stride as usize);
@@ -754,7 +818,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         // Evict stale BLASes unreferenced for >1,200 TLAS builds (~60s) when
         // the map grows past 1,536 entries so nearby buildings stay resident
         // on camera rotation while old streamed-out zones free VRAM promptly.
-        if map.len() > 1536 && tlas_gen > 1200 {
+        if map.len() > 3072 && tlas_gen > 1200 {
             let cutoff = tlas_gen - 1200;
             let mut evicted = Vec::new();
             map.retain(|_, e| {
