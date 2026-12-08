@@ -72,14 +72,24 @@ if [ "$MACBOX_GPU" = metal ]; then
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
-# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs
+# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs and enable
+# hardware RayQuery RT by default on M3+ (Apple9+) Macs with >16 GiB RAM
 # (explicit user environment variables always win via `d`).
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
     if [ "$HOST_RAM_BYTES" -le 17179869184 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
         d MACBOX_WINDOW_MAX 1280x720
         d MACBOX_METALFX_FG 0
+    else
+        case "$CPU_BRAND" in
+            *"Apple M"[3-9]*|*"Apple M"[1-9][0-9]*)
+                d MACBOX_METAL_HW_RT 1
+                d MACBOX_METAL_HW_RT_SHADERS 1
+                d MACBOX_METAL_HW_RT_ALL 1
+                ;;
+        esac
     fi
 fi
 
