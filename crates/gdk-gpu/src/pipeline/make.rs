@@ -376,9 +376,10 @@ fn prewarm_all() -> bool {
 /// or whenever `MACBOX_PREWARM_ALL=1` is set.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
+    let prewarm_compute = crate::metal::on() && p.graphics.is_none() && p.shaders.len() == 1;
     if p.made.get().is_none()
         && !p.shaders.is_empty()
-        && (prewarm_all() || super::library::wanted_early(&p.key))
+        && (prewarm_all() || prewarm_compute || super::library::wanted_early(&p.key))
     {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);

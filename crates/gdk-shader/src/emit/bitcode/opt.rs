@@ -465,19 +465,63 @@ impl Module {
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
                         Some(0),
-                    ) => Some(a),
-                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
-                    (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
-                    (Bin::Mul, Some(1), _) => Some(b),
-                    (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
-                    (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(m)) if m == all => Some(a),
-                    (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::Or, _, Some(m)) if m == all => Some(b),
-                    (Bin::Or, Some(m), _) if m == all => Some(a),
-                    (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    ) => return Some(a),
+                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return Some(b),
+                    (Bin::Shl | Bin::LShr | Bin::AShr, Some(0), _) => return Some(a),
+                    (Bin::Mul | Bin::UDiv, _, Some(1)) => return Some(a),
+                    (Bin::Mul, Some(1), _) => return Some(b),
+                    (Bin::Mul | Bin::And, _, Some(0)) => return Some(b),
+                    (Bin::Mul | Bin::And, Some(0), _) => return Some(a),
+                    (Bin::And, _, Some(m)) if m == all => return Some(a),
+                    (Bin::And, Some(m), _) if m == all => return Some(b),
+                    (Bin::Or, _, Some(m)) if m == all => return Some(b),
+                    (Bin::Or, Some(m), _) if m == all => return Some(a),
+                    (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
+                    _ => {}
                 }
+                // Reassociate `(x op k1) op k2` -> `x op (k1 op k2)` for associative integer ops.
+                if let Some(y) = kb
+                    && matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && let V::Inst(inner) = a
+                    && let Op::Bin(op2, x, c) = self.insts[inner as usize].op
+                    && op2 == op
+                    && let Some((_, k1)) = self.int_k(c)
+                {
+                    let combined = match op {
+                        Bin::Add => k1.wrapping_add(y),
+                        Bin::Mul => k1.wrapping_mul(y),
+                        Bin::And => k1 & y,
+                        Bin::Or => k1 | y,
+                        Bin::Xor => k1 ^ y,
+                        _ => unreachable!(),
+                    };
+                    let kc = self.k(ty, bits, combined);
+                    self.insts[i as usize].op = Op::Bin(op, x, kc);
+                    *changed = true;
+                    return self.simplify(i, changed);
+                }
+                // Collapse chained shifts `(x sh k1) sh k2` -> `x sh (k1 + k2)` when in range.
+                if let Some(y) = kb
+                    && matches!(op, Bin::Shl | Bin::LShr | Bin::AShr)
+                    && y < u64::from(bits)
+                    && let V::Inst(inner) = a
+                    && let Op::Bin(op2, x, c) = self.insts[inner as usize].op
+                    && op2 == op
+                    && let Some((_, k1)) = self.int_k(c)
+                    && k1 < u64::from(bits)
+                {
+                    let total = k1 + y;
+                    if total < u64::from(bits) {
+                        let kt = self.k(ty, bits, total);
+                        self.insts[i as usize].op = Op::Bin(op, x, kt);
+                        *changed = true;
+                        return None;
+                    } else if matches!(op, Bin::Shl | Bin::LShr) {
+                        return Some(self.k(ty, bits, 0));
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -537,13 +581,23 @@ impl Module {
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                // `select (c ^ 1), t, f` -> `select c, f, t` (eliminates the xor and
+                // exposes nested selects on `c`).
+                let mut inner = false;
+                if let V::Inst(cx) = c
+                    && let Op::Bin(Bin::Xor, c0, k) = self.insts[cx as usize].op
+                    && self.int_k(k).is_some_and(|(b, v)| b == 1 && v == 1)
+                {
+                    c = c0;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -758,22 +812,32 @@ impl Module {
             if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
                 continue;
             }
-            // Hoist from every loop block guaranteed to execute on every
-            // iteration (dominates all back-edge sources, in dominator order).
-            let must_exec: Vec<usize> = tree
+            // Hoist from every loop block in dominator order: `must_exec` blocks
+            // may hoist any `Effect::Pure` op, while conditionally-executed blocks
+            // inside the loop may safely speculate non-trapping pure ops (all
+            // `Effect::Pure` ops except integer div/rem and calls).
+            let loop_blocks: Vec<(usize, bool)> = tree
                 .order
                 .iter()
                 .copied()
-                .filter(|&b| in_loop[b] && back.iter().all(|&u| dominates(b, u)))
+                .filter(|&b| in_loop[b])
+                .map(|b| (b, back.iter().all(|&u| dominates(b, u))))
                 .collect();
             let mut again = true;
             while again {
                 again = false;
-                for &b in &must_exec {
+                for &(b, guaranteed) in &loop_blocks {
                     let mut keep = Vec::with_capacity(self.blocks[b].body.len());
                     let body = std::mem::take(&mut self.blocks[b].body);
                     for i in body {
-                        if self.class(&effects, i) == Effect::Pure {
+                        let safe_to_hoist = self.class(&effects, i) == Effect::Pure
+                            && (guaranteed
+                                || !matches!(
+                                    self.insts[i as usize].op,
+                                    Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..)
+                                        | Op::Call(..)
+                                ));
+                        if safe_to_hoist {
                             let mut invariant = true;
                             for_each_operand(&self.insts[i as usize].op, |v| {
                                 if let V::Inst(op) = v {
@@ -817,7 +881,14 @@ impl Module {
                 Key::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
+            Op::Cmp(p, a, b) => {
+                let (a, b) = if matches!(*p, pred::EQ | pred::NE) && b < a {
+                    (*b, *a)
+                } else {
+                    (*a, *b)
+                };
+                Key::Cmp(*p, a, b)
+            }
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
             Op::Call(f, args) => Key::Call(*f, args.clone()),
