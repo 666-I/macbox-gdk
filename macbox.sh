@@ -196,7 +196,7 @@ apply_preset() {
             ENV_RT_COMPRESS="0"
             ENV_MAX_TEX_DIM="256"
             ENV_FG="1"
-            ENV_PAIRED_WAVES="0"
+            ENV_PAIRED_WAVES="1"
             ;;
         quality)
             CONSOLE="series-x"
@@ -205,7 +205,7 @@ apply_preset() {
             ENV_RT_COMPRESS="0"
             ENV_MAX_TEX_DIM="0"
             ENV_FG="1"
-            ENV_PAIRED_WAVES="0"
+            ENV_PAIRED_WAVES="1"
             ;;
         bench)
             CONSOLE="series-s"
