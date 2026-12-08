@@ -536,7 +536,12 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
             let vsrc = unsafe {
                 std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vlen)
             };
-            let decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
+            let mut decoded = decode_format16_vertices(&hdr, vsrc, vc, stride as usize);
+            for v in &mut decoded {
+                if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                    *v = [0.0; 3];
+                }
+            }
             let bytes = (decoded.len() * 12).max(16);
             let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                 continue;

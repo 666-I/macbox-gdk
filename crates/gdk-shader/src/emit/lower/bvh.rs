@@ -406,6 +406,15 @@ impl Lower<'_> {
                     far = self.binary(36, x, far);
                 }
                 let hit = self.s.m.cmp(c, pred::OLE, near, far);
+                // Ordered box-validity check (`min <= max` per axis): rejects
+                // NaN/degenerate/empty BVH4 child slots that IEEE FMax/FMin
+                // would otherwise drop and misreport as `hit = (0 <= extent)`.
+                let vx = self.s.m.cmp(c, pred::OLE, b[0], b[3]);
+                let vy = self.s.m.cmp(c, pred::OLE, b[1], b[4]);
+                let vz = self.s.m.cmp(c, pred::OLE, b[2], b[5]);
+                let vxy = self.s.m.bin(c, Bin::And, vx, vy);
+                let valid = self.s.m.bin(c, Bin::And, vxy, vz);
+                let hit = self.s.m.bin(c, Bin::And, hit, valid);
                 child[i] = self.s.m.select(c, hit, w[i], none);
                 key[i] = near;
             }
