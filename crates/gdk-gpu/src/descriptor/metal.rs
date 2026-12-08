@@ -27,7 +27,7 @@
 //! none. Without them shaders indexing the heap read past its end (wild
 //! descriptors) and found no buffer view at computed indices.
 
-use std::collections::HashMap;
+use crate::fx::{CachePadded, FxHashMap as HashMap, FxHashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -207,8 +207,8 @@ struct ResolvedCachedView {
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
 }
 
-static VIEW_CACHE: [RwLock<Vec<Option<CachedMetalView>>>; VIEW_CACHE_SHARDS] =
-    [const { RwLock::new(Vec::new()) }; VIEW_CACHE_SHARDS];
+static VIEW_CACHE: [CachePadded<RwLock<Vec<Option<CachedMetalView>>>>; VIEW_CACHE_SHARDS] =
+    [const { CachePadded::new(RwLock::new(Vec::new())) }; VIEW_CACHE_SHARDS];
 
 /// Sharded cache of resolved inline `View::Placed` texture views keyed by full
 /// 64-bit record `key = (generation << 32) | i` (`shape_id + address`).
@@ -222,7 +222,7 @@ struct PlacedTexShard {
 
 impl PlacedTexShard {
     fn new() -> Self {
-        Self { entries: HashMap::new(), prune_above: PLACED_TEX_CACHE_CAP }
+        Self { entries: HashMap::default(), prune_above: PLACED_TEX_CACHE_CAP }
     }
 
     fn trim(&mut self, amortize: bool) {
@@ -249,8 +249,8 @@ impl PlacedTexShard {
     }
 }
 
-static PLACED_TEX_CACHE: [RwLock<Option<PlacedTexShard>>; VIEW_CACHE_SHARDS] =
-    [const { RwLock::new(None) }; VIEW_CACHE_SHARDS];
+static PLACED_TEX_CACHE: [CachePadded<RwLock<Option<PlacedTexShard>>>; VIEW_CACHE_SHARDS] =
+    [const { CachePadded::new(RwLock::new(None)) }; VIEW_CACHE_SHARDS];
 
 static PLACED_SWEEPS: AtomicU64 = AtomicU64::new(0);
 static PLACED_SWEEP_NS: AtomicU64 = AtomicU64::new(0);
@@ -433,7 +433,7 @@ pub(crate) struct MetalHeap {
     chunk_seen: Box<[[AtomicU64; 8]]>,
     /// Per-slot stripe locks guarding `entries`/`addresses`/`strides`/`keys`
     /// and the currently-bound CPU-fed texture per slot (for `live_slots`).
-    slot_locks: Box<[Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>]>,
+    slot_locks: Box<[CachePadded<Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>>]>,
     /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
     tex_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
@@ -522,18 +522,18 @@ impl MetalHeap {
             slot_nulls,
             slot_tex_root: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             chunk_seen,
-            slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
+            slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
             memory: None,
             strides: None,
-            depth_slots: RwLock::new(HashMap::new()),
+            depth_slots: RwLock::new(HashMap::default()),
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            texback_slots: RwLock::new(HashMap::new()),
+            texback_slots: RwLock::new(HashMap::default()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            typed_slots: RwLock::new(HashMap::new()),
+            typed_slots: RwLock::new(HashMap::default()),
             typed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
@@ -566,7 +566,7 @@ impl MetalHeap {
         let heap = Arc::new(heap);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(HashMap::default)
             .insert(Arc::as_ptr(&heap) as usize, Arc::downgrade(&heap));
         Some(heap)
     }
@@ -770,27 +770,42 @@ impl MetalHeap {
     }
 
     fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
-        let mut changed = Vec::with_capacity(256);
+        let mut changed = Vec::new();
         let mut scanned = 0u64;
-        let step_u = step as usize;
+        let key_diff = |slot_key: &AtomicU64, handle: u64| {
+            // SAFETY: caller verified the region containing `[first, end)` is mapped,
+            // and every descriptor slot is at least 16 bytes (tag at +0, [i, gen] at +4..+12).
+            let raw = unsafe { (handle as *const u128).read_unaligned() };
+            let expected = if (raw as u32) == VIEW_TAG { (raw >> 32) as u64 } else { 0 };
+            slot_key.load(Ordering::Relaxed) ^ expected
+        };
         for &(first, last) in ranges {
             let end = last.min(self.count);
             if first >= end {
                 continue;
             }
-            let keys = &self.keys[first as usize..end as usize];
-            scanned += keys.len() as u64;
-            let mut ptr = (start + u64::from(first) * step) as *const u8;
-            for (off, slot_key) in keys.iter().enumerate() {
-                // SAFETY: caller verified the region containing `[first, end)` is mapped,
-                // and every descriptor slot is at least 16 bytes (tag at +0, [i, gen] at +4..+12).
-                let raw = unsafe { ptr.cast::<u128>().read_unaligned() };
-                let expected = if (raw as u32) == VIEW_TAG { (raw >> 32) as u64 } else { 0 };
-                if slot_key.load(Ordering::Relaxed) != expected {
-                    changed.push((first + off as u32, ptr as u64));
+            let range = &self.keys[first as usize..end as usize];
+            scanned += range.len() as u64;
+            let mut index = first;
+            let mut handle = start + u64::from(first) * step;
+            let (blocks, tail) = range.as_chunks::<4>();
+            for block in blocks {
+                let diffs: [u64; 4] = std::array::from_fn(|lane| key_diff(&block[lane], handle + lane as u64 * step));
+                if (diffs[0] | diffs[1] | diffs[2] | diffs[3]) != 0 {
+                    for (lane, diff) in diffs.into_iter().enumerate() {
+                        if diff != 0 {
+                            changed.push((index + lane as u32, handle + lane as u64 * step));
+                        }
+                    }
                 }
-                // SAFETY: advancing across slots in `[first, end)`.
-                ptr = unsafe { ptr.add(step_u) };
+                index += 4;
+                handle += 4 * step;
+            }
+            for (lane, slot_key) in tail.iter().enumerate() {
+                let at = handle + lane as u64 * step;
+                if key_diff(slot_key, at) != 0 {
+                    changed.push((index + lane as u32, at));
+                }
             }
         }
         (changed, scanned)
@@ -1563,7 +1578,7 @@ impl MetalHeap {
         }
         let me = self as *const MetalHeap as usize;
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        *slots.get_or_insert_with(HashMap::new).entry((me, index)).or_default() += 1;
+        *slots.get_or_insert_with(HashMap::default).entry((me, index)).or_default() += 1;
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
         LATE.lock().unwrap_or_else(|e| e.into_inner()).push((me, index, entry, old.cloned()));
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
@@ -1644,7 +1659,7 @@ impl MetalHeap {
         let me = self as *const MetalHeap as usize;
         {
             let mut uses = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
-            uses.get_or_insert_with(HashMap::new).entry(wrap_id).or_default().insert((me, chunk));
+            uses.get_or_insert_with(HashMap::default).entry(wrap_id).or_default().insert((me, chunk));
         }
         self.chunk_mark_wrap(chunk, wrap_id);
     }
@@ -1668,7 +1683,7 @@ impl MetalHeap {
             }
             {
                 let mut uses = USES[shard].lock().unwrap_or_else(|e| e.into_inner());
-                let map = uses.get_or_insert_with(HashMap::new);
+                let map = uses.get_or_insert_with(HashMap::default);
                 let mut prev = (0u64, u32::MAX);
                 for &(wrap_id, chunk) in &items[i..j] {
                     if (wrap_id, chunk) == prev {
@@ -1705,8 +1720,9 @@ static LIVE: Mutex<Option<HashMap<usize, Weak<MetalHeap>>>> = Mutex::new(None);
 /// contain slots made from that wrap (`forget_uses` scans each chunk's
 /// `slot_wraps` under `BUILDING.write`).
 const USE_SHARDS: usize = 64;
-type UseMap = HashMap<u64, std::collections::HashSet<(usize, u32)>>;
-static USES: [Mutex<Option<UseMap>>; USE_SHARDS] = [const { Mutex::new(None) }; USE_SHARDS];
+type UseMap = HashMap<u64, FxHashSet<(usize, u32)>>;
+static USES: [CachePadded<Mutex<Option<UseMap>>>; USE_SHARDS] =
+    [const { CachePadded::new(Mutex::new(None)) }; USE_SHARDS];
 
 #[inline]
 fn use_shard(wrap_id: u64) -> &'static Mutex<Option<UseMap>> {
@@ -1918,7 +1934,7 @@ static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 fn note_missed_slot(page: u64, heap: usize, slot: u32) {
     let mut map = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = map.get_or_insert_with(HashMap::new).entry(page).or_default();
+    let list = map.get_or_insert_with(HashMap::default).entry(page).or_default();
     if !list.contains(&(heap, slot)) {
         list.push((heap, slot));
         MISSED_WAITS_COUNT.fetch_add(1, Ordering::Release);
@@ -1959,7 +1975,7 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
-    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::default();
     for (heap, slot) in woken {
         by_heap.entry(heap).or_default().push(slot);
     }
@@ -2203,7 +2219,7 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
         }
     }
     let mut made = MADE_NULLS.lock().unwrap_or_else(|e| e.into_inner());
-    let made = made.get_or_insert_with(HashMap::new);
+    let made = made.get_or_insert_with(HashMap::default);
     if let Some(&id) = made.get(&(kind, format)) {
         if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
             cell.store(id, Ordering::Release);
@@ -2693,7 +2709,7 @@ fn shadow_typed_view(
     });
     let existing = {
         let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
+        let entry = guard.get_or_insert_with(HashMap::default).entry(wrap_id).or_default();
         if let Some(existing) = entry.get(&key) {
             existing.last_used.store(frame, Ordering::Relaxed);
             Some(Arc::clone(existing))
@@ -2851,7 +2867,7 @@ fn typed_view(
         return Ok(id);
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
-    let by_wrap = typed.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default();
+    let by_wrap = typed.get_or_insert_with(HashMap::default).entry(place.wrap_id).or_default();
     if let Some(tv) = by_wrap.get(&key) {
         tv.last_used.store(frame, Ordering::Relaxed);
         let id = tv.resource_id;
@@ -3039,7 +3055,7 @@ fn sampler_entry(words: [u32; 13]) -> Entry {
         return Entry { gpu: id, view: 0, metadata: u64::from(words[4]) };
     }
     let mut map = SAMPLERS.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(HashMap::default);
     let id = match map.get(&words) {
         Some(&(_, id)) => id,
         None => {
@@ -3102,7 +3118,7 @@ pub(crate) fn static_sampler_table(samplers: &[gdk_shader::emit::root::RootSampl
     static TABLES: Mutex<Option<Tables>> = Mutex::new(None);
     const BLOCK: usize = 1 << 20;
     let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    let t = tables.get_or_insert_with(|| Tables { made: HashMap::new(), blocks: Vec::new(), used: BLOCK });
+    let t = tables.get_or_insert_with(|| Tables { made: HashMap::default(), blocks: Vec::new(), used: BLOCK });
     if let Some(&gpu) = t.made.get(&words) {
         return Some(gpu);
     }

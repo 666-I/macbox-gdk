@@ -19,6 +19,8 @@
 // mac: `MACBOX_AB`, one switch flipped while running; plain std,
 // so its tests run everywhere.
 mod ab;
+#[cfg(windows)]
+mod fx;
 
 /// Intercepts standard `XboxBvhBuilder.dll` C++ exports for Metal hardware RT
 /// (`MACBOX_METAL_HW_RT=1`). Returns `None` when disabled or unrecognized.
@@ -227,7 +229,7 @@ pub mod heap_reports {
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use copystat::CountingAlloc;
+pub use copystat::{Counting, CountingAlloc};
 #[cfg(windows)]
 pub use alias::{
     alias_region, committed as alias_committed, enabled as alias_buffers, unalias_region,

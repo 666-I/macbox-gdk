@@ -33,6 +33,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(crate) depth_format: DXGI_FORMAT,
     pub(crate) samples: DXGI_SAMPLE_DESC,
+    described: std::sync::OnceLock<String>,
 }
 
 impl Default for GraphicsState {
@@ -87,6 +88,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: std::sync::OnceLock::new(),
         }
     }
 }
@@ -236,6 +238,11 @@ impl GraphicsState {
                 _ => {}
             }
         }
+    }
+
+    /// Cached form of [`Self::describe`] for immutable `GraphicsState` instances.
+    pub(crate) fn describe_cached(&self) -> &str {
+        self.described.get_or_init(|| self.describe()).as_str()
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in

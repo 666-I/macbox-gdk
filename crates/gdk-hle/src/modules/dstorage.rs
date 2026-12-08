@@ -347,6 +347,16 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller staged requests that may bypass a blocked minimum-virtual-time
+/// winner before pausing bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -356,6 +366,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Workers waiting for work, and threads waiting for a read to finish
     /// (a full queue, a closing one): who a wake has to reach.
     idle: usize,
@@ -470,6 +482,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    blocked: None,
                     idle: 0,
                     finish_waiters: 0,
                     clock: [0; 3],
@@ -624,10 +637,42 @@ impl Lanes {
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.refused += 1;
+            let room = self.staging.saturating_sub(self.staged);
+            let bypasses = match self.blocked {
+                Some(b) if b.lane == id && b.seq == seq => b.bypasses,
+                _ => 0,
+            };
+            if bypasses < MAX_HOL_BYPASS
+                && let Some((bid, bseq, bstaging)) = self.fitting(room)
+            {
+                self.blocked = Some(BlockedWinner {
+                    lane: id,
+                    seq,
+                    bypasses: bypasses + 1,
+                });
+                return self.begin(bid, bseq, bstaging);
+            }
             let (id, seq) = self.unstaged()?;
             return self.begin(id, seq, 0);
         }
+        self.blocked = None;
         self.begin(id, seq, staging)
+    }
+
+    /// The most deserving read whose staging requirement fits in `room` bytes.
+    fn fitting(&self, room: u64) -> Option<(u64, u64, u64)> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (&seq, r) = l
+                    .reads
+                    .iter()
+                    .take(UNSTAGED_SCAN)
+                    .find(|(_, r)| staging_bytes(r) <= room)?;
+                Some(((self.clock[l.class], l.clock, seq), id, seq, staging_bytes(r)))
+            })
+            .min_by_key(|&(k, _, _, _)| k)
+            .map(|(_, id, seq, s)| (id, seq, s))
     }
 
     /// The most deserving read that needs no staging: by class time, lane

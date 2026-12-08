@@ -354,26 +354,67 @@ impl State {
     }
 
     /// Fixed-function state, straight onto the host list (and kept for the
-    /// list's next segment).
+    /// list's next segment). Deduplicated to skip redundant host calls and copies.
     pub(crate) fn viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        self.fixed.viewports = Some(viewports.to_vec());
+        if let Some(prev) = self.fixed.viewports.as_ref()
+            && prev.len() == viewports.len()
+            && prev.iter().zip(viewports).all(|(a, b)| {
+                a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
+                    && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
+                    && a.Width.to_bits() == b.Width.to_bits()
+                    && a.Height.to_bits() == b.Height.to_bits()
+                    && a.MinDepth.to_bits() == b.MinDepth.to_bits()
+                    && a.MaxDepth.to_bits() == b.MaxDepth.to_bits()
+            })
+        {
+            return;
+        }
+        match self.fixed.viewports.as_mut() {
+            Some(v) => {
+                v.clear();
+                v.extend_from_slice(viewports);
+            }
+            None => self.fixed.viewports = Some(viewports.to_vec()),
+        }
         // SAFETY: an open list.
         unsafe { list.list.RSSetViewports(viewports) };
     }
 
     pub(crate) fn scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        self.fixed.scissors = Some(rects.to_vec());
+        if self.fixed.scissors.as_deref() == Some(rects) {
+            return;
+        }
+        match self.fixed.scissors.as_mut() {
+            Some(v) => {
+                v.clear();
+                v.extend_from_slice(rects);
+            }
+            None => self.fixed.scissors = Some(rects.to_vec()),
+        }
         // SAFETY: an open list.
         unsafe { list.list.RSSetScissorRects(rects) };
     }
 
     pub(crate) fn blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.fixed.blend_factor = Some(factor.copied());
+        let next = factor.copied();
+        if let Some(prev) = self.fixed.blend_factor
+            && match (prev, next) {
+                (Some(a), Some(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return;
+        }
+        self.fixed.blend_factor = Some(next);
         // SAFETY: an open list.
         unsafe { list.list.OMSetBlendFactor(factor) };
     }
 
     pub(crate) fn stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.fixed.stencil_ref == Some(reference) {
+            return;
+        }
         self.fixed.stencil_ref = Some(reference);
         // SAFETY: an open list.
         unsafe { list.list.OMSetStencilRef(reference) };

@@ -1422,6 +1422,17 @@ impl Recording {
             if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
                 let res = std::mem::take(&mut self.wave.pending_barrier_res);
                 self.emit_barrier_with_res(flags, &res);
+                // Remove synchronized handles from the active wave so later
+                // dispatches do not repeatedly re-barrier the same writes.
+                if emit_scope & 1 != 0 && !self.wave.unk_buf_w {
+                    self.wave.buf_write_handles.retain(|&(h, _)| !res.iter().any(|&(rh, _)| rh == h));
+                    if self.wave.buf_write_handles.is_empty() && !self.wave.buf_write_handles_overflow {
+                        self.wave.buf_writes.clear();
+                    }
+                }
+                if emit_scope & 2 != 0 && !self.wave.unk_tex_w {
+                    self.wave.tex_writes.retain(|&th| !res.iter().any(|&(rh, _)| rh == th));
+                }
                 self.wave.pending_barrier_scope &= !emit_scope;
                 self.wave.deferred_barrier_seen &= !emit_scope;
                 if self.wave.pending_barrier_scope == 0 {
@@ -3471,6 +3482,66 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
             }
+            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+                let mut ok = true;
+                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
+                    if h == 0 {
+                        return false;
+                    }
+                    if !res_handles.iter().any(|&(eh, _)| eh == h) {
+                        if res_handles.len() >= 8 {
+                            return false;
+                        }
+                        res_handles.push((h, fix));
+                    }
+                    true
+                };
+                for &res in &touched {
+                    if let Some(t) = crate::metal::texture::texture(res) {
+                        if !push_handle(t.handle, None) {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(tw) = t.depth_twin() {
+                            for p in &tw.planes {
+                                if !push_handle(p.handle, None) {
+                                    ok = false;
+                                    break;
+                                }
+                                r.current.keep.push(p.clone());
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        r.current.keep.push(t);
+                    } else if let Some((ptr, bytes)) = crate::resource::buffer_bytes(res) {
+                        let va = ptr as u64;
+                        let len = bytes as u64;
+                        if len == 0 {
+                            continue;
+                        }
+                        if let Some(pl) = r.translate_cached(va, len)
+                            && pl.left as u64 >= len
+                        {
+                            if !push_handle(pl.handle, Some((va, len))) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    res_handles.clear();
+                }
+            }
             if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if all_textures { 2u8 } else if all_buffers { 1u8 } else { 3u8 };
@@ -3478,10 +3549,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     if !needs_render_barrier {
                         r.wave.pending_barrier_flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
                     }
+                    r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
                 r.flush_compute_wave();
-                r.emit_barrier_with_res(flags, &[]);
+                r.emit_barrier_with_res(flags, &res_handles);
             }
         }
         if !syncs.is_empty() {

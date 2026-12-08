@@ -66,7 +66,7 @@ impl Pending {
         let key = key(&shaders, graphics.as_deref());
         #[cfg(feature = "diagnostics")]
         log("created", &key, || {
-            let state = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+            let state = graphics.as_ref().map(|g| g.describe_cached()).unwrap_or_default();
             format!("{shaders:?}\t{state}")
         });
         let skipped_shader = super::skipped_shader(&shaders, skip_hashes).map(str::to_owned);
@@ -152,7 +152,7 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
         key.update(s.stage.as_bytes());
         key.update(s.hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(graphics.map(|g| g.describe_cached()).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 

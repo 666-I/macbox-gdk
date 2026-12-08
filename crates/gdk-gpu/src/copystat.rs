@@ -479,6 +479,9 @@ pub(crate) fn log(frames: f64) {
 
 /// A global allocator that counts the bytes Rust code holds (the
 /// statistics' "our heap"; the binary installs it in diagnostics builds).
+pub struct Counting<A = std::alloc::System>(pub A);
+
+/// Backwards-compatible alias wrapping `std::alloc::System`.
 pub struct CountingAlloc;
 
 /// Bytes [`CountingAlloc`] has handed out and not taken back.
@@ -713,12 +716,12 @@ mod bench {
     }
 }
 
-// SAFETY: every call goes to the system allocator unchanged; only counted.
-unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+// SAFETY: every call goes to the inner allocator unchanged; only counted.
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: the caller's layout, passed on.
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        let p = unsafe { self.0.alloc(layout) };
         if !p.is_null() {
             if let Some(started) = started {
                 big(
@@ -738,7 +741,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: as above.
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let p = unsafe { self.0.alloc_zeroed(layout) };
         if !p.is_null() {
             if let Some(started) = started {
                 big(
@@ -759,7 +762,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
         HEAP_BYTES.fetch_sub(layout.size() as u64, Relaxed);
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: a block this allocator handed out with this layout.
-        unsafe { std::alloc::System.dealloc(p, layout) }
+        unsafe { self.0.dealloc(p, layout) }
         if let Some(started) = started {
             big(
                 [C::BigFreed, C::BigFreedBytes, C::BigFreedNs],
@@ -772,7 +775,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         let started = (layout.size().max(size) >= BIG).then(std::time::Instant::now);
         // SAFETY: as above.
-        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        let q = unsafe { self.0.realloc(p, layout, size) };
         if !q.is_null() {
             if let Some(started) = started {
                 big(
@@ -788,6 +791,29 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
             }
         }
         q
+    }
+}
+
+// SAFETY: delegates to `Counting(std::alloc::System)`.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: forwarded to `Counting`.
+        unsafe { Counting(std::alloc::System).alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: forwarded to `Counting`.
+        unsafe { Counting(std::alloc::System).alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: forwarded to `Counting`.
+        unsafe { Counting(std::alloc::System).dealloc(p, layout) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // SAFETY: forwarded to `Counting`.
+        unsafe { Counting(std::alloc::System).realloc(p, layout, size) }
     }
 }
 

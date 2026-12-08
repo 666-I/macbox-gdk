@@ -138,10 +138,16 @@ enum Console {
     SeriesS,
 }
 
+/// Per-thread heap global allocator so shader translation, descriptor sync, and
+/// command recording threads do not contend on the system/Wine heap lock.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Diagnostics: the heap bytes Rust code holds, for the statistics.
 #[cfg(all(windows, feature = "diagnostics"))]
 #[global_allocator]
-static ALLOC: gdk_gpu::CountingAlloc = gdk_gpu::CountingAlloc;
+static ALLOC: gdk_gpu::Counting<mimalloc::MiMalloc> = gdk_gpu::Counting(mimalloc::MiMalloc);
 
 fn main() -> Result<()> {
     gdk_core::logging::init("info");

@@ -43,6 +43,8 @@ tempfile = "3.27.0"
 rayon = "1.12"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Per-thread heap global allocator (MIT; Microsoft's mimalloc, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

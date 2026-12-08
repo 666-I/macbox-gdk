@@ -142,7 +142,7 @@ static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
-static const int ARCHIVE_MAX_SHARDS = 31;
+static const int ARCHIVE_MAX_SHARDS = 63;
 
 static NSString *archive_shard_path(int kind, int idx)
 {
@@ -2650,6 +2650,8 @@ static int fast_ir_mode(void)
         const char *v = getenv("MACBOX_METAL_FAST_IR");
         if (v && (!strcmp(v, "nan") || !strcmp(v, "safe"))) {
             mode = 3;
+        } else if (v && !strcmp(v, "nobounds")) {
+            mode = 4;
         } else {
             mode = (v && v[0]) ? atoi(v) : 3;
         }
@@ -2663,21 +2665,24 @@ static uint64_t ir_compat_flags(void)
     int fast = fast_ir_mode();
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
-    // Bit 0x100 is omitted on Apple 8/9 GPUs where it causes flat-colour panels
+    // Apple 10), D3DMetal's 0x80, and 0x600.
+    // Bit 0x100 is omitted on Apple 7/8/9 GPUs where it causes flat-colour panels
     // and zeroed deferred lighting/sky HDR outputs.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32;
-    if (family < 1008) flags |= 0x100;
     if (fast == 3) {
         // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
         // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
         // so out-of-bounds tile/edge reads never inject garbage/Inf into HDR
         // bloom or DOF tile classification.
+    } else if (fast == 4) {
+        // `nobounds`: drop per-load bounds checks (bit 1) while keeping
+        // sample-NaN-to-zero (bit 32) so NaNs cannot hang compute loops.
+        flags &= ~(uint64_t)1;
     } else if (fast >= 1) {
         flags &= ~(uint64_t)(1 | 32);
     }
-    if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    if (fast == 2) flags &= ~(uint64_t)(2 | 16);
     return flags;
 }
 
@@ -3239,9 +3244,12 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithDescriptor:d error:e];
                     });
-                    // Depth-only render pipelines (fragment == nil) trigger Apple gpuarchiver
-                    // serialization failures ("expecting 'fragment' stage") and compile fast.
-                    if (pipeline && fragment) {
+                    // Depth-only / zero-color render pipelines (fragment == nil or no color
+                    // targets) trigger Apple gpuarchiver serialization failures ("expecting
+                    // 'fragment' stage") and poison the shard; they compile fast on demand.
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
@@ -3275,7 +3283,9 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    if (pipeline && fragment) {
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", wp, e.localizedDescription.UTF8String);
@@ -3310,7 +3320,9 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("geom", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    if (pipeline && fragment) {
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "geom pipeline registration", wp, e.localizedDescription.UTF8String);
@@ -3480,12 +3492,18 @@ static const char *CLAMP_SOURCE =
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
-    "                        uint lane [[thread_index_in_threadgroup]]) {\n"
+    "                        uint lane [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "                        uint sl [[thread_index_in_simdgroup]]) {\n"
     "    ClampJob r = jobs[tg];\n"
     "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
     "    device const uint *count = (device const uint *)r.count_gpu;\n"
     "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
-    "    threadgroup uint costs[64];\n"
+    "    threadgroup uint sg_sums[2];\n"
+    "    threadgroup uint sg_big[2];\n"
+    "    threadgroup uint costs_fb[64];\n"
+    "    threadgroup uint tile_left;\n"
+    "    threadgroup uint tile_mode;\n"
+    "    threadgroup uint sg_spent[2];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
     "    uint words = r.kind >= 4 ? 8u : 5u;\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
@@ -3496,21 +3514,60 @@ static const char *CLAMP_SOURCE =
     "        else if (record < r.records) {\n"
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
-    "        costs[lane] = cost;\n"
+    "        if (tile * 64 >= walked) continue;\n"
+    "        bool big = simd_any(cost >= (1u << 26));\n"
+    "        uint p_sg = big ? 0u : simd_prefix_inclusive_sum(cost);\n"
+    "        if (big) costs_fb[lane] = cost;\n"
+    "        if (sl == 31) { sg_sums[sg] = p_sg; sg_big[sg] = big ? 1u : 0u; }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        if (lane == 0 && tile * 64 < walked) {\n"
+    "        if (lane == 0) {\n"
     "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
     "            uint left = (1u << 27) - min(used, 1u << 27);\n"
-    "            uint spent = 0;\n"
-    "            for (uint i = 0; i < 64; i++) {\n"
-    "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "            tile_left = left;\n"
+    "            if (sg_big[0] || sg_big[1]) {\n"
+    "                tile_mode = 2u;\n"
+    "            } else {\n"
+    "                ulong total = (ulong)sg_sums[0] + (ulong)sg_sums[1];\n"
+    "                if (total <= (ulong)left) {\n"
+    "                    tile_mode = 0u;\n"
+    "                    if (total > 0) atomic_fetch_add_explicit(budget, (uint)total, memory_order_relaxed);\n"
+    "                } else {\n"
+    "                    tile_mode = 1u;\n"
+    "                }\n"
     "            }\n"
-    "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        if (costs[lane] == 0xffffffffu) {\n"
-    "            d[0] = 0;\n"
-    "            if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
+    "        if (tile_mode == 1u) {\n"
+    "            ulong p = (ulong)p_sg + (sg == 1 ? (ulong)sg_sums[0] : 0ull);\n"
+    "            uint left = tile_left;\n"
+    "            bool ok = (p <= (ulong)left);\n"
+    "            if (!ok && cost > 0) {\n"
+    "                d[0] = 0;\n"
+    "                if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
+    "            }\n"
+    "            uint accepted = simd_max(ok ? (uint)p : 0u);\n"
+    "            if (sl == 0) sg_spent[sg] = accepted;\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            if (lane == 0) {\n"
+    "                uint spent = max(sg_spent[0], sg_spent[1]);\n"
+    "                if (spent > 0) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
+    "            }\n"
+    "        } else if (tile_mode == 2u) {\n"
+    "            if (!big) costs_fb[lane] = cost;\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            if (lane == 0) {\n"
+    "                uint left = tile_left;\n"
+    "                uint spent = 0;\n"
+    "                for (uint i = 0; i < 64; i++) {\n"
+    "                    if (costs_fb[i] > left) { costs_fb[i] = 0xffffffffu; left = 0; } else { left -= costs_fb[i]; spent += costs_fb[i]; }\n"
+    "                }\n"
+    "                if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            if (costs_fb[lane] == 0xffffffffu) {\n"
+    "                d[0] = 0;\n"
+    "                if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     "}\n";
@@ -6617,11 +6674,11 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     NSMutableArray<id<MTLHeap>> *pool = is_rt
         ? (is_rt_small ? rt_heaps_small : rt_heaps)
         : (is_small ? tex_heaps_small : tex_heaps);
-    int low_mem_gpu = device && device.recommendedMaxWorkingSetSize <= (12ull << 30);
-    NSUInteger rt_sz = is_rt_small ? RT_SMALL_HEAP_BYTES : (low_mem_gpu ? (4ull << 20) : RT_HEAP_BYTES);
+    int compact_heaps = device && device.recommendedMaxWorkingSetSize <= (20ull << 30);
+    NSUInteger rt_sz = is_rt_small ? RT_SMALL_HEAP_BYTES : (compact_heaps ? (4ull << 20) : RT_HEAP_BYTES);
     NSUInteger tex_sz = is_small
-        ? (low_mem_gpu ? (2ull << 20) : TEX_SMALL_HEAP_BYTES)
-        : (low_mem_gpu ? (4ull << 20) : TEX_HEAP_BYTES);
+        ? (compact_heaps ? (2ull << 20) : TEX_SMALL_HEAP_BYTES)
+        : (compact_heaps ? (4ull << 20) : TEX_HEAP_BYTES);
     NSUInteger heap_bytes = is_rt ? rt_sz : tex_sz;
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
@@ -7086,6 +7143,8 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
 static id<MTLCommandQueue> rt_queue = nil;
 static id<MTLEvent> rt_event = nil;
 static _Atomic u64 rt_event_val = 0;
+static _Atomic u64 rt_event_waited = 0;
+static _Atomic u64 rt_blas_inflight = 0;
 static os_unfair_lock rt_queue_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock rt_scratch_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBuffer> rt_blas_scratch = nil;
@@ -7220,9 +7279,13 @@ static NTSTATUS rt_build(void *p)
         id<MTLCommandBuffer> cb = nil;
         if (a->kind == 1) {
             u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+            u64 prev_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
             pthread_mutex_lock(&submit_lock);
             cb = [queue commandBuffer];
-            if (rt_event && wait_val > 0) [cb encodeWaitForEvent:rt_event value:wait_val];
+            if (rt_event && wait_val > prev_waited) {
+                [cb encodeWaitForEvent:rt_event value:wait_val];
+                atomic_store_explicit(&rt_event_waited, wait_val, memory_order_release);
+            }
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
             if (do_refit) {
                 [enc refitAccelerationStructure:as descriptor:desc destination:as scratchBuffer:scratch scratchBufferOffset:0];
@@ -7248,6 +7311,11 @@ static NTSTATUS rt_build(void *p)
                 u64 sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
                 [cb encodeSignalEvent:rt_event value:sig];
             }
+            atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+                (void)_cb;
+                atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            }];
             [cb commit];
             os_unfair_lock_unlock(&rt_queue_lock);
         }

@@ -4,8 +4,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
+use crate::fx::FxHashMap;
 
 use super::bridge::{Call, RtBuildArgs, RtGeomDesc, RtPrebuildArgs};
 use super::{Handle, Metal};
@@ -82,16 +82,16 @@ pub(crate) struct Tlas {
 /// their Metal `IRRaytracingAccelerationStructureGPUHeader` GPU VA so
 /// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE` descriptor slots
 /// bind directly to hardware acceleration structures.
-static RTAS_HEADERS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+static RTAS_HEADERS: OnceLock<RwLock<FxHashMap<u64, u64>>> = OnceLock::new();
 
-fn rtas_map() -> &'static Mutex<HashMap<u64, u64>> {
-    RTAS_HEADERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn rtas_map() -> &'static RwLock<FxHashMap<u64, u64>> {
+    RTAS_HEADERS.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 pub(crate) fn register_tlas_header(title_va: u64, header_gpu_va: u64) {
     if title_va != 0 && header_gpu_va != 0 {
         rtas_map()
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(title_va, header_gpu_va);
     }
@@ -102,7 +102,7 @@ pub(crate) fn lookup_tlas_header(title_va: u64) -> Option<u64> {
         return None;
     }
     rtas_map()
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&title_va)
         .copied()
@@ -111,7 +111,7 @@ pub(crate) fn lookup_tlas_header(title_va: u64) -> Option<u64> {
 pub(crate) fn unregister_tlas_header(title_va: u64) {
     if title_va != 0 {
         rtas_map()
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&title_va);
     }

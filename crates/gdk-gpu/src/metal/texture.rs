@@ -16,9 +16,10 @@
 //! misses (untracked memory) is not uploaded.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use crate::fx::{CachePadded, FxHashMap as HashMap};
 
 use rayon::prelude::*;
 
@@ -197,7 +198,8 @@ impl Drop for MetalTexture {
 /// bouncing a single `RwLock` cache line.
 const TEXTURE_SHARDS: usize = 64;
 type TextureShardMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>>;
-static TEXTURES: [RwLock<Option<TextureShardMap>>; TEXTURE_SHARDS] = [const { RwLock::new(None) }; TEXTURE_SHARDS];
+static TEXTURES: [CachePadded<RwLock<Option<TextureShardMap>>>; TEXTURE_SHARDS] =
+    [const { CachePadded::new(RwLock::new(None)) }; TEXTURE_SHARDS];
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
 
@@ -236,7 +238,7 @@ pub(crate) fn forget_at(memory: u64) {
     }
     if !kept.is_empty() {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
+        by.get_or_insert_with(HashMap::default).entry(memory as usize).or_default().extend(kept);
     }
     let mut evicted_b = 0u64;
     for t in &evicted {
@@ -303,7 +305,7 @@ pub(crate) fn evict_unused(frame: u64) {
         let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
         let th = (console_ram / 4).min(ws / 6).clamp(th_floor, 2 << 30);
         let hh = (ws / 4).clamp(if low_mem { 512 << 20 } else { 768 << 20 }, 3 << 30).max(th);
-        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 896 << 20 } else { 1024 << 20 });
+        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 640 << 20 } else { 1024 << 20 });
         (uh, ul, th, hh, rth)
     } else {
         let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
@@ -320,6 +322,9 @@ pub(crate) fn evict_unused(frame: u64) {
                     tb += t.est_bytes;
                     continue;
                 }
+                if t.pinned() {
+                    continue;
+                }
                 if t.live_slots.load(Ordering::Acquire) > 0 {
                     lb += t.est_bytes;
                 } else {
@@ -333,26 +338,26 @@ pub(crate) fn evict_unused(frame: u64) {
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
-        let want_target = tb > (1792 << 20) || (tb > target_high && !pressure);
+        let want_target = tb > target_high;
         if !want_non_target && !want_target {
             return;
         }
         let min_age: u64 = if pressure {
-            60
+            45
         } else if lb + ub > total_high {
             90
         } else {
             180
         };
-        let target_heavy = tb > (1536 << 20);
+        let target_heavy = tb > target_high.saturating_add(256 << 20);
         let min_target_age: u64 = if (low_mem || target_heavy) && pressure {
-            120
+            90
         } else if pressure {
-            240
+            150
         } else {
-            600
+            480
         };
-        let overwrite_age: u64 = if target_heavy && pressure { 45 } else { 120 };
+        let overwrite_age: u64 = if target_heavy && pressure { 30 } else { 90 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
         for shard in &TEXTURES {
@@ -365,7 +370,7 @@ pub(crate) fn evict_unused(frame: u64) {
                     if want_target {
                         target_all.push((lu, k, t.memory, t.est_bytes, ls));
                     }
-                } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
+                } else if !t.pinned() && want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
@@ -463,7 +468,7 @@ pub(crate) fn evict_unused(frame: u64) {
             if let Some(m) = map.as_mut() {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
-                        !t.target
+                        !t.pinned()
                             && t.live_slots.load(Ordering::Acquire) == 0
                             && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
                     });
@@ -535,7 +540,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
                         let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target && (age >= 120)
+                        t.target && (age >= if pressure { 30 } else { 90 })
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
@@ -1546,7 +1551,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         }
     }
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(HashMap::default);
     let mut more = 0;
     let mut eff_min_mip = min_mip;
     if let Some(t) = map.get(&key) {
@@ -1601,7 +1606,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         // or in-flight command buffer holds them.
     } else {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
+        by.get_or_insert_with(HashMap::default).entry(memory).or_default().push(key);
     }
     Some(t)
 }
@@ -1762,7 +1767,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
-        views: RwLock::new(HashMap::new()),
+        views: RwLock::new(HashMap::default()),
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
         evicted: AtomicBool::new(false),
@@ -1780,6 +1785,12 @@ impl MetalTexture {
         if self.last_used.load(Ordering::Relaxed) != frame {
             self.last_used.store(frame, Ordering::Relaxed);
         }
+    }
+
+    /// Never LRU-evicted: GPU-produced contents exist only in the Metal texture,
+    /// so a remake would re-upload stale title memory (black frames).
+    fn pinned(&self) -> bool {
+        self.target || self.gpu_written.load(Ordering::Relaxed)
     }
 }
 
@@ -2282,7 +2293,7 @@ impl MetalTexture {
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
-                        views: RwLock::new(HashMap::new()),
+                        views: RwLock::new(HashMap::default()),
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
                         evicted: AtomicBool::new(false),

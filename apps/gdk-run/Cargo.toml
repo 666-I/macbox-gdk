@@ -14,6 +14,7 @@ gdk-loader.workspace = true
 gdk-hle.workspace = true
 gdk-gpu.workspace = true
 gdk-shader = { workspace = true, features = ["host"] }
+mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

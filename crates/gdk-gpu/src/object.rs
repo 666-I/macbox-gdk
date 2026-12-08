@@ -167,14 +167,17 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
-            {
+            if PRIVATE_NONEMPTY.load(Ordering::Acquire) {
+                let address = this as usize;
+                let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
                 let mut data = private_data();
                 // An object's IDs are contiguous in key order. Seek directly to
                 // them so releases don't visit private data held by other objects.
                 while let Some((&key, _)) = data.range(keys.clone()).next() {
                     data.remove(&key);
+                }
+                if data.is_empty() {
+                    PRIVATE_NONEMPTY.store(false, Ordering::Release);
                 }
             }
             // SAFETY: that was the last reference to a `Box<T>`.
@@ -188,6 +191,8 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// Lock-free mirror of `!PRIVATE.is_empty()` so object releases skip the mutex.
+static PRIVATE_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -203,6 +208,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if !PRIVATE_NONEMPTY.load(Ordering::Acquire) {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -232,13 +241,20 @@ extern "system" fn set_private_data(
     let Some(&id) = (unsafe { id.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if data.is_null() && !PRIVATE_NONEMPTY.load(Ordering::Acquire) {
+        return S_OK;
+    }
     let mut map = private_data();
     if data.is_null() {
         map.remove(&(this as usize, id));
+        if map.is_empty() {
+            PRIVATE_NONEMPTY.store(false, Ordering::Release);
+        }
     } else {
         // SAFETY: the title passes `size` bytes.
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
+        PRIVATE_NONEMPTY.store(true, Ordering::Release);
     }
     S_OK
 }
@@ -254,6 +270,9 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 
 /// The object methods' name setter: names only reach our log.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {

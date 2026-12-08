@@ -368,8 +368,9 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>| {
-        let mut batch_words: Vec<u64> = Vec::new();
+    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>, word_count: usize| {
+        let capacity = if word_count == 0 { 0 } else { word_count + items.len() - 1 };
+        let mut batch_words: Vec<u64> = Vec::with_capacity(capacity);
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
         let mut any_commands = false;
@@ -459,7 +460,7 @@ fn pump(s: &mut State) -> u32 {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), words);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -471,7 +472,7 @@ fn pump(s: &mut State) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, words);
         }
     };
     let mut run = |_queue: usize, segments: Vec<SubmittedSegment>| {

@@ -629,20 +629,47 @@ impl Stream {
 
     /// Viewports: x, y, width, height, near, far each.
     pub(crate) fn viewports(&mut self, viewports: &[[f32; 6]]) {
-        let mut o = vec![viewports.len() as u64];
-        for v in viewports {
-            o.extend([pair(v[0], v[1]), pair(v[2], v[3]), pair(v[4], v[5])]);
+        if viewports.len() <= 16 {
+            let mut o = [0u64; 1 + 16 * 3];
+            o[0] = viewports.len() as u64;
+            let mut pos = 1;
+            for v in viewports {
+                o[pos] = pair(v[0], v[1]);
+                o[pos + 1] = pair(v[2], v[3]);
+                o[pos + 2] = pair(v[4], v[5]);
+                pos += 3;
+            }
+            self.push(Kind::Viewports, &o[..pos]);
+        } else {
+            let mut o = Vec::with_capacity(1 + viewports.len() * 3);
+            o.push(viewports.len() as u64);
+            for v in viewports {
+                o.extend([pair(v[0], v[1]), pair(v[2], v[3]), pair(v[4], v[5])]);
+            }
+            self.push(Kind::Viewports, &o);
         }
-        self.push(Kind::Viewports, &o);
     }
 
     /// Scissor rectangles: x, y, width, height each.
     pub(crate) fn scissors(&mut self, rects: &[[u32; 4]]) {
-        let mut o = vec![rects.len() as u64];
-        for r in rects {
-            o.extend([u64::from(r[0]) | u64::from(r[1]) << 32, u64::from(r[2]) | u64::from(r[3]) << 32]);
+        if rects.len() <= 16 {
+            let mut o = [0u64; 1 + 16 * 2];
+            o[0] = rects.len() as u64;
+            let mut pos = 1;
+            for r in rects {
+                o[pos] = u64::from(r[0]) | u64::from(r[1]) << 32;
+                o[pos + 1] = u64::from(r[2]) | u64::from(r[3]) << 32;
+                pos += 2;
+            }
+            self.push(Kind::Scissors, &o[..pos]);
+        } else {
+            let mut o = Vec::with_capacity(1 + rects.len() * 2);
+            o.push(rects.len() as u64);
+            for r in rects {
+                o.extend([u64::from(r[0]) | u64::from(r[1]) << 32, u64::from(r[2]) | u64::from(r[3]) << 32]);
+            }
+            self.push(Kind::Scissors, &o);
         }
-        self.push(Kind::Scissors, &o);
     }
 
     pub(crate) fn blend_color(&mut self, c: [f32; 4]) {

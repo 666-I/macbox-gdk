@@ -1074,11 +1074,10 @@ impl Layout {
             }
             return Ok(());
         }
-        // mac (`set_microtiles`): whole 256-byte micro tiles for full subresources
-        // or microtile-row-aligned bands (including parallel bands and partial rows).
+        // Whole 256-byte micro tiles grouped by macro-tile for cache-line
+        // coalesced detile and tile on aligned 2D thin non-tail subresources.
         if microtiles()
-            && let Buffers::Detile { tiled, linear } = &mut copy
-            && self.detile_microtiles_rows(tiled, linear, m, first, row_pitch, (row_range.clone(), y_base))
+            && self.microtiles_rows(&mut copy, m, first, row_pitch, (row_range.clone(), y_base))
         {
             MICROTILE_COUNT.fetch_add(1, Relaxed);
             return Ok(());
@@ -1114,10 +1113,23 @@ impl Layout {
         self.detile_microtiles_rows(src, dst, m, slice, pitch, (0..m.height, 0))
     }
 
+    #[cfg(test)]
     fn detile_microtiles_rows(
         &self,
         src: &[u8],
         dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+        rows: (std::ops::Range<u32>, u32),
+    ) -> bool {
+        let mut copy = Buffers::Detile { tiled: src, linear: dst };
+        self.microtiles_rows(&mut copy, m, slice, pitch, rows)
+    }
+
+    fn microtiles_rows(
+        &self,
+        copy: &mut Buffers<'_>,
         m: &Mip,
         slice: u32,
         pitch: usize,
@@ -1127,28 +1139,28 @@ impl Layout {
             return false;
         }
         match (self.desc.swizzle.display(), self.desc.element_bytes) {
-            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch, row_range, y_base),
-            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch, row_range, y_base),
-            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch, row_range, y_base),
+            (false, 1) => self.micro_rows::<0, 0, 16, 16>(copy, m, slice, pitch, row_range, y_base),
+            (true, 1) => self.micro_rows::<1, 0, 16, 8>(copy, m, slice, pitch, row_range, y_base),
+            (false, 2) => self.micro_rows::<0, 1, 8, 16>(copy, m, slice, pitch, row_range, y_base),
+            (true, 2) => self.micro_rows::<1, 1, 8, 16>(copy, m, slice, pitch, row_range, y_base),
+            (false, 4) => self.micro_rows::<0, 2, 8, 16>(copy, m, slice, pitch, row_range, y_base),
+            (true, 4) => self.micro_rows::<1, 2, 8, 16>(copy, m, slice, pitch, row_range, y_base),
+            (false, 8) => self.micro_rows::<0, 3, 4, 16>(copy, m, slice, pitch, row_range, y_base),
+            (true, 8) => self.micro_rows::<1, 3, 4, 16>(copy, m, slice, pitch, row_range, y_base),
+            (false, 16) => self.micro_rows::<0, 4, 4, 16>(copy, m, slice, pitch, row_range, y_base),
+            (true, 16) => self.micro_rows::<1, 4, 4, 32>(copy, m, slice, pitch, row_range, y_base),
             _ => false,
         }
     }
 
-    /// [`Layout::detile_microtiles_rows`] for micro tiles of `ROWS` rows whose
+    /// [`Layout::microtiles_rows`] for micro tiles of `ROWS` rows whose
     /// rows are made of `CHUNK`-byte runs (`KIND` and `ELEMENT_LOG2` as in
-    /// [`MICRO`]).
+    /// [`MICRO`]), walked macro-tile by macro-tile so each 4 KiB / 64 KiB
+    /// tiled block stays hot in L1 cache.
     #[allow(clippy::too_many_arguments)]
     fn micro_rows<const KIND: usize, const ELEMENT_LOG2: usize, const ROWS: usize, const CHUNK: usize>(
         &self,
-        src: &[u8],
-        dst: &mut [u8],
+        copy: &mut Buffers<'_>,
         m: &Mip,
         slice: u32,
         pitch: usize,
@@ -1164,24 +1176,77 @@ impl Layout {
             return false;
         }
         let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
-        // Ours: the slice through `split`, as the row walk takes it (thin:
-        // the slice itself).
         let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
-        let block_width = self.block[0] as usize;
+        let bw = self.block[0] as usize;
+        let bh = self.block[1] as usize;
+        let bw_shift = bw.trailing_zeros();
+        let bh_shift = bh.trailing_zeros();
         let shift = self.alignment.trailing_zeros();
+        let row_blocks = (m.pitch as usize) >> bw_shift;
         let y_base = y_base as usize;
-        for y in (row_range.start as usize..row_range.end as usize).step_by(ROWS) {
-            let row = base + self.row(m, y as u32, 0) as usize;
-            let dst_row = (y - y_base) * pitch;
-            for x in (0..m.width as usize).step_by(width) {
-                let at = row + ((x >> block_width.trailing_zeros()) << shift) + self.pattern[0][x & (block_width - 1)] as usize;
-                let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
-                let left = (x << ELEMENT_LOG2) + dst_row;
-                for dy in 0..ROWS {
-                    let first = left + dy * pitch;
-                    let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
-                    for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
-                        *chunk = tile[order[dy * (row_bytes / CHUNK) + dx] as usize];
+        let y_start = row_range.start as usize;
+        let y_end = row_range.end as usize;
+        let m_width = m.width as usize;
+        let x_pat = &self.pattern[0];
+        let y_pat = &self.pattern[1];
+        let chunks_per_row = row_bytes / CHUNK;
+
+        // Walk macro-tile rows, then macro-tile columns, then the 256-byte
+        // micro-tiles inside each macro-tile so tiled memory stays in L1.
+        let by_start = y_start >> bh_shift;
+        let by_end = y_end.div_ceil(bh);
+        match copy {
+            Buffers::Detile { tiled: src, linear: dst } => {
+                for by in by_start..by_end {
+                    let y0 = (by << bh_shift).max(y_start);
+                    let y1 = ((by + 1) << bh_shift).min(y_end);
+                    let row_blk_base = base + ((by * row_blocks) << shift);
+                    for bx in (0..m_width).step_by(bw) {
+                        let x1 = (bx + bw).min(m_width);
+                        let blk_base = row_blk_base + ((bx >> bw_shift) << shift);
+                        for y in (y0..y1).step_by(ROWS) {
+                            let y_off = blk_base + y_pat[y & (bh - 1)] as usize;
+                            let dst_row = (y - y_base) * pitch;
+                            for x in (bx..x1).step_by(width) {
+                                let at = y_off + x_pat[x & (bw - 1)] as usize;
+                                let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
+                                let left = (x << ELEMENT_LOG2) + dst_row;
+                                for dy in 0..ROWS {
+                                    let first = left + dy * pitch;
+                                    let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
+                                    for (dx, chunk) in dst_chunks.iter_mut().enumerate() {
+                                        *chunk = tile[order[dy * chunks_per_row + dx] as usize];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Buffers::Tile { tiled: dst, linear: src } => {
+                for by in by_start..by_end {
+                    let y0 = (by << bh_shift).max(y_start);
+                    let y1 = ((by + 1) << bh_shift).min(y_end);
+                    let row_blk_base = base + ((by * row_blocks) << shift);
+                    for bx in (0..m_width).step_by(bw) {
+                        let x1 = (bx + bw).min(m_width);
+                        let blk_base = row_blk_base + ((bx >> bw_shift) << shift);
+                        for y in (y0..y1).step_by(ROWS) {
+                            let y_off = blk_base + y_pat[y & (bh - 1)] as usize;
+                            let src_row = (y - y_base) * pitch;
+                            for x in (bx..x1).step_by(width) {
+                                let at = y_off + x_pat[x & (bw - 1)] as usize;
+                                let tile = dst[at..at + 256].as_chunks_mut::<CHUNK>().0;
+                                let left = (x << ELEMENT_LOG2) + src_row;
+                                for dy in 0..ROWS {
+                                    let first = left + dy * pitch;
+                                    let src_chunks = src[first..first + row_bytes].as_chunks::<CHUNK>().0;
+                                    for (dx, chunk) in src_chunks.iter().enumerate() {
+                                        tile[order[dy * chunks_per_row + dx] as usize] = *chunk;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1204,40 +1269,45 @@ impl Layout {
         let run = N / n;
         let bytes = m.width as usize * n;
         // Column indices are in N-byte units, shared by all rows and slices.
-        let columns: Vec<_> = (0..bytes / N)
-            .map(|i| self.column(m, (i * run) as u32) as usize / N)
-            .collect();
-        let end = columns.len() * N;
-        let last = (end < bytes).then(|| self.column(m, (end / n) as u32) as usize);
-        // Pair short runs to keep writes to nearby tiled addresses together.
-        // Wide runs already transfer 32 bytes per visit.
-        let rows = if N < 32 { 2 } else { 1 };
-        let bd = self.block[2];
-        for slab in (0..m.depth).step_by(bd as usize) {
-            let (slice, _) = self.split(first + slab);
-            let base = u64::from(slice) * self.slice_size + m.offset;
-            let mut y = row_range.start;
-            while y < row_range.end {
-                // Tail origins and row pairs both start on even y. The low y
-                // bit gives the distance to the second row in this block.
-                let pair = rows == 2 && (y & 1) == 0 && y + 1 < row_range.end;
-                let second = pair.then(|| self.pattern[1][1] as usize);
-                let row = base + self.row(m, y, 0);
-                // Depth slices in this slab share the same physical blocks.
-                for inner in 0..bd.min(m.depth - slab) {
-                    let t = row as usize + self.pattern[2][inner as usize] as usize;
-                    let l = (slab + inner) as usize * depth_pitch + (y - y_base) as usize * row_pitch;
-                    copy.runs::<N>(&columns, t, l, row_pitch, second);
-                    if let Some(col) = last {
-                        copy.span(t + col, l + end, bytes - end);
-                        if let Some(dy) = second {
-                            copy.span(t + dy + col, l + row_pitch + end, bytes - end);
+        thread_local! {
+            static COL_SCRATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        COL_SCRATCH.with(|cell| {
+            let mut columns = cell.borrow_mut();
+            columns.clear();
+            columns.extend((0..bytes / N).map(|i| self.column(m, (i * run) as u32) as usize / N));
+            let end = columns.len() * N;
+            let last = (end < bytes).then(|| self.column(m, (end / n) as u32) as usize);
+            // Pair short runs to keep writes to nearby tiled addresses together.
+            // Wide runs already transfer 32 bytes per visit.
+            let rows = if N < 32 { 2 } else { 1 };
+            let bd = self.block[2];
+            for slab in (0..m.depth).step_by(bd as usize) {
+                let (slice, _) = self.split(first + slab);
+                let base = u64::from(slice) * self.slice_size + m.offset;
+                let mut y = row_range.start;
+                while y < row_range.end {
+                    // Tail origins and row pairs both start on even y. The low y
+                    // bit gives the distance to the second row in this block.
+                    let pair = rows == 2 && (y & 1) == 0 && y + 1 < row_range.end;
+                    let second = pair.then(|| self.pattern[1][1] as usize);
+                    let row = base + self.row(m, y, 0);
+                    // Depth slices in this slab share the same physical blocks.
+                    for inner in 0..bd.min(m.depth - slab) {
+                        let t = row as usize + self.pattern[2][inner as usize] as usize;
+                        let l = (slab + inner) as usize * depth_pitch + (y - y_base) as usize * row_pitch;
+                        copy.runs::<N>(&columns, t, l, row_pitch, second);
+                        if let Some(col) = last {
+                            copy.span(t + col, l + end, bytes - end);
+                            if let Some(dy) = second {
+                                copy.span(t + dy + col, l + row_pitch + end, bytes - end);
+                            }
                         }
                     }
+                    y += if pair { 2 } else { 1 };
                 }
-                y += if pair { 2 } else { 1 };
             }
-        }
+        });
     }
 }
 
