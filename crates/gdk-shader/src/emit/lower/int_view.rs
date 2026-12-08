@@ -59,9 +59,23 @@ pub(super) fn is_store_neutral_passthrough(u: &Inst) -> bool {
                         | "v_readlane_b32"
                         | "v_permlane16_b32"
                         | "v_permlanex16_b32"
+                        | "v_and_b32"
+                        | "v_or_b32"
+                        | "v_xor_b32"
+                        | "v_not_b32"
+                        | "v_or3_b32"
                 )
         }
-        Fields::Sop { .. } => matches!(name, "s_mov_b32" | "s_cselect_b32"),
+        Fields::Sop { .. } => matches!(
+            name,
+            "s_mov_b32"
+                | "s_cmov_b32"
+                | "s_cselect_b32"
+                | "s_and_b32"
+                | "s_or_b32"
+                | "s_xor_b32"
+                | "s_not_b32"
+        ),
         _ => false,
     }
 }
@@ -73,26 +87,13 @@ pub(super) fn is_int_only_producer(u: &Inst) -> bool {
             if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
                 return false;
             }
-            // Exclude classic float abs/neg bit tricks (`x & 0x7fff_ffff`, `x ^ 0x8000_0000`, `x | 0x8000_0000`).
-            if matches!(name, "v_and_b32" | "v_or_b32" | "v_xor_b32")
-                && v.src.iter().any(|s| {
-                    matches!(s, Operand::Literal(0x7FFF_FFFF | 0x8000_0000))
-                })
-            {
-                return false;
-            }
             matches!(
                 name,
-                "v_and_b32"
-                    | "v_or_b32"
-                    | "v_xor_b32"
-                    | "v_not_b32"
-                    | "v_lshlrev_b32"
+                "v_lshlrev_b32"
                     | "v_lshrrev_b32"
                     | "v_ashrrev_i32"
                     | "v_lshl_or_b32"
                     | "v_and_or_b32"
-                    | "v_or3_b32"
                     | "v_bfe_u32"
                     | "v_bfe_i32"
                     | "v_bfi_b32"
@@ -137,10 +138,7 @@ pub(super) fn is_int_only_producer(u: &Inst) -> bool {
         }
         Fields::Sop { .. } => matches!(
             name,
-            "s_and_b32"
-                | "s_or_b32"
-                | "s_xor_b32"
-                | "s_lshl_b32"
+            "s_lshl_b32"
                 | "s_lshr_b32"
                 | "s_ashr_i32"
                 | "s_add_u32"
