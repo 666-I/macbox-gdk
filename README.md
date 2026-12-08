@@ -49,6 +49,8 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 > tools/macos/prewarm.sh /path/to/your/title/executable.exe
 > ```
 > (Add `MACBOX_KEYS='30:Enter:0.6'` if the title waits on a title screen.)
+>
+> **Tip — First launch / after updates:** On your first launch (or after a shader-compiler update), wait for shader translation and Metal binary-archive compilation to finish, then **restart the title once**. The restart loads all warm shaders and binary-archive shards up front for noticeably smoother frame pacing and fewer micro-stutters.
 
 ---
 
