@@ -28,8 +28,8 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
-    WrapArgs,
+    Bridge, Call, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
+    WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -278,6 +278,32 @@ impl Metal {
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
+    }
+
+    /// Pins `[va, va + len)` into wired physical RAM via `mlock`, respecting
+    /// the bridge's host wired-memory headroom cap. Returns `true` when locked.
+    pub(crate) fn mlock_range(&self, va: usize, len: usize) -> bool {
+        let mut a = MlockOpArgs { op: 0, va: va as u64, len: len as u64, ..Default::default() };
+        // SAFETY: the entry's struct; `[va, va + len)` is a committed range.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        a.ok != 0
+    }
+
+    /// Unpins `[va, va + len)` via `munlock`.
+    pub(crate) fn munlock_range(&self, va: usize, len: usize) -> bool {
+        let mut a = MlockOpArgs { op: 1, va: va as u64, len: len as u64, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        a.ok != 0
+    }
+
+    /// Queries `(locked_bytes, budget_bytes)` from the bridge's `mlock` tracker.
+    #[cfg(test)]
+    pub(crate) fn mlock_stats(&self) -> (u64, u64) {
+        let mut a = MlockOpArgs { op: 2, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        (a.locked_bytes, a.budget_bytes)
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,

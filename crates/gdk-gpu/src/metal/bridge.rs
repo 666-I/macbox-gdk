@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 24;
+pub(crate) const ABI: u64 = 25;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +52,20 @@ pub(crate) enum Call {
     #[allow(dead_code)]
     RtBuild = 21,
     WatchOp = 22,
+    MlockOp = 23,
+}
+
+/// CPU memory wiring (`mlock`/`munlock`) arguments (`mlock_op`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MlockOpArgs {
+    /// `0` = lock `[va, va + len)`, `1` = unlock `[va, va + len)`, `2` = stats.
+    pub(crate) op: u64,
+    pub(crate) va: u64,
+    pub(crate) len: u64,
+    pub(crate) ok: u64,
+    pub(crate) locked_bytes: u64,
+    pub(crate) budget_bytes: u64,
 }
 
 /// Fast Unix-side SIGSEGV/SIGBUS + direct `mprotect` write-watch arguments (`watch_op`).

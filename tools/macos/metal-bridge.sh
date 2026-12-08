@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 24
+#define ABI 25
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -835,6 +835,8 @@ static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void 
 
 static u64 host_mem_bytes, host_wire_limit_bytes;
 static _Atomic u64 wrap_refused_total;
+static _Atomic u64 mlock_locked_bytes;
+static _Atomic u64 mlock_capped_total;
 static id<NSObject> app_nap_activity;
 
 // Scoped per-process App Nap suppression (never touches global NSAppSleepDisabled).
@@ -890,11 +892,13 @@ static void say_memory(const char *when)
         + (residency_recent ? residency_recent.allocationCount : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 refused = atomic_load(&wrap_refused_total);
+    u64 locked = atomic_load(&mlock_locked_bytes);
     fprintf(stderr,
             "macbox_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set"
-            " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
+            " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; mlock %.1f GiB; refused_wraps=%llu\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
-            host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
+            host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count,
+            locked / 1073741824.0, refused);
 }
 
 static void make_resident(id<MTLAllocation> allocation)
@@ -7522,6 +7526,126 @@ static NTSTATUS watch_op(void *p)
     return 0;
 }
 
+// 23: CPU memory wiring (mlock/munlock) for deferred CPU-only title commits,
+// preventing macOS VM compression and swap while enforcing a hard wired-RAM
+// headroom cap so the host OS always retains breathing room.
+// op: 0 = lock [va, va + len), 1 = unlock [va, va + len), 2 = query stats.
+struct mlock_op_args { u64 op, va, len, ok, locked_bytes, budget_bytes; };
+
+static u64 mlock_total_wire_cap(void)
+{
+    u64 cap = 0;
+    if (host_mem_bytes > 0) {
+        u64 reserve = host_mem_bytes >= (16ull << 30) ? (4ull << 30) : (host_mem_bytes / 4);
+        cap = host_mem_bytes > reserve ? (host_mem_bytes - reserve) : 0;
+    }
+    if (host_wire_limit_bytes > 0) {
+        u64 wire_cap = host_wire_limit_bytes > (2ull << 30)
+            ? (host_wire_limit_bytes - (2ull << 30))
+            : (host_wire_limit_bytes * 3 / 4);
+        if (cap == 0 || wire_cap < cap) cap = wire_cap;
+    }
+    return cap;
+}
+
+static u64 mlock_env_max_bytes(void)
+{
+    static u64 cached = UINT64_MAX;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("MACBOX_MLOCK_MAX_MB");
+        if (e && e[0]) {
+            char *end = NULL;
+            unsigned long long mb = strtoull(e, &end, 10);
+            if (end && end != e && mb > 0) {
+                cached = (u64)mb << 20;
+            }
+        }
+    });
+    return cached;
+}
+
+static NTSTATUS mlock_op(void *p)
+{
+    struct mlock_op_args *a = p;
+    a->ok = 0;
+    u64 total_cap = mlock_total_wire_cap();
+    u64 gpu_wired = device ? (u64)device.currentAllocatedSize : 0;
+    u64 avail = total_cap > gpu_wired ? (total_cap - gpu_wired) : 0;
+    u64 max_mlock = mlock_env_max_bytes();
+    if (max_mlock < avail) avail = max_mlock;
+    a->budget_bytes = avail;
+
+    if (a->op == 2) {
+        a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        a->ok = 1;
+        return 0;
+    }
+
+    if (a->va == 0 || a->len == 0) {
+        a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        return 0;
+    }
+
+    long ps = sysconf(_SC_PAGESIZE);
+    u64 page = ps > 0 ? (u64)ps : 4096ull;
+    u64 start = a->va & ~(page - 1);
+    u64 end = (a->va + a->len + page - 1) & ~(page - 1);
+    if (end <= start) {
+        a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        return 0;
+    }
+    u64 alen = end - start;
+
+    if (a->op == 0) {
+        // Reserve budget atomically before calling mlock() so concurrent
+        // allocations cannot overshoot the wired headroom cap.
+        u64 cur = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        for (;;) {
+            if (alen > avail || cur > avail - alen) {
+                if (atomic_fetch_add_explicit(&mlock_capped_total, 1, memory_order_relaxed) == 0) {
+                    fprintf(stderr,
+                            "macbox_metal: mlock headroom cap reached (locked %.1f GiB, gpu %.1f GiB, cap %.1f GiB); "
+                            "leaving further CPU commits pageable\n",
+                            cur / 1073741824.0, gpu_wired / 1073741824.0, total_cap / 1073741824.0);
+                }
+                a->locked_bytes = cur;
+                return 0;
+            }
+            if (atomic_compare_exchange_weak_explicit(&mlock_locked_bytes, &cur, cur + alen,
+                                                      memory_order_acq_rel, memory_order_relaxed)) {
+                break;
+            }
+        }
+        if (mlock((const void *)(uintptr_t)start, (size_t)alen) == 0) {
+            a->ok = 1;
+            a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        } else {
+            // Roll back reservation on failure (e.g., PROT_NONE or kernel limit).
+            u64 now = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+            while (!atomic_compare_exchange_weak_explicit(
+                       &mlock_locked_bytes, &now, now > alen ? (now - alen) : 0,
+                       memory_order_acq_rel, memory_order_relaxed)) {}
+            a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        }
+        return 0;
+    }
+
+    if (a->op == 1) {
+        int rc = munlock((const void *)(uintptr_t)start, (size_t)alen);
+        u64 now = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        while (!atomic_compare_exchange_weak_explicit(
+                   &mlock_locked_bytes, &now, now > alen ? (now - alen) : 0,
+                   memory_order_acq_rel, memory_order_relaxed)) {}
+        a->ok = (rc == 0) ? 1 : 0;
+        a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        return 0;
+    }
+
+    a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7546,6 +7670,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     rt_prebuild,
     rt_build,
     watch_op,
+    mlock_op,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

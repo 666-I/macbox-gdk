@@ -55,8 +55,9 @@ fn next_wrap_id() -> u64 {
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
 /// CPU-only committed title ranges (`flags & 3 == 1` or `PAGE_GRAPHICS_NOACCESS`)
 /// held back from eager `newBufferWithBytesNoCopy` wiring until GPU work actually
-/// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on).
-static DEFERRED_WRAPS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+/// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on). Each entry stores
+/// `(len, mlocked)`.
+static DEFERRED_WRAPS: RwLock<BTreeMap<usize, (usize, bool)>> = RwLock::new(BTreeMap::new());
 static DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_PROMOTED: AtomicU64 = AtomicU64::new(0);
 
@@ -72,10 +73,24 @@ fn lazy_cpu_wraps() -> bool {
     })
 }
 
-fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+fn mlock_xmem() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_MLOCK_XMEM")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "MACBOX_MLOCK_XMEM=1: wiring deferred CPU-only XMem commits with mlock (headroom-capped)"
+            );
+        }
+        on
+    })
+}
+
+fn remove_deferred_in(map: &mut BTreeMap<usize, (usize, bool)>, at: usize, len: usize) -> Vec<(usize, usize)> {
     let end = at.saturating_add(len.max(1));
     let mut keys = Vec::new();
-    if let Some((&s, &l)) = map.range(..at).next_back()
+    if let Some((&s, &(l, _))) = map.range(..at).next_back()
         && s.saturating_add(l) > at
     {
         keys.push(s);
@@ -83,41 +98,73 @@ fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
     for (&s, _) in map.range(at..end) {
         keys.push(s);
     }
+    let mut to_unlock = Vec::new();
     for k in keys {
-        map.remove(&k);
+        if let Some((l, true)) = map.remove(&k) {
+            to_unlock.push((k, l));
+        }
     }
     DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    to_unlock
 }
 
-fn take_deferred_covering(va: usize) -> Option<(usize, usize)> {
+fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
     if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
         return None;
     }
     let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    let (&s, &l) = map.range(..=va).next_back()?;
+    let (&s, &(l, locked)) = map.range(..=va).next_back()?;
     if va < s.saturating_add(l) {
         map.remove(&s);
         DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
-        Some((s, l))
+        Some((s, l, locked))
     } else {
         None
     }
 }
 
 /// Records a CPU-only committed range `[at, at + len)` without wiring it into
-/// Metal unless GPU work actually translates an address inside it.
+/// Metal unless GPU work actually translates an address inside it. When
+/// `MACBOX_MLOCK_XMEM=1`, pins the range in wired physical RAM via `mlock`
+/// (subject to the bridge's host headroom cap) so macOS cannot compress or
+/// swap it.
 pub(crate) fn defer_wrap(at: usize, len: usize) {
-    if super::metal().is_none() || len == 0 {
+    let Some(m) = super::metal() else {
+        return;
+    };
+    if len == 0 {
         return;
     }
     if !lazy_cpu_wraps() {
         wrap(at, len);
         return;
     }
-    let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    remove_deferred_in(&mut map, at, len);
-    map.insert(at, len);
-    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    let to_unlock = {
+        let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let removed = remove_deferred_in(&mut map, at, len);
+        map.insert(at, (len, false));
+        DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+        removed
+    };
+    for (s, l) in to_unlock {
+        m.munlock_range(s, l);
+    }
+    if mlock_xmem() && m.mlock_range(at, len) {
+        let still_present = {
+            let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&at)
+                && entry.0 == len
+            {
+                entry.1 = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !still_present {
+            m.munlock_range(at, len);
+        }
+    }
 }
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
@@ -943,9 +990,12 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     // If the address lies in a deferred CPU-only commit, promote and wrap it on demand.
     if place.is_none() && DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
         drop(map);
-        if let Some((ds, dl)) = take_deferred_covering(va as usize) {
+        if let Some((ds, dl, locked)) = take_deferred_covering(va as usize) {
             DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
             wrap(ds, dl);
+            if locked && let Some(m) = super::metal() {
+                m.munlock_range(ds, dl);
+            }
         }
         map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         place = find(&map, va as usize);
@@ -960,9 +1010,12 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             None if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 => {
                 let next_va = (va as usize).saturating_add(p.left);
                 drop(map);
-                if let Some((ds, dl)) = take_deferred_covering(next_va) {
+                if let Some((ds, dl, locked)) = take_deferred_covering(next_va) {
                     DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
                     wrap(ds, dl);
+                    if locked && let Some(m) = super::metal() {
+                        m.munlock_range(ds, dl);
+                    }
                     map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
                     match span(&map, va as usize, len as usize) {
                         Some(span) => {
@@ -1974,12 +2027,17 @@ fn finish_removed(removed: Removed) {
 }
 
 pub(crate) fn unwrap(at: usize, len: usize) {
-    if super::metal().is_none() {
+    let Some(m) = super::metal() else {
         return;
-    }
+    };
     if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
-        let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_deferred_in(&mut d, at, len);
+        let to_unlock = {
+            let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            remove_deferred_in(&mut d, at, len)
+        };
+        for (s, l) in to_unlock {
+            m.munlock_range(s, l);
+        }
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());

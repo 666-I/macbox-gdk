@@ -2113,3 +2113,37 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
         m.release(handle);
     }
 }
+
+/// CPU memory pinned with `mlock_range` is tracked against the bridge's
+/// wired headroom budget, hands off cleanly to a Metal zero-copy wrap
+/// (`newBufferWithBytesNoCopy`), and releases its tracked bytes on `munlock_range`.
+#[test]
+fn mlock_pins_and_unpins_memory_across_metal_wrap_handoff() {
+    let Some(m) = bridge("mlock_pins_and_unpins_memory_across_metal_wrap_handoff") else {
+        return;
+    };
+    let len = 256 * 1024;
+    let memory = Memory::new(len);
+    // Touch the pages so they are faulted in before locking.
+    memory.words()[0] = 0x1234_5678;
+    let (before_locked, budget) = m.mlock_stats();
+    assert!(budget > len as u64, "host mlock budget should exceed test buffer ({budget} bytes)");
+
+    assert!(m.mlock_range(memory.at as usize, memory.len), "mlock_range should lock committed memory");
+    let (during_locked, _) = m.mlock_stats();
+    assert!(
+        during_locked >= before_locked + len as u64,
+        "locked bytes should increase by at least {len}: before={before_locked} during={during_locked}"
+    );
+
+    // Promote to a Metal zero-copy wrap while still mlocked, then unlock.
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrap should succeed on mlocked memory");
+    assert!(m.munlock_range(memory.at as usize, memory.len), "munlock_range should succeed");
+    let (after_locked, _) = m.mlock_stats();
+    assert!(
+        after_locked <= during_locked - len as u64,
+        "locked bytes should drop after munlock: during={during_locked} after={after_locked}"
+    );
+    assert_eq!(memory.words()[0], 0x1234_5678, "memory contents preserved across mlock/wrap/munlock");
+    m.release(wrapped.handle);
+}
