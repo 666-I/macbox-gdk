@@ -1207,10 +1207,8 @@ static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
-        if (mfx_fg_enabled) {
-            if (layer.maximumDrawableCount < 3) layer.maximumDrawableCount = 3;
-            if (layer.displaySyncEnabled) layer.displaySyncEnabled = NO;
-        }
+        if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
+            layer.maximumDrawableCount = 3;
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;

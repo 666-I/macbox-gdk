@@ -1489,14 +1489,12 @@ impl Recording {
         self.end_pass();
         self.flush_compute_wave();
         if !self.texback_targets.is_empty() {
-            self.current.stream.barrier();
             for target in self.texback_targets.drain(..) {
                 if let Some((back, tex)) = crate::texback::record_metal(&mut self.current.stream, target) {
                     self.current.texbacks.push(back);
                     self.current.keep.push(tex);
                 }
             }
-            self.current.stream.barrier();
         }
         if let Some(c) = self.caches.as_mut() {
             c.clear();
@@ -2982,7 +2980,12 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 #[inline]
 fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
     const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
-    before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+    let touches_compute =
+        before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0;
+    let has_write =
+        before == 0 || after == 0 || (before & WRITE_STATES) != 0 || (after & WRITE_STATES) != 0;
+    touches_compute && has_write
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
