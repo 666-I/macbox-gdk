@@ -66,10 +66,8 @@ impl ComputeAccess {
 
     fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
-        if t.host.heap_writes {
-            return Self::CONSERVATIVE;
-        }
         let has_host_access = t.host.heap
+            || t.host.heap_writes
             || t.host.memory
             || t.host.memory_writes
             || t.host.view_marks
@@ -86,6 +84,19 @@ impl ComputeAccess {
             unbounded_tex_read: false,
             unbounded_tex_write: false,
         };
+        if t.host.heap_writes {
+            let wm = t.host.heap_write_mask();
+            out.uav_write_mask |= wm;
+            out.read_mask |= wm;
+            if wm & 1 != 0 {
+                out.unbounded_buf_write = true;
+                out.unbounded_buf_read = true;
+            }
+            if wm & 2 != 0 {
+                out.unbounded_tex_write = true;
+                out.unbounded_tex_read = true;
+            }
+        }
         let mut has_root_uav_desc = false;
         let mut has_root_srv_desc = false;
         for u in &t.used {

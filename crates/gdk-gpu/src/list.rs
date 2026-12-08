@@ -1680,6 +1680,10 @@ extern "system" fn discard_resource(this: This, resource: This, region: *const u
     if crate::depth_touch::on() {
         crate::depth_touch::discard(this, resource, region);
     }
+    #[cfg(windows)]
+    if crate::metal::on() && region.is_null() {
+        crate::list::metal::discard_resource(this, resource);
+    }
 }
 
 /// The pixel shader depth order: ignored. mac: its raw arguments logged with

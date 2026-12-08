@@ -359,6 +359,9 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// Texture handles discarded via `DiscardResource(res, NULL)` whose next render-pass
+    /// attachment load can safely use `MTLLoadActionDontCare`.
+    discarded: Vec<Handle>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -1482,6 +1485,7 @@ impl Recording {
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
+        self.discarded.clear();
         self.end_pass();
         self.flush_compute_wave();
         if !self.texback_targets.is_empty() {
@@ -2061,6 +2065,10 @@ impl Recording {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
                         cval = c.color;
+                        self.discarded.retain(|&h| h != orig_tex);
+                    } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
+                        self.discarded.swap_remove(dpos);
+                        a.load = 2;
                     }
                     if layers > 1 && a.slice > 0
                         && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2098,6 +2106,11 @@ impl Recording {
                     s_load = 1;
                     sval = c.sval;
                 }
+                self.discarded.retain(|&h| h != orig_tex);
+            } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
+                self.discarded.swap_remove(dpos);
+                d_load = 2;
+                s_load = 2;
             }
             if layers > 1 && a.slice > 0
                 && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2445,6 +2458,22 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
     with_state(this, |r| r.close_with(uploads));
     crate::object::S_OK
+}
+
+/// Records a whole-resource `DiscardResource(resource, NULL)` hint so the next
+/// render pass binding this texture can use `MTLLoadActionDontCare`.
+pub(crate) fn discard_resource(this: This, resource: This) {
+    let Some(t) = crate::metal::texture::texture(resource) else {
+        return;
+    };
+    with_state(this, |r| {
+        if !r.open_pass_uses_handle(t.handle) {
+            r.pending_clears.retain(|c| c.tex.handle != t.handle && c.resource != resource);
+            if !r.discarded.contains(&t.handle) {
+                r.discarded.push(t.handle);
+            }
+        }
+    });
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
