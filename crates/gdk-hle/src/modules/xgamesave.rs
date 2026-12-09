@@ -967,6 +967,11 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    if hr != S_OK {
+        // Every failed save reaches the title here; log the ones the
+        // paths above did not already explain.
+        tracing::warn!(hr = format_args!("{:#010x}", hr as u32), "game save: submit failed");
+    }
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
