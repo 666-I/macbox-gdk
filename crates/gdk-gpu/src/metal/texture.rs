@@ -115,6 +115,9 @@ pub(crate) struct MetalTexture {
     uploading: AtomicBool,
     /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
     listed: AtomicBool,
+    /// Currently queued in [`UNTRIED`] awaiting upload (deduplicates concurrent
+    /// slot binds to the same streaming texture).
+    queued_untried: AtomicBool,
     live_slots: AtomicUsize,
     /// Last frame this texture was looked up or bound (`evict_unused` LRU).
     last_used: AtomicU64,
@@ -685,10 +688,47 @@ struct ViewedEntry {
 /// Textures a heap views: brought up to date before the frame's first
 /// submission ([`refresh_viewed`]).
 static VIEWED: RwLock<Vec<ViewedEntry>> = RwLock::new(Vec::new());
+/// Staging buffer for textures first bound in parallel `sync_heaps` workers so
+/// `add_slot` never takes `VIEWED.write()` during descriptor syncing.
+static HAS_NEW_VIEWED: AtomicBool = AtomicBool::new(false);
+static NEW_VIEWED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 /// Newly bound CPU-fed textures that have not been uploaded yet, so a mid-frame
 /// `sync_heaps` uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn enqueue_untried(t: &Arc<MetalTexture>) {
+    if !t.queued_untried.swap(true, Ordering::AcqRel) {
+        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(t.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+    }
+}
+
+fn drain_untried() -> Vec<Arc<MetalTexture>> {
+    if !HAS_UNTRIED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let items = {
+        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_UNTRIED.store(false, Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    for t in &items {
+        t.queued_untried.store(false, Ordering::Release);
+    }
+    items
+}
+
+fn drain_new_viewed() -> Vec<Arc<MetalTexture>> {
+    if !HAS_NEW_VIEWED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_NEW_VIEWED.store(false, Ordering::Release);
+    std::mem::take(&mut *q)
+}
 
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
@@ -710,8 +750,7 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
     if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
         t.needs_mip_upload.store(true, Ordering::Release);
         t.checked.store(u64::MAX, Ordering::Relaxed);
-        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        HAS_UNTRIED.store(true, Ordering::Release);
+        enqueue_untried(t);
     }
 }
 
@@ -729,11 +768,10 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
     if t.target {
         return false;
     }
-    if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::Relaxed) {
-        VIEWED
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(ViewedEntry { tex: t.clone(), bit: AtomicU32::new(u32::MAX) });
+    if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::AcqRel) {
+        let mut q = NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(t.clone());
+        HAS_NEW_VIEWED.store(true, Ordering::Release);
     }
     queue_upload(t)
 }
@@ -760,8 +798,7 @@ pub(crate) fn queue_upload(t: &Arc<MetalTexture>) -> bool {
         t.checked.store(u64::MAX, Ordering::Relaxed);
     }
     if stale || !tried {
-        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        HAS_UNTRIED.store(true, Ordering::Release);
+        enqueue_untried(t);
     }
     stale || !tried || t.needs_mip_upload.load(Ordering::Acquire)
 }
@@ -1028,13 +1065,10 @@ pub(crate) fn take_stale_binds() -> u64 {
 /// Uploads what changed of the CPU-fed textures mid-frame `sync_heaps` bound
 /// and queued ([`add_slot`]).
 pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
-    if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
+    let todo = drain_untried();
+    if todo.is_empty() {
         return Vec::new();
     }
-    let todo: Vec<Arc<MetalTexture>> = {
-        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
-    };
     let filtered: Vec<Arc<MetalTexture>> = todo.into_iter().filter(|t| !t.gpu_written.load(Ordering::Relaxed)).collect();
     let stale = filtered
         .iter()
@@ -1060,8 +1094,22 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 let mut cmds = Vec::new();
                 let mut batch = StagingBatch::default();
                 crate::watch::with_metal_physical_guard(|phys_map| {
-                    for dw in slice {
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
+                    let ranges: Vec<(usize, usize)> = slice
+                        .iter()
+                        .map(|dw| {
+                            let (s, l) = dw.tex.tracked_span();
+                            if dw.tex.layout.as_ref().is_some_and(|lay| {
+                                crate::watch::in_metal_physical_map(phys_map, dw.tex.memory, lay.size as usize)
+                            }) {
+                                (s, s + l)
+                            } else {
+                                (0, 0)
+                            }
+                        })
+                        .collect();
+                    let all_wraps = super::memory::wrapped_spans_batch(&ranges);
+                    for (dw, wraps) in slice.into_iter().zip(all_wraps) {
+                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps));
                     }
                 });
                 (cmds, batch.finish())
@@ -1094,16 +1142,15 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let timed = super::queue::stats_timing_on();
     // Drain newly-bound / mip-upgraded textures directly into `out` so fast
     // read-only `VIEWED` scans never miss an `UNTRIED` / `needs_mip_upload` update.
-    let mut initial_untried: Vec<Arc<MetalTexture>> = if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
-        let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
-    } else {
-        Vec::new()
-    };
+    let mut initial_untried = drain_untried();
+    let new_viewed = drain_new_viewed();
     let t_scan = timed.then(std::time::Instant::now);
     let sweep_dead = frame.is_multiple_of(8);
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = if sweep_dead {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
+        if !new_viewed.is_empty() {
+            viewed.extend(new_viewed.into_iter().map(|tex| ViewedEntry { tex, bit: AtomicU32::new(u32::MAX) }));
+        }
         if viewed.is_empty() && initial_untried.is_empty() {
             return Vec::new();
         }
@@ -1181,6 +1228,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         (out, detach)
     } else {
+        if !new_viewed.is_empty() {
+            let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
+            viewed.extend(new_viewed.into_iter().map(|tex| ViewedEntry { tex, bit: AtomicU32::new(u32::MAX) }));
+        }
         let viewed = VIEWED.read().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() && initial_untried.is_empty() {
             return Vec::new();
@@ -1315,9 +1366,23 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 let mut batch = StagingBatch::default();
                 let mut false_dirty = 0u64;
                 crate::watch::with_metal_physical_guard(|phys_map| {
-                    for dw in slice {
+                    let ranges: Vec<(usize, usize)> = slice
+                        .iter()
+                        .map(|dw| {
+                            let (s, l) = dw.tex.tracked_span();
+                            if dw.tex.layout.as_ref().is_some_and(|lay| {
+                                crate::watch::in_metal_physical_map(phys_map, dw.tex.memory, lay.size as usize)
+                            }) {
+                                (s, s + l)
+                            } else {
+                                (0, 0)
+                            }
+                        })
+                        .collect();
+                    let all_wraps = super::memory::wrapped_spans_batch(&ranges);
+                    for (dw, wraps) in slice.into_iter().zip(all_wraps) {
                         let before = cmds.len();
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
+                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map), Some(&wraps));
                         if cmds.len() == before {
                             false_dirty += 1;
                         }
@@ -1770,6 +1835,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         sum: AtomicU64::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
+        queued_untried: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
@@ -2020,6 +2086,98 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h3 = 0x517c_c1b7_2722_0a95u64;
     let mut nz = 0u64;
     let mut blocks = bytes.chunks_exact(32);
+    for b in &mut blocks {
+        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
+        nz |= w0 | w1 | w2 | w3;
+        h0 = (h0 ^ w0).wrapping_mul(PRIME);
+        h1 = (h1 ^ w1).wrapping_mul(PRIME);
+        h2 = (h2 ^ w2).wrapping_mul(PRIME);
+        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+    }
+    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
+    let mut tail = blocks.remainder().chunks_exact(8);
+    for c in &mut tail {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        nz |= w;
+        h = (h ^ w).wrapping_mul(PRIME);
+    }
+    for &b in tail.remainder() {
+        nz |= u64::from(b);
+        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    if nz == 0 { 1 } else { h | 4 }
+}
+
+/// Computes [`hash_bytes`] over `sub_bytes` and simultaneously hashes each
+/// sorted, disjoint, 32-byte-aligned contained 64 KiB page slice `(pi, rel_lo, rel_hi)`
+/// in a single linear memory pass (bit-for-bit identical to separate calls).
+fn hash_sub_and_pages(sub_bytes: &[u8], rel_pages: &[(usize, usize, usize)], page_out: &mut Vec<(usize, u64)>) -> u64 {
+    if rel_pages.is_empty() {
+        return hash_bytes(sub_bytes);
+    }
+    let aligned = rel_pages.iter().all(|&(_, rlo, rhi)| (rlo & 31) == 0 && (rhi & 31) == 0 && rlo <= rhi && rhi <= sub_bytes.len());
+    if !aligned {
+        let h = hash_bytes(sub_bytes);
+        if h == 1 {
+            for &(pi, _, _) in rel_pages {
+                page_out.push((pi, 1));
+            }
+        } else {
+            for &(pi, rlo, rhi) in rel_pages {
+                page_out.push((pi, hash_bytes(&sub_bytes[rlo..rhi])));
+            }
+        }
+        return h;
+    }
+    const PRIME: u64 = 0x0100_0000_01b3;
+    const INIT0: u64 = 0xcbf2_9ce4_8422_2325;
+    const INIT1: u64 = 0xaf63_dc4c_8601_ec8c;
+    const INIT2: u64 = 0x9e37_79b9_7f4a_7c15;
+    const INIT3: u64 = 0x517c_c1b7_2722_0a95;
+    let (mut h0, mut h1, mut h2, mut h3, mut nz) = (INIT0, INIT1, INIT2, INIT3, 0u64);
+    let mut pos = 0usize;
+    for &(pi, rlo, rhi) in rel_pages {
+        for b in sub_bytes[pos..rlo].chunks_exact(32) {
+            let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
+            nz |= w0 | w1 | w2 | w3;
+            h0 = (h0 ^ w0).wrapping_mul(PRIME);
+            h1 = (h1 ^ w1).wrapping_mul(PRIME);
+            h2 = (h2 ^ w2).wrapping_mul(PRIME);
+            h3 = (h3 ^ w3).wrapping_mul(PRIME);
+        }
+        let (mut p0, mut p1, mut p2, mut p3, mut pnz) = (INIT0, INIT1, INIT2, INIT3, 0u64);
+        for b in sub_bytes[rlo..rhi].chunks_exact(32) {
+            let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
+            let u = w0 | w1 | w2 | w3;
+            nz |= u;
+            pnz |= u;
+            h0 = (h0 ^ w0).wrapping_mul(PRIME);
+            h1 = (h1 ^ w1).wrapping_mul(PRIME);
+            h2 = (h2 ^ w2).wrapping_mul(PRIME);
+            h3 = (h3 ^ w3).wrapping_mul(PRIME);
+            p0 = (p0 ^ w0).wrapping_mul(PRIME);
+            p1 = (p1 ^ w1).wrapping_mul(PRIME);
+            p2 = (p2 ^ w2).wrapping_mul(PRIME);
+            p3 = (p3 ^ w3).wrapping_mul(PRIME);
+        }
+        let ph = if pnz == 0 {
+            1
+        } else {
+            (((p0 ^ p1.rotate_left(17)).wrapping_mul(PRIME) ^ p2.rotate_left(31)).wrapping_mul(PRIME) ^ p3.rotate_left(47)) | 4
+        };
+        page_out.push((pi, ph));
+        pos = rhi;
+    }
+    let mut blocks = sub_bytes[pos..].chunks_exact(32);
     for b in &mut blocks {
         let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
@@ -2296,6 +2454,7 @@ impl MetalTexture {
                         sum: AtomicU64::new(0),
                         uploading: AtomicBool::new(false),
                         listed: AtomicBool::new(false),
+                        queued_untried: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
@@ -2456,7 +2615,7 @@ impl MetalTexture {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None, None);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -2474,7 +2633,7 @@ impl MetalTexture {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, true)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None);
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch, None, None);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -2542,7 +2701,7 @@ impl MetalTexture {
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None);
+        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None, None);
     }
 
     fn detile_dirty_with_map(
@@ -2551,8 +2710,9 @@ impl MetalTexture {
         cmds: &mut Vec<UploadCmd>,
         batch: &mut StagingBatch,
         phys_map: Option<&std::collections::BTreeMap<usize, usize>>,
+        pre_wraps: Option<&[(usize, usize)]>,
     ) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map);
+        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map, pre_wraps);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2566,6 +2726,7 @@ impl MetalTexture {
         cmds: &mut Vec<UploadCmd>,
         batch: &mut StagingBatch,
         phys_map: Option<&std::collections::BTreeMap<usize, usize>>,
+        pre_wraps: Option<&[(usize, usize)]>,
     ) {
         let Some(layout) = self.layout.as_ref() else {
             self.uploading.store(false, Ordering::Release);
@@ -2669,12 +2830,18 @@ impl MetalTexture {
         let fast_verify = VERIFY_FAST.load(Ordering::Relaxed);
         let mut zero_hits = 0u64;
         let mut run_with_phys = |in_direct_res: bool| {
-        // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
-        // taking `WRAPS.read()` per dirty page and per subresource.
-        let wrapped_spans: Vec<(usize, usize)> = if in_direct_res {
-            super::memory::wrapped_spans_in(track_start, track_end)
+        // Use the bucket-batched wrap snapshot when available so parallel workers
+        // do not bounce on `WRAPS.read()` per dirty texture.
+        let owned_wraps: Vec<(usize, usize)>;
+        let wrapped_spans: &[(usize, usize)] = if in_direct_res {
+            if let Some(pre) = pre_wraps {
+                pre
+            } else {
+                owned_wraps = super::memory::wrapped_spans_in(track_start, track_end);
+                &owned_wraps
+            }
         } else {
-            Vec::new()
+            &[]
         };
         let span_unwrapped = |lo: usize, hi: usize| -> bool {
             if !in_direct_res || lo >= hi {
@@ -2889,6 +3056,9 @@ impl MetalTexture {
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            let mut first_upload_page_hashes: Vec<(usize, usize, u64)> = Vec::new();
+            let mut rel_pages: Vec<(usize, usize, usize)> = Vec::new();
+            let mut sub_pages_out: Vec<(usize, u64)> = Vec::new();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -2947,17 +3117,50 @@ impl MetalTexture {
                     && is_tracked
                     && st.hashes[sub] != 0
                     && changed_pages.iter().any(|&(_, olo, ohi, _)| olo >= a && ohi <= b);
+                let is_first_sub = is_tracked && first_upload_subs.contains(&sub);
                 let hash = if confirmed_by_page {
                     2
                 } else {
-                    let h = hash_bytes(&tiled[a..b]);
+                    let h = if is_first_sub {
+                        rel_pages.clear();
+                        sub_pages_out.clear();
+                        let p0 = (memory + a) / page;
+                        let p1 = (memory + b).div_ceil(page);
+                        for p in p0..p1 {
+                            if p >= first_page && p - first_page < num_pages {
+                                let pi = p - first_page;
+                                let (olo, ohi) = page_range(pi);
+                                if olo >= a && ohi <= b {
+                                    if st.unmapped.contains(&p) {
+                                        sub_pages_out.push((pi, 1));
+                                    } else {
+                                        rel_pages.push((pi, olo - a, ohi - a));
+                                    }
+                                }
+                            }
+                        }
+                        hash_sub_and_pages(&tiled[a..b], &rel_pages, &mut sub_pages_out)
+                    } else {
+                        hash_bytes(&tiled[a..b])
+                    };
                     if tried && st.hashes[sub] != 2 && st.hashes[sub] == h {
                         continue;
                     }
                     if !tried && h == 1 {
-                        // Fresh Metal private textures already contain zeros.
+                        // Fresh Metal private textures already contain zeros;
+                        // commit all-zero page hashes now without re-hashing.
                         st.hashes[sub] = 1;
+                        if is_first_sub {
+                            for &(pi, ph) in &sub_pages_out {
+                                st.page_hashes[pi] = ph;
+                            }
+                        }
                         continue;
+                    }
+                    if is_first_sub {
+                        for &(pi, ph) in &sub_pages_out {
+                            first_upload_page_hashes.push((sub, pi, ph));
+                        }
                     }
                     h
                 };
@@ -3007,27 +3210,11 @@ impl MetalTexture {
                 uploaded_any = true;
             }
             if is_tracked {
-                // Record page hashes for newly uploaded full subresources (only pages
-                // wholly contained inside that subresource's span).
-                for sub in first_upload_subs {
-                    if failed_subs.contains(&sub) {
-                        continue;
-                    }
-                    let (a, b) = span(sub);
-                    let p0 = (memory + a) / page;
-                    let p1 = (memory + b).div_ceil(page);
-                    for p in p0..p1 {
-                        if p >= first_page && p - first_page < num_pages {
-                            let pi = p - first_page;
-                            let (olo, ohi) = page_range(pi);
-                            if olo >= a && ohi <= b {
-                                st.page_hashes[pi] = if st.unmapped.contains(&p) {
-                                    1
-                                } else {
-                                    hash_bytes(&tiled[olo..ohi])
-                                };
-                            }
-                        }
+                // Commit single-pass page hashes for newly uploaded full
+                // subresources unless that subresource failed to detile/stage.
+                for (sub, pi, ph) in first_upload_page_hashes {
+                    if !failed_subs.contains(&sub) {
+                        st.page_hashes[pi] = ph;
                     }
                 }
                 // Commit changed page hashes unless an overlapping subresource failed.
@@ -3280,10 +3467,49 @@ mod tests {
         }
         assert_eq!(m.errors(), 0);
         remove_slot(&tex);
+        NEW_VIEWED.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !Arc::ptr_eq(t, &tex));
         VIEWED.write().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(&e.tex, &tex));
         drop(tex.take_tracked());
         drop(tex);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn hash_sub_and_pages_matches_separate_hash_bytes_bit_for_bit() {
+        let page = crate::watch::PAGE;
+        let mut buf = vec![0u8; page * 3 + 77];
+        // Leave page 1 all zeros, fill prefix, page 0, page 2, and unaligned tail.
+        for (i, b) in buf[..64].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(1);
+        }
+        for (i, b) in buf[64..64 + page].iter_mut().enumerate() {
+            *b = ((i ^ (i >> 7)) as u8).wrapping_add(3);
+        }
+        for (i, b) in buf[64 + 2 * page..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(19).wrapping_add(7);
+        }
+        let rel_pages = [
+            (0usize, 64usize, 64 + page),
+            (1usize, 64 + page, 64 + 2 * page),
+        ];
+        let mut out = Vec::new();
+        let combined = hash_sub_and_pages(&buf, &rel_pages, &mut out);
+        assert_eq!(combined, hash_bytes(&buf));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], (0, hash_bytes(&buf[64..64 + page])));
+        assert_eq!(out[1], (1, 1), "all-zero page must hash to sentinel 1");
+
+        // All-zero subresource: combined hash and every page hash equal 1.
+        let zeros = vec![0u8; page * 2 + 128];
+        out.clear();
+        assert_eq!(hash_sub_and_pages(&zeros, &[(0, 64, 64 + page)], &mut out), 1);
+        assert_eq!(out, [(0, 1)]);
+
+        // Unaligned fallback path also matches bit-for-bit.
+        out.clear();
+        let unaligned_rel = [(0usize, 13usize, 13 + page)];
+        assert_eq!(hash_sub_and_pages(&buf, &unaligned_rel, &mut out), hash_bytes(&buf));
+        assert_eq!(out, [(0, hash_bytes(&buf[13..13 + page]))]);
     }
 }

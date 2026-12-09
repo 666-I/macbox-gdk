@@ -2450,11 +2450,10 @@ pub(crate) fn range_unwrapped(lo: usize, hi: usize) -> bool {
 /// Returns merged, sorted `[start, end)` intervals of live wraps overlapping
 /// `[lo, hi)` under a single `WRAPS.read()` hold so texture refresh can test
 /// many pages and subresources without repeated lock acquisitions.
-pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+fn wrapped_spans_in_map(map: &WrapsTable, lo: usize, hi: usize) -> Vec<(usize, usize)> {
     if lo >= hi {
         return Vec::new();
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(usize, usize)> = Vec::new();
     let start_key = map
         .range(..=lo)
@@ -2473,6 +2472,27 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    if lo >= hi {
+        return Vec::new();
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    wrapped_spans_in_map(&map, lo, hi)
+}
+
+/// Snapshots live wrapped spans for a batch of `[lo, hi)` ranges under a single
+/// `WRAPS.read()` hold, avoiding per-texture lock bouncing across detile workers.
+pub(crate) fn wrapped_spans_batch(ranges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    ranges
+        .iter()
+        .map(|&(lo, hi)| wrapped_spans_in_map(&map, lo, hi))
+        .collect()
 }
 
 /// Frames since last use that split [`age_buckets`]: up to 60, 300 and
