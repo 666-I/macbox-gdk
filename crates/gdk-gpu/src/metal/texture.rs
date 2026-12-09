@@ -1693,13 +1693,14 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
     }
     let t = Arc::new(make(memory, desc, more, eff_min_mip)?);
     let inserted_new = map.insert(key, t.clone());
-    if !t.target {
-        TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
-    }
+    // Targets count too, as in `evict_unused`'s recount and the evictions.
+    TOTAL_TEX_BYTES.fetch_add(t.est_bytes, Ordering::Relaxed);
     if let Some(old) = inserted_new {
-        if !old.target {
-            TOTAL_TEX_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(old.est_bytes))).ok();
-        }
+        TOTAL_TEX_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(old.est_bytes))
+            })
+            .ok();
         old.evicted.store(true, Ordering::Release);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -3238,6 +3239,46 @@ mod tests {
         let fed = make(mem as usize, &desc_of(RGBA8_UNORM, 0), 0, 0).expect("a texture");
         assert!(!fed.target);
         assert_eq!(fed.title_bytes, 0);
+    }
+
+    /// `TOTAL_TEX_BYTES` counts every texture in `TEXTURES`, targets included
+    /// (as `evict_unused` recounts it and `forget_at` subtracts it): making a
+    /// render target adds its bytes, and forgetting it takes them back off.
+    #[test]
+    fn a_new_target_counts_toward_the_texture_bytes() {
+        let name = "a_new_target_counts_toward_the_texture_bytes";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const D16_UNORM: u32 = 55;
+        let resource = crate::resource::test_texture(256, 256, D16_UNORM, 0);
+        let (_, mut depth) = crate::resource::texture_memory(resource).expect("desc");
+        depth.flags = DEPTH_FLAG;
+        // SAFETY: a fresh allocation of ours, as the runtime's pools are.
+        let mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                1 << 20,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!mem.is_null());
+        let before = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
+        let target = texture_of(mem as usize, &depth, 0).expect("a depth target");
+        assert!(target.target);
+        let made = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
+        assert_eq!(
+            made,
+            before + target.est_bytes,
+            "{name}: the target's bytes were not counted"
+        );
+        drop(target);
+        forget_at(mem as u64);
+        let after = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
+        assert_eq!(after, before, "{name}: the count drifted");
     }
 
     /// What `evict_unused` takes from the targets it saw: an unreferenced one
