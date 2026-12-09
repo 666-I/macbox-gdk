@@ -7457,8 +7457,8 @@ impl<'a> Lower<'a> {
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
+                    "v_max_f32" => self.max_min_for(inst, true, a, bb),
+                    _ => self.max_min_for(inst, false, a, bb),
                 };
                 float(self, r)
             }
@@ -7509,17 +7509,7 @@ impl<'a> Lower<'a> {
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
-                    _ => self.med3(a, bb, cc),
-                };
+                let r = self.max_min3_for(inst, name, a, bb, cc);
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
@@ -11300,7 +11290,7 @@ impl<'a> Lower<'a> {
                 let (cond, taken, not_taken) =
                     if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
                         let stay = self
-                            .lockstep_stay(gb)
+                            .lockstep_stay(b, gb)
                             .map_err(|w| unsupported(offset, w))?;
                         (stay, gb.stay, gb.exit)
                     } else {

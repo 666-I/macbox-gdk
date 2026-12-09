@@ -3050,7 +3050,7 @@ static int dxil_has_fp64(u64 dxil, u64 len)
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, per-shader FP64 emulation, and family workarounds
 // for the highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64)
+static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int is_compute)
 {
     int family = gpu_family;
     int fast = fast_ir_mode();
@@ -3061,15 +3061,15 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64)
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
     if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, (fast == 2 || !need_fp64) ? 0 : 1);
-    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
-    if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
+    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, is_compute ? 0 : 1);
+    if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, is_compute ? 0 : 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
 }
 
 // How convert() takes a program: by itself, or as one of the converter's
 // geometry emulation: a vertex program feeding a geometry program (its
 // object function) or the geometry program (a mesh function).
-enum { PLAIN = 0, EMULATED_VERTEX = 1, EMULATED_GEOMETRY = 2 };
+enum { PLAIN = 0, EMULATED_VERTEX = 1, EMULATED_GEOMETRY = 2, COMPUTE_PLAIN = 3 };
 
 // The attribute index the converter gave vertex input `name` (its
 // "vertex_inputs" entry's "index"), or -1 if the program reads no such input.
@@ -3188,7 +3188,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len));
+        configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode == COMPUTE_PLAIN);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -3198,7 +3198,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             // IRDualSourceBlendingConfigurationForceEnabled.
             ir.DualSource(compiler, 1);
         }
-        if (mode != PLAIN) {
+        if (mode == EMULATED_VERTEX || mode == EMULATED_GEOMETRY) {
             if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
@@ -3289,7 +3289,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
 
     if (json) *json = reflected;
     NSError *error = nil;
-    if (mode == PLAIN) {
+    if (mode == PLAIN || mode == COMPUTE_PLAIN) {
         id<MTLFunction> function = [library newFunctionWithName:entry];
         if (!function) snprintf(err, errlen, "no function: %s", error.localizedDescription.UTF8String ?: "");
         return function;
@@ -3450,7 +3450,7 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLFunction> function = nil;
         if (a->kind == 0) {
             NSString *json = nil;
-            function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+            function = convert_as(a->dxil, a->len, COMPUTE_PLAIN, NULL, 0, a->err, sizeof(a->err), &json);
             a->convert_us = (now_ns() - t) / 1000;
             if (!function) return 0;
             three(json, "tg_size", &a->threads_x);

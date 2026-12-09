@@ -84,15 +84,131 @@ struct Ray {
 
 impl Lower<'_> {
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let (nodes, node, ray, out, guard) = self.bvh_setup(b, i, inst)?;
+        if self.x.mac.bvh_miss {
+            let c = self.cur;
+            let seven = self.s.m.i32(7);
+            let ty = self.s.m.bin(c, Bin::And, node, seven);
+            let four = self.s.m.i32(4);
+            let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
+            let none = self.s.m.i32(INVALID);
+            for (k, miss) in TRIANGLE_MISS.into_iter().enumerate() {
+                let m = self.s.m.i32(miss);
+                let x = self.s.m.select(c, is_tri, m, none);
+                self.write(inst, Reg::V(out + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // Inactive lanes may hold any pointer: they read nothing.
+        let at = self.begin_guarded(guard);
+        let r = self.bvh_lanes(&nodes, node, &ray);
+        let r = match r {
+            Ok(r) => r,
+            Err(why) => {
+                self.end_guarded(at, &[]);
+                return Err(why);
+            }
+        };
+        let zero = self.s.m.i32(0);
+        let r = self.end_guarded(at, &r.map(|x| (x, zero)));
+        for (k, &x) in r.iter().enumerate() {
+            self.write(inst, Reg::V(out + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    /// Paired wave64 BVH intersection: runs a 2-iteration DXIL loop over the
+    /// lower and upper console lanes so `bvh_lanes()` (~300 instructions) is
+    /// emitted ONCE instead of inlined twice, halving BVH DXIL size and keeping
+    /// `lo`/`hi` scratch VGPR lifetimes non-overlapping.
+    pub(super) fn paired_bvh(&mut self, b: usize, i: usize, inst: &Inst) -> Result<bool, Why> {
+        if self.x.mac.bvh_miss {
+            return Ok(false);
+        }
+        let lo = self.bvh_setup(b, i, inst)?;
+        self.swap_lanes();
+        let hi_res = self.bvh_setup(b, i, inst);
+        self.swap_lanes();
+        let hi = hi_res?;
+        let compatible = match (&lo.0, &hi.0) {
+            (Nodes::Raw(_), Nodes::Raw(_)) => true,
+            (Nodes::Buffer(h0, _), Nodes::Buffer(h1, _)) => h0 == h1,
+            _ => false,
+        };
+        if !compatible {
+            return Ok(false);
+        }
+        let (nodes_lo, node_lo, ray_lo, out, guard_lo) = lo;
+        let (nodes_hi, node_hi, ray_hi, _, guard_hi) = hi;
+        let pre = self.cur;
+        let head = self.s.m.new_block();
+        let done = self.s.m.new_block();
+        self.s.m.terminate(pre, super::Term::Br(head));
+        self.cur = head;
+
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let half = self.s.m.phi(head, i32t);
+        let lo_phis: [V; 4] = std::array::from_fn(|_| self.s.m.phi(head, i32t));
+        let is_hi = self.s.m.cmp(head, pred::NE, half, zero);
+
+        let sel_node = self.s.m.select(head, is_hi, node_hi, node_lo);
+        let sel_ray = Ray {
+            extent: self.s.m.select(head, is_hi, ray_hi.extent, ray_lo.extent),
+            origin: std::array::from_fn(|a| self.s.m.select(head, is_hi, ray_hi.origin[a], ray_lo.origin[a])),
+            dir: std::array::from_fn(|a| self.s.m.select(head, is_hi, ray_hi.dir[a], ray_lo.dir[a])),
+            inv: std::array::from_fn(|a| self.s.m.select(head, is_hi, ray_hi.inv[a], ray_lo.inv[a])),
+        };
+        let sel_nodes = match (nodes_lo, nodes_hi) {
+            (Nodes::Raw(a0), Nodes::Raw(a1)) => Nodes::Raw(self.s.m.select(head, is_hi, a1, a0)),
+            (Nodes::Buffer(h, o0), Nodes::Buffer(_, o1)) => {
+                Nodes::Buffer(h, self.s.m.select(head, is_hi, o1, o0))
+            }
+            _ => unreachable!(),
+        };
+        let on = self.s.m.bool(true);
+        let sel_guard = match (guard_lo, guard_hi) {
+            (None, None) => None,
+            (g0, g1) => Some(self.s.m.select(head, is_hi, g1.unwrap_or(on), g0.unwrap_or(on))),
+        };
+
+        let at = self.begin_guarded(sel_guard);
+        let r = self.bvh_lanes(&sel_nodes, sel_node, &sel_ray);
+        let r = match r {
+            Ok(r) => r,
+            Err(why) => {
+                self.end_guarded(at, &[]);
+                return Err(why);
+            }
+        };
+        let r = self.end_guarded(at, &r.map(|x| (x, zero)));
+        let tail = self.cur;
+        let next_lo: [V; 4] = std::array::from_fn(|k| self.s.m.select(tail, is_hi, lo_phis[k], r[k]));
+        self.s.m.set_phi(half, vec![(zero, pre), (one, tail)]);
+        for k in 0..4 {
+            self.s.m.set_phi(lo_phis[k], vec![(zero, pre), (next_lo[k], tail)]);
+        }
+        self.s.m.terminate(tail, super::Term::CondBr(is_hi, done, head));
+        self.cur = done;
+
+        for (k, &x) in next_lo.iter().enumerate() {
+            self.write(inst, Reg::V(out + k as u8), x, guard_lo);
+        }
+        self.swap_lanes();
+        for (k, &x) in r.iter().enumerate() {
+            self.write(inst, Reg::V(out + k as u8), x, guard_hi);
+        }
+        self.swap_lanes();
+        Ok(true)
+    }
+
+    fn bvh_setup(&mut self, b: usize, i: usize, inst: &Inst) -> Result<(Nodes, V, Ray, u8, Option<V>), Why> {
         let Fields::Image {
-            data,
-            addr,
-            rsrc,
-            a16,
-            ..
+            data, rsrc, addr, a16, ..
         } = &inst.fields
         else {
-            unreachable!()
+            return Err("a BVH intersection");
         };
         if *a16 {
             return Err("a BVH intersection with 16-bit directions");
@@ -129,24 +245,8 @@ impl Lower<'_> {
             return Err("a BVH intersection result");
         };
         let guard = self.guard(b, i)?;
-        // Mac (`Mac::bvh_miss`, after upstream 24a479d3): no node is
-        // read; by the pointer's type, a triangle node gives the triangle
-        // miss `(+inf, 1, 0, 0)` and any other node four `0xffffffff` (a box
-        // without children, as instance and procedural nodes), so a walk
-        // ends at its first node.
         if self.x.mac.bvh_miss {
-            let c = self.cur;
-            let seven = self.s.m.i32(7);
-            let ty = self.s.m.bin(c, Bin::And, node, seven);
-            let four = self.s.m.i32(4);
-            let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
-            let none = self.s.m.i32(INVALID);
-            for (k, miss) in TRIANGLE_MISS.into_iter().enumerate() {
-                let m = self.s.m.i32(miss);
-                let x = self.s.m.select(c, is_tri, m, none);
-                self.write(inst, Reg::V(out + k as u8), x, guard);
-            }
-            return Ok(());
+            return Ok((Nodes::Raw(self.s.m.i32(0)), node, ray, out, guard));
         }
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -155,8 +255,6 @@ impl Lower<'_> {
         let lo = self.s.m.bin(c, Bin::And, node, not7);
         let nodes = match self.descriptors.get(&((b, i), false)).copied() {
             Some(src) if matches!(src, Source::Built { .. }) => {
-                // shortcut: the root address is taken to be 256-byte aligned
-                // (the descriptor drops its low byte, not known here).
                 let (k, dynamic) = self.built_offset(src)?;
                 let three = self.s.m.i32(3);
                 let mut at = self.s.m.bin(c, Bin::Shl, lo, three);
@@ -165,7 +263,6 @@ impl Lower<'_> {
                 if let Some(d) = dynamic {
                     at = self.s.m.bin(c, Bin::Add, at, d);
                 }
-                // A root view is title memory there (bounds-checked).
                 match self.root_address(src) {
                     Some((root_lo, root_hi)) => {
                         self.s.flags |= super::flags::INT64;
@@ -179,7 +276,6 @@ impl Lower<'_> {
             }
             Some(_) => return Err("a BVH descriptor"),
             None => {
-                // base = (dword 0 | dword 1 bits 0-7 << 32) << 8.
                 let Operand::Scalar { code, .. } = *rsrc else {
                     return Err("a BVH descriptor");
                 };
@@ -201,22 +297,7 @@ impl Lower<'_> {
                 Nodes::Raw(self.s.m.bin(c, Bin::Add, base, off))
             }
         };
-        // Inactive lanes may hold any pointer: they read nothing.
-        let at = self.begin_guarded(guard);
-        let r = self.bvh_lanes(&nodes, node, &ray);
-        let r = match r {
-            Ok(r) => r,
-            Err(why) => {
-                self.end_guarded(at, &[]);
-                return Err(why);
-            }
-        };
-        let zero = self.s.m.i32(0);
-        let r = self.end_guarded(at, &r.map(|x| (x, zero)));
-        for (k, &x) in r.iter().enumerate() {
-            self.write(inst, Reg::V(out + k as u8), x, guard);
-        }
-        Ok(())
+        Ok((nodes, node, ray, out, guard))
     }
 
     /// The four result dwords of `ray` against the node `node` points to.
@@ -376,7 +457,7 @@ impl Lower<'_> {
             let b32 = self.s.m.new_block();
             let merge = self.s.m.new_block();
             self.s.m.terminate(c, super::Term::CondBr(is16, b16, b32));
-            let eval_branch = |l: &mut Self, blk: usize, is_f16: bool| -> [V; 4] {
+            let eval_branch = |l: &mut Self, blk: usize, is_f16: bool| -> ([V; 4], [V; 4]) {
                 l.cur = blk;
                 let mut ch = [none; 4];
                 let mut ky = [zero; 4];
@@ -425,32 +506,39 @@ impl Lower<'_> {
                     ch[i] = l.s.m.select(blk, hit, w[i], none);
                     ky[i] = near;
                 }
-                // GPURT's network: a valid child moves before a farther or invalid one.
-                for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
-                    let valid_b = l.s.m.cmp(blk, pred::NE, ch[b], none);
-                    let closer = l.s.m.cmp(blk, pred::OLT, ky[b], ky[a]);
-                    let move_b = l.s.m.bin(blk, Bin::And, valid_b, closer);
-                    let invalid_a = l.s.m.cmp(blk, pred::EQ, ch[a], none);
-                    let swap = l.s.m.bin(blk, Bin::Or, move_b, invalid_a);
-                    let (ca, cb) = (ch[a], ch[b]);
-                    ch[a] = l.s.m.select(blk, swap, cb, ca);
-                    ch[b] = l.s.m.select(blk, swap, ca, cb);
-                    let (ka, kb) = (ky[a], ky[b]);
-                    ky[a] = l.s.m.select(blk, swap, kb, ka);
-                    ky[b] = l.s.m.select(blk, swap, ka, kb);
-                }
                 l.s.m.terminate(blk, super::Term::Br(merge));
-                ch
+                (ch, ky)
             };
-            let c16 = eval_branch(self, b16, true);
-            let c32 = eval_branch(self, b32, false);
+            let (c16, k16) = eval_branch(self, b16, true);
+            let (c32, k32) = eval_branch(self, b32, false);
             self.cur = merge;
-            let i32t = self.s.t.i32;
-            return std::array::from_fn(|i| {
+            let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+            let mut ch: [V; 4] = std::array::from_fn(|i| {
                 let p = self.s.m.phi(merge, i32t);
                 self.s.m.set_phi(p, vec![(c16[i], b16), (c32[i], b32)]);
                 p
             });
+            let mut ky: [V; 4] = std::array::from_fn(|i| {
+                let p = self.s.m.phi(merge, f32t);
+                self.s.m.set_phi(p, vec![(k16[i], b16), (k32[i], b32)]);
+                p
+            });
+            // GPURT's network emitted once after merging box16/box32:
+            // a valid child moves before a farther or invalid one.
+            for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+                let valid_b = self.s.m.cmp(merge, pred::NE, ch[b], none);
+                let closer = self.s.m.cmp(merge, pred::OLT, ky[b], ky[a]);
+                let move_b = self.s.m.bin(merge, Bin::And, valid_b, closer);
+                let invalid_a = self.s.m.cmp(merge, pred::EQ, ch[a], none);
+                let swap = self.s.m.bin(merge, Bin::Or, move_b, invalid_a);
+                let (ca, cb) = (ch[a], ch[b]);
+                ch[a] = self.s.m.select(merge, swap, cb, ca);
+                ch[b] = self.s.m.select(merge, swap, ca, cb);
+                let (ka, kb) = (ky[a], ky[b]);
+                ky[a] = self.s.m.select(merge, swap, kb, ka);
+                ky[b] = self.s.m.select(merge, swap, ka, kb);
+            }
+            return ch;
         }
         {
         for i in 0..4 {

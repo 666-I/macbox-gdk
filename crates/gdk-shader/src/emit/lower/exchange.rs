@@ -710,6 +710,7 @@ impl Lower<'_> {
     /// wave of the thread group so all threads take `stay` or `exit` together.
     pub(super) fn lockstep_stay(
         &mut self,
+        block: usize,
         gb: super::super::lockstep::GroupBranch,
     ) -> Result<V, Why> {
         if self.paired {
@@ -727,17 +728,24 @@ impl Lower<'_> {
             .product();
         let host_waves = threads.div_ceil(32);
         let i32t = self.s.t.i32;
-        let slots = match self.exchange.lockstep_slots {
-            Some(g) => g,
-            None => {
-                if !self.exchange_takes(host_waves * 4) {
-                    return Err("lockstep branch shared memory exceeds 32 KiB");
+        let looped = self.lockstep.is_none_or(|l| l.looped[block]);
+        let (slots, need_post_barrier) = if !looped && self.exchange_takes(host_waves * 4) {
+            let arr = self.s.m.array(host_waves, i32t);
+            (self.s.m.global(&format!("lockstep_{block}"), arr, 3), false)
+        } else {
+            let g = match self.exchange.lockstep_slots {
+                Some(g) => g,
+                None => {
+                    if !self.exchange_takes(host_waves * 4) {
+                        return Err("lockstep branch shared memory exceeds 32 KiB");
+                    }
+                    let arr = self.s.m.array(host_waves, i32t);
+                    let g = self.s.m.global("lockstep", arr, 3);
+                    self.exchange.lockstep_slots = Some(g);
+                    g
                 }
-                let arr = self.s.m.array(host_waves, i32t);
-                let g = self.s.m.global("lockstep", arr, 3);
-                self.exchange.lockstep_slots = Some(g);
-                g
-            }
+            };
+            (g, true)
         };
         let c = self.cur;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -822,8 +830,11 @@ impl Lower<'_> {
                 combined = self.s.m.bin(c, Bin::Or, combined, v);
             }
         }
-        // Finish all loads before the next lockstep branch or loop round stores.
-        self.exchange_barrier(c);
+        // Finish all loads before the next lockstep branch or loop round stores
+        // (skipped when this non-looped branch owns a dedicated slot).
+        if need_post_barrier {
+            self.exchange_barrier(c);
+        }
         let rhs = self.s.m.i32(cmp_rhs);
         Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
     }

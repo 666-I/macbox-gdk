@@ -23,6 +23,106 @@ impl ValueReaders {
         }
         Self { phis, insts }
     }
+
+    pub(super) fn float_only_consumers(&self, p: &Program, val: Value) -> bool {
+        if self.phis.get(&val).is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        let Some(sites) = self.insts.get(&val) else {
+            return false;
+        };
+        !sites.is_empty()
+            && sites.iter().all(|&(ub, ui)| {
+                let u = &p.blocks[ub].insts[ui];
+                matches!(u.fields, Fields::Valu(_))
+                    && matches!(
+                        u.name(),
+                        "v_add_f32"
+                            | "v_sub_f32"
+                            | "v_subrev_f32"
+                            | "v_mul_f32"
+                            | "v_fma_f32"
+                            | "v_fmaak_f32"
+                            | "v_fmamk_f32"
+                            | "v_fmac_f32"
+                            | "v_mad_f32"
+                            | "v_madak_f32"
+                            | "v_madmk_f32"
+                            | "v_mac_f32"
+                            | "v_max_f32"
+                            | "v_min_f32"
+                            | "v_max3_f32"
+                            | "v_min3_f32"
+                            | "v_med3_f32"
+                            | "v_rcp_f32"
+                            | "v_rsq_f32"
+                            | "v_sqrt_f32"
+                            | "v_log_f32"
+                            | "v_exp_f32"
+                            | "v_sin_f32"
+                            | "v_cos_f32"
+                            | "v_floor_f32"
+                            | "v_ceil_f32"
+                            | "v_trunc_f32"
+                            | "v_rndne_f32"
+                            | "v_fract_f32"
+                    )
+            })
+    }
+}
+
+impl Lower<'_> {
+    pub(super) fn float_only_result(&mut self, inst: &Inst) -> bool {
+        if !self.x.mac.fast_math || inst.writes.len() != 1 {
+            return false;
+        }
+        let (Reg::V(_), val) = inst.writes[0] else {
+            return false;
+        };
+        let p = self.x.p;
+        self.value_readers
+            .get_or_insert_with(|| ValueReaders::build(p))
+            .float_only_consumers(p, val)
+    }
+
+    pub(super) fn max_min_for(&mut self, inst: &Inst, max: bool, a: V, b: V) -> V {
+        if self.float_only_result(inst) {
+            let r = self.binary(if max { 35 } else { 36 }, a, b);
+            self.note_flushed(r);
+            return r;
+        }
+        self.max_min(max, a, b)
+    }
+
+    pub(super) fn max_min3_for(&mut self, inst: &Inst, name: &str, a: V, b: V, c: V) -> V {
+        let fast = self.float_only_result(inst);
+        let mm = |l: &mut Self, max: bool, x: V, y: V| -> V {
+            if fast {
+                let r = l.binary(if max { 35 } else { 36 }, x, y);
+                l.note_flushed(r);
+                r
+            } else {
+                l.max_min(max, x, y)
+            }
+        };
+        match name {
+            "v_max3_f32" => {
+                let t = mm(self, true, a, b);
+                mm(self, true, t, c)
+            }
+            "v_min3_f32" => {
+                let t = mm(self, false, a, b);
+                mm(self, false, t, c)
+            }
+            _ if fast => {
+                let lo = mm(self, false, a, b);
+                let hi = mm(self, true, a, b);
+                let t = mm(self, false, hi, c);
+                mm(self, true, lo, t)
+            }
+            _ => self.med3(a, b, c),
+        }
+    }
 }
 
 fn operand_has_reg(op: Operand, r: Reg) -> bool {
