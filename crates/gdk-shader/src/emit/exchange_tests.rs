@@ -659,6 +659,7 @@ mod gpu {
             heap_domains: l.heap_domains,
             view_marks: l.view_marks,
             host_reads: Default::default(),
+            msl: None,
         };
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),

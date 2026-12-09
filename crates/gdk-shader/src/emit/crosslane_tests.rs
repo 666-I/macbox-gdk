@@ -440,6 +440,7 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

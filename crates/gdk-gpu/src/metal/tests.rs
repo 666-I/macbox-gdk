@@ -2954,3 +2954,299 @@ fn wrap_residency_toggle_round_trips_cleanly() {
     assert_eq!(mem.words()[0], 0x5A5A_5A5A);
     m.release(w.handle);
 }
+
+/// Verifies that a direct MSL 3.2 compute kernel (`kind == 100`) shares the
+/// exact same `K_DISPATCH` buffer(0)/buffer(1)/buffer(2) ABI as the shader
+/// converter: 24-byte view/sampler heap entries (`gpu`, `view`, `metadata`) and
+/// packed root arguments (`constants` + 8-byte GPU pointers).
+#[test]
+fn direct_msl_compute_matches_binding_abi() {
+    let Some(m) = bridge("direct_msl_compute_matches_binding_abi") else { return };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestEntry {
+        gpu: u64,
+        view: u64,
+        metadata: u64,
+    }
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct MslHeapEntry {
+    ulong gpu;
+    ulong view;
+    ulong metadata;
+};
+template <typename T>
+struct MslTexSlot {
+    ulong gpu;
+    T tex;
+    ulong metadata;
+};
+struct MslSampSlot {
+    sampler samp;
+    ulong view;
+    ulong metadata;
+};
+
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {
+    uint i = tid.x;
+    uint tex_idx = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint samp_idx = *reinterpret_cast<constant uint*>(root_args + 4);
+    uint out_idx = *reinterpret_cast<constant uint*>(root_args + 8);
+    ulong root_srv_addr = *reinterpret_cast<constant ulong*>(root_args + 64);
+
+    const device uint *root_srv = reinterpret_cast<const device uint*>(root_srv_addr);
+    texture2d<float, access::sample> tex =
+        reinterpret_cast<const device MslTexSlot<texture2d<float, access::sample>>*>(view_heap)[tex_idx].tex;
+    sampler s = reinterpret_cast<const device MslSampSlot*>(sampler_heap)[samp_idx].samp;
+    float4 c = tex.sample(s, float2(0.5f, 0.5f), level(0.0f));
+
+    MslHeapEntry out_e = view_heap[out_idx];
+    uint out_bytes = uint(out_e.metadata & 0xffffffffull);
+    if (out_e.gpu != 0 && (i * 4u + 4u) <= out_bytes) {
+        device uint *dst = reinterpret_cast<device uint*>(out_e.gpu);
+        dst[i] = as_type<uint>(c.x + c.y) + root_srv[i];
+    }
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(msl, [64, 1, 1]).expect("direct MSL compute pipeline");
+    assert_eq!(pipeline.threads, [64, 1, 1]);
+
+    const RGBA32_FLOAT: u64 = 125;
+    let texture = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    let mut texels = [1.5f32; 64];
+    m.texture_region(texture.handle, true, (4, 4), texels.as_mut_ptr().cast(), 64);
+    let sampler = m
+        .sampler(SamplerArgs { min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .expect("sampler");
+
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    let at = |offset: u64| wd.gpu + offset;
+    unsafe {
+        let views = heap.at.cast::<TestEntry>();
+        views.add(5).write(TestEntry { gpu: 0, view: texture.resource_id, metadata: 0 });
+        views.add(7).write(TestEntry { gpu: at(0x2000), view: 0, metadata: 256 });
+        samplers.at.cast::<TestEntry>().add(3).write(TestEntry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+    }
+    let words = data.words();
+    for i in 0..64 {
+        words[0x8000 / 4 + i] = 11 * i as u32 + 3;
+    }
+    let mut arguments = [0u8; 80];
+    arguments[0..4].copy_from_slice(&5u32.to_le_bytes());
+    arguments[4..8].copy_from_slice(&3u32.to_le_bytes());
+    arguments[8..12].copy_from_slice(&7u32.to_le_bytes());
+    arguments[64..72].copy_from_slice(&at(0x8000).to_le_bytes());
+
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), errors_before, "direct MSL dispatch made GPU errors");
+
+    let base = 3.0f32.to_bits();
+    for i in 0..64u32 {
+        assert_eq!(words[0x2000 / 4 + i as usize], base + 11 * i + 3, "output {i}");
+    }
+    for h in [wh.handle, ws.handle, wd.handle, texture.handle, sampler.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+/// Differential GPU test: translates a real RDNA2 compute shader (`32x v_pk_fma_f16`
+/// + user data + heap SRV/UAV raw buffer load/store) through BOTH DXIL+MSC and
+/// our direct `bitcode::Module` -> MSL 3.2 emitter, runs both on the Metal GPU,
+/// and asserts bit-for-bit identical output across all 1,024 dwords.
+#[test]
+fn direct_msl_matches_dxil_converter_bit_for_bit() {
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "direct_msl_matches_dxil_converter_bit_for_bit";
+    let Some(m) = bridge(name) else { return };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestEntry {
+        gpu: u64,
+        view: u64,
+        metadata: u64,
+    }
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_lshl_b32 = |sdst: u8, src0: u32, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | src0;
+    let vop1 = |op: u32, vdst: u8, src0: u32| 0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let vop3p = |op: u16, vdst: u8, src: [u16; 3]| -> [u32; 2] {
+        [
+            0xCC00_0000 | (op as u32) << 16 | (1 << 14) | u32::from(vdst),
+            (3 << 27)
+                | ((u32::from(src[2]) & 0x1FF) << 18)
+                | ((u32::from(src[1]) & 0x1FF) << 9)
+                | (u32::from(src[0]) & 0x1FF),
+        ]
+    };
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let mut words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x4(8, 4, 0)[0],
+        s_load_x4(8, 4, 0)[1],
+        s_load_x4(12, 4, 32)[0],
+        s_load_x4(12, 4, 32)[1],
+        s_lshl_b32(20, 7, 128 + 5),
+        vop2(0x25, 1, 0, 20),
+        vop2(0x1A, 2, 1, 130),
+        mubuf(0x0c, 2, 3, 8)[0],
+        mubuf(0x0c, 2, 3, 8)[1],
+        vop1(0x001, 4, 255),
+        0x3800_3800u32,
+        vop1(0x001, 5, 256 + 3),
+    ];
+    for _ in 0..8 {
+        words.extend(vop3p(0x0E, 3, [256 + 3, 256 + 4, 256 + 5]));
+    }
+    words.extend(mubuf(0x1c, 2, 3, 12));
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+    let opts = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        f16_host: true,
+        ..Default::default()
+    };
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
+    let (msl_src, msl_threads) = sh.msl.as_ref().expect("direct MSL emitted");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+    let dxil_pipe = match m.compute_pipeline(&cont, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("dxil pipeline: {e}"),
+    };
+    let msl_pipe = m
+        .compute_pipeline_msl(msl_src, msl_threads.map(u64::from))
+        .unwrap_or_else(|e| panic!("direct MSL pipeline failed: {e}\n--- MSL ---\n{msl_src}"));
+
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    let n = 1024usize;
+    let dwords = data.words();
+    for i in 0..n {
+        // Valid finite f16 pairs in [-2, 2].
+        let lo = 0x3400u16.wrapping_add(((i * 7) & 0x3ff) as u16);
+        let hi = 0x3800u16.wrapping_add(((i * 13) & 0x3ff) as u16);
+        dwords[i] = u32::from(lo) | (u32::from(hi) << 16);
+    }
+    let at = |off: u64| wd.gpu + off;
+    unsafe {
+        let views = heap.at.cast::<TestEntry>();
+        views.add(0).write(TestEntry { gpu: at(0), view: 0, metadata: (n * 4) as u64 });
+        views.add(1).write(TestEntry { gpu: at(0x1_0000), view: 0, metadata: (n * 4) as u64 });
+        views.add(2).write(TestEntry { gpu: at(0x2_0000), view: 0, metadata: (n * 4) as u64 });
+    }
+    let mut ud = vec![0u32; sh.user_data_dwords() as usize];
+    for u in &sh.user_data {
+        if u.slot == 1 {
+            ud[u.index as usize] = 0; // table starts at slot 0 (SRV=0, UAV=1)
+        }
+    }
+    let args_dxil: Vec<u8> = ud.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    s.dispatch(dxil_pipe.handle, dxil_pipe.threads, (wh.handle, ws.handle), &args_dxil, [(n / 32) as u32, 1, 1]);
+    s.barrier();
+    // Point slot 1 to output buffer 2 for the direct MSL dispatch.
+    let serial = m.submit(&mut s).expect("submit dxil");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+
+    unsafe {
+        heap.at.cast::<TestEntry>().add(1).write(TestEntry { gpu: at(0x2_0000), view: 0, metadata: (n * 4) as u64 });
+    }
+    let mut s2 = Stream::default();
+    s2.dispatch(msl_pipe.handle, msl_pipe.threads, (wh.handle, ws.handle), &args_dxil, [(n / 32) as u32, 1, 1]);
+    let serial2 = m.submit(&mut s2).expect("submit msl");
+    assert!(m.wait(serial2, Duration::from_secs(5)) >= serial2);
+    assert_eq!(m.errors(), errors_before, "GPU errors during differential test");
+
+    let out_dxil = &dwords[0x1_0000 / 4..0x1_0000 / 4 + n];
+    let out_msl = &dwords[0x2_0000 / 4..0x2_0000 / 4 + n];
+    assert_ne!(out_dxil[0], 0, "expected non-zero shader output");
+    for i in 0..n {
+        assert_eq!(
+            out_msl[i], out_dxil[i],
+            "mismatch at dword {i}: msl={:#010x} dxil={:#010x}",
+            out_msl[i], out_dxil[i]
+        );
+    }
+    println!("direct_msl_matches_dxil_converter_bit_for_bit: {n}/{n} dwords identical (msl={}B)", msl_src.len());
+    for h in [wh.handle, ws.handle, wd.handle, dxil_pipe.handle, msl_pipe.handle] {
+        m.release(h);
+    }
+}

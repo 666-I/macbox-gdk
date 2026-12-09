@@ -897,6 +897,7 @@ mod gpu {
             heap_domains: l.heap_domains,
             view_marks: l.view_marks,
             host_reads: Default::default(),
+            msl: None,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())

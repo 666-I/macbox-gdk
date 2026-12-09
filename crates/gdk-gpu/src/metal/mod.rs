@@ -400,6 +400,30 @@ impl Metal {
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
     }
 
+    /// A compute pipeline compiled directly from MSL 3.2 source (`entry point main_cs`),
+    /// bypassing DXIL and `metal-shaderconverter`.
+    pub(crate) fn compute_pipeline_msl(&self, msl: &str, threads: [u64; 3]) -> Result<ComputePipeline, String> {
+        let bytes = msl.as_bytes();
+        let mut a = PipelineArgs {
+            kind: 100,
+            dxil: bytes.as_ptr() as u64,
+            len: bytes.len() as u64,
+            ok: 0,
+            handle: 0,
+            threads,
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; `bytes` outlives the call.
+        unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        if a.ok == 0 {
+            return Err(bridge::text(&a.err));
+        }
+        tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: direct MSL compute pipeline");
+        Ok(ComputePipeline { handle: a.handle, threads: a.threads })
+    }
+
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
     /// an optional fragment program, each a DXIL container that carries its
     /// own root signature.
@@ -772,6 +796,7 @@ impl Metal {
                     sync = %crate::descriptor::take_metal_sync_stats(frames),
                     up = %texture::take_upload_stats(frames),
                     watch = %crate::watch::frame_line(frames),
+                    msl = %crate::pipeline::metal::direct_msl_stats(),
                     "metal cpu breakdown"
                 );
                 tracing::info!(frame, "{}", p.times.line());

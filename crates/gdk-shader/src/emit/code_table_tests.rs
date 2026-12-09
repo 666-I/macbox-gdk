@@ -191,6 +191,7 @@ fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

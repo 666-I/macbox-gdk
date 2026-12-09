@@ -74,6 +74,7 @@ fn host_shader(stage: &'static str, hw_stage: gdk_shader::HwStage, bytes: &[u8])
             heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         },
         used: Vec::new(),
     }));

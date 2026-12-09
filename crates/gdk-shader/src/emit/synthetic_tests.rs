@@ -126,6 +126,7 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     })
 }
 
@@ -971,6 +972,7 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             heap_domains: l.heap_domains,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         }
     };
 

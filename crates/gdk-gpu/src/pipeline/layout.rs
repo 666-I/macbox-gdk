@@ -120,6 +120,7 @@ mod tests {
             heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         }
     }
 

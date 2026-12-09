@@ -263,6 +263,7 @@
 //!   console never exports them).
 
 mod bitcode;
+pub use bitcode::msl::stats as direct_msl_stats;
 #[cfg(test)]
 mod census_tests;
 #[cfg(all(test, windows))]
@@ -686,6 +687,9 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
+    /// Mac: optional direct MSL 3.2 compute shader source and threadgroup size,
+    /// bypassing DXIL + `metal-shaderconverter` when supported.
+    pub msl: Option<(String, [u32; 3])>,
 }
 
 impl HostShader {
@@ -1684,6 +1688,7 @@ fn emit_form_with(
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
+        msl: l.msl,
     })
 }
 
@@ -2339,6 +2344,7 @@ mod tests {
             heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2359,6 +2365,7 @@ mod tests {
                 heap_domains: 0,
                 view_marks: false,
                 host_reads: Default::default(),
+                msl: None,
             })
         };
         let ps = file("MACBOX_REF_PS", crate::HwStage::Ps).unwrap_or(ps);

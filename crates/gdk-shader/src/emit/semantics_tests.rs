@@ -321,6 +321,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     })
 }
 

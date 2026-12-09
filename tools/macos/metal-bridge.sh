@@ -3441,17 +3441,49 @@ static NTSTATUS make_pipeline(void *p)
         os_unfair_lock_unlock(&lock);
         a->kind &= 0xffffffff;
     }
-    if (a->kind != 0) {
+    if (a->kind != 0 && a->kind != 100) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
     }
     @autoreleasepool {
         u64 t = now_ns();
-        NSString *json = nil;
-        id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
-        a->convert_us = (now_ns() - t) / 1000;
-        if (!function) return 0;
-        three(json, "tg_size", &a->threads_x);
+        id<MTLFunction> function = nil;
+        if (a->kind == 0) {
+            NSString *json = nil;
+            function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+            a->convert_us = (now_ns() - t) / 1000;
+            if (!function) return 0;
+            three(json, "tg_size", &a->threads_x);
+        } else {
+            NSString *src = [[NSString alloc] initWithBytes:(const void *)(uintptr_t)a->dxil
+                                                     length:(NSUInteger)a->len
+                                                   encoding:NSUTF8StringEncoding];
+            if (!src) {
+                SAY(a->err, "msl: invalid UTF-8 source");
+                return 0;
+            }
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            opts.languageVersion = MTLLanguageVersion3_2;
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeFast;
+            }
+            NSError *lerr = nil;
+            id<MTLLibrary> lib = compile_with_retry("msl", &lerr, ^id(NSError **e) {
+                return [device newLibraryWithSource:src options:opts error:e];
+            });
+            a->convert_us = (now_ns() - t) / 1000;
+            if (!lib) {
+                const char *desc = lerr.localizedDescription.UTF8String ?: "?";
+                const char *ep = strstr(desc, "error:");
+                SAY(a->err, "msl compile: %s", ep ? ep : desc);
+                return 0;
+            }
+            function = [lib newFunctionWithName:@"main_cs"];
+            if (!function) {
+                SAY(a->err, "msl: missing entry point main_cs");
+                return 0;
+            }
+        }
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;

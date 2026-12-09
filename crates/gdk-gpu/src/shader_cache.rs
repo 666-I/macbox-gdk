@@ -1096,6 +1096,7 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         heap_domains,
         view_marks,
         host_reads,
+        msl,
     } = s;
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
@@ -1160,6 +1161,17 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         for &w in program {
             word(&mut out, w);
         }
+    }
+    match msl {
+        Some((src, threads)) => {
+            word(&mut out, 1);
+            for &t in threads {
+                word(&mut out, t);
+            }
+            word(&mut out, src.len() as u32);
+            out.extend(src.as_bytes());
+        }
+        None => word(&mut out, 0),
     }
     out
 }
@@ -1240,6 +1252,17 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     if stage == HwStage::Cs && heap && heap_domains == 0 {
         return None;
     }
+    let msl = match r.word()? {
+        0 => None,
+        1 => {
+            let threads = [r.word()?, r.word()?, r.word()?];
+            let len = r.word()? as usize;
+            let bytes = r.take(len)?;
+            let src = std::str::from_utf8(bytes).ok()?.to_owned();
+            Some((src, threads))
+        }
+        _ => return None,
+    };
     r.0.is_empty().then_some(Ok(HostShader {
         stage,
         dxil,
@@ -1258,6 +1281,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap_domains,
         view_marks: memory & 32 != 0,
         host_reads: std::sync::Arc::new(host_reads),
+        msl,
     }))
 }
 
@@ -1564,6 +1588,7 @@ mod tests {
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),
+            msl: None,
         }
     }
 

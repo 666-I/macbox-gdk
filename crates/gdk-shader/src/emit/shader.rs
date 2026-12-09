@@ -711,7 +711,13 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_msl().0
+    }
+
+    /// The finished DXIL container plus, for compute shaders, optional direct
+    /// MSL 3.2 source and threadgroup dimensions (bypassing DXIL + MSC on Metal).
+    pub fn finish_with_msl(mut self) -> (Vec<u8>, Option<(String, [u32; 3])>) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // Mac: the clean-up passes, before anything is declared about the
@@ -725,6 +731,23 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
         }
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
+        let msl = if compute {
+            let threads = self.threads.unwrap();
+            let map = self.msl_root_map(threads);
+            match super::bitcode::msl::emit_compute_msl(&self.m, &map) {
+                Ok(src) => {
+                    super::bitcode::msl::note_msl_outcome(Ok(()));
+                    Some((src, threads))
+                }
+                Err(why) => {
+                    super::bitcode::msl::note_msl_outcome(Err(why));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses();
@@ -739,7 +762,6 @@ impl Shader {
         // UAVs outside pixel and compute programs (the write and read marks
         // of vertex, geometry and mesh programs), as DXC counts them: UAV
         // ranges declared below, not UAVs indexed from the heap.
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
         let declared_uavs =
             !self.root_uavs.is_empty() || self.memory_dirty.is_some() || self.view_writes.is_some();
         if declared_uavs && !self.pixel && !compute {
@@ -1150,7 +1172,66 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), msl)
+    }
+
+    /// Computes the exact `buffer(2)` byte offsets for a compute shader,
+    /// matching `gdk_gpu::pipeline::layout::layout()` and `list::metal`.
+    fn msl_root_map(&self, threads: [u32; 3]) -> super::bitcode::msl::MslRootMap {
+        use super::bitcode::msl::{MslRootBind, MslRootMap};
+        let mut map = MslRootMap {
+            threads,
+            wave_size: self.wave_size,
+            ..Default::default()
+        };
+        let mut off = 0u32;
+        let ud_dwords = self.user_data.next_multiple_of(4);
+        if ud_dwords > 0 {
+            map.bindings.insert((USER_DATA_SPACE, 0, 2), MslRootBind::UserData { byte_off: 0, dwords: ud_dwords });
+            off += ud_dwords * 4;
+        }
+        for &(slot, _) in &self.root_cbvs {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((ROOT_CBV_SPACE, u32::from(slot), 2), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        for &(slot, _) in &self.root_srvs {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((ROOT_CBV_SPACE, u32::from(slot), 0), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        for &(slot, _, _) in &self.root_uavs {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((ROOT_CBV_SPACE, u32::from(slot), 1), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        if self.memory.is_some() {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((MEMORY_SPACE, 0, 0), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        if self.memory_dirty.is_some() {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((MEMORY_SPACE, 0, 1), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        if self.view_addresses.is_some() {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((MEMORY_SPACE, 1, 0), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        if self.view_writes.is_some() {
+            off = off.next_multiple_of(8);
+            map.bindings.insert((MEMORY_SPACE, VIEW_MARKS, 0), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+            map.bindings.insert((MEMORY_SPACE, VIEW_WRITES, 1), MslRootBind::RootPtr { byte_off: off });
+            off += 8;
+        }
+        if self.samplers > 0 {
+            off = off.next_multiple_of(8);
+            map.static_samplers_off = Some(off);
+        }
+        map
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

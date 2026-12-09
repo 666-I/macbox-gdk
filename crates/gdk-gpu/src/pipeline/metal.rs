@@ -322,6 +322,25 @@ impl Drop for MetalPipeline {
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Pipelines refused: input layout, rectangle list, unsupported/converter, untranslated stage, mesh>32KiB.
 static REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Direct MSL compute pipelines: compiled ok, compile failed (fell back to DXIL), emitted None.
+static DIRECT_MSL_OK: AtomicU64 = AtomicU64::new(0);
+static DIRECT_MSL_ERR: AtomicU64 = AtomicU64::new(0);
+static DIRECT_MSL_SKIP: AtomicU64 = AtomicU64::new(0);
+
+fn direct_msl_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_DIRECT_MSL").is_ok_and(|v| v == "1"))
+}
+
+pub(crate) fn direct_msl_stats() -> String {
+    format!(
+        "pipe_ok={} pipe_err={} pipe_skip={} emit=({})",
+        DIRECT_MSL_OK.load(Ordering::Relaxed),
+        DIRECT_MSL_ERR.load(Ordering::Relaxed),
+        DIRECT_MSL_SKIP.load(Ordering::Relaxed),
+        gdk_shader::emit::direct_msl_stats(),
+    )
+}
 
 /// (compute, vertex, mesh, geometry) pipelines made so far.
 pub(crate) fn made() -> [u64; 4] {
@@ -535,7 +554,35 @@ impl MetalPipeline {
             static BOUNDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let list = BOUNDS.get_or_init(|| std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default());
             let checked = list.split(|c: char| c == ',' || c.is_whitespace()).any(|h| h == "*" || h.eq_ignore_ascii_case(&stages[0].0.hash));
-            return match m.compute_pipeline(&c, checked) {
+            let direct = if direct_msl_on() && !checked {
+                if let Some((msl, threads)) = host[0].0.msl.as_ref() {
+                    match m.compute_pipeline_msl(msl, threads.map(u64::from)) {
+                        Ok(p) => {
+                            DIRECT_MSL_OK.fetch_add(1, Ordering::Relaxed);
+                            Some(p)
+                        }
+                        Err(e) => {
+                            DIRECT_MSL_ERR.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                hash = %cs.hash,
+                                error = %e,
+                                "metal: direct MSL compute compile failed; falling back to DXIL"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    DIRECT_MSL_SKIP.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            } else {
+                None
+            };
+            let built = match direct {
+                Some(p) => Ok(p),
+                None => m.compute_pipeline(&c, checked),
+            };
+            return match built {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use crate::structure::Map;
 
+/// Mac: direct `bitcode::Module` -> MSL 3.2 compute shader emitter.
+pub(crate) mod msl;
 /// Mac: the clean-up passes over a finished module (from staged-copy), off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;

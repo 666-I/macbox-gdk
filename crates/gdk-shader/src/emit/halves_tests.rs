@@ -183,6 +183,7 @@ fn shader(l: lower::Lowered) -> super::HostShader {
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     }
 }
 

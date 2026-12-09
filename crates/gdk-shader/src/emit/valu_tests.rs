@@ -187,6 +187,7 @@ fn lower_valu_cs_with(native: &NativeProgram, mac: lower::Mac) -> Result<HostSha
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1843,6 +1844,7 @@ fn lower_cs32_mac(
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let (true, Ok(mut v)) = (
         validate,

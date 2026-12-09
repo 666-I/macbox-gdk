@@ -119,6 +119,8 @@ pub(crate) struct Lowered {
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`).
     pub host_reads: Vec<Vec<u32>>,
+    /// Mac: optional direct MSL 3.2 compute shader source + threadgroup size.
+    pub msl: Option<(String, [u32; 3])>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -2100,7 +2102,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        Ok(Lowered {
+        let mut lowered = Lowered {
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -2190,16 +2192,19 @@ impl<'a> Lower<'a> {
             guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
-            dxil: {
-                if let Some(keep) = self.keep {
-                    mesh::renumber_rows(&mut self.s.inputs, keep);
-                    mesh::renumber_rows(&mut self.s.outputs, keep);
-                }
-                self.s.finish()
-            },
+            dxil: Vec::new(),
+            msl: None,
             user_data,
             samplers: self.samplers,
-        })
+        };
+        if let Some(keep) = self.keep {
+            mesh::renumber_rows(&mut self.s.inputs, keep);
+            mesh::renumber_rows(&mut self.s.outputs, keep);
+        }
+        let (dxil, msl) = self.s.finish_with_msl();
+        lowered.dxil = dxil;
+        lowered.msl = msl;
+        Ok(lowered)
     }
 
     fn exported_out(&self, b: usize) -> bool {
