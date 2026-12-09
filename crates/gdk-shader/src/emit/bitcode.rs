@@ -664,13 +664,10 @@ impl Module {
         if let V::Inst(li) = lo
             && let Op::Bin(Bin::Add, la, lb) = self.insts[li as usize].op
         {
-            let pair = if let Some(k) = self.int_value(lb).map(|v| v as u32) {
-                Some((la, k))
-            } else if let Some(k) = self.int_value(la).map(|v| v as u32) {
-                Some((lb, k))
-            } else {
-                None
-            };
+            let pair = self
+                .int_value(lb)
+                .map(|v| (la, v as u32))
+                .or_else(|| self.int_value(la).map(|v| (lb, v as u32)));
             if let Some((base, k)) = pair {
                 let tz = self.known_low_zeros(base).min(16);
                 if tz > 0 {

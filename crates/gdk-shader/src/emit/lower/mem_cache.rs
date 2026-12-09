@@ -387,11 +387,9 @@ impl Lower<'_> {
                     }
                 };
                 if !already_marked {
-                    if write {
-                        if e.write_marked.is_none() || active.is_none() {
-                            e.write_marked = Some(active);
-                            updated = true;
-                        }
+                    if write && (e.write_marked.is_none() || active.is_none()) {
+                        e.write_marked = Some(active);
+                        updated = true;
                     }
                     if e.miss_marked.is_none() || active.is_none() {
                         e.miss_marked = Some(active);
