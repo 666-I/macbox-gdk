@@ -68,9 +68,11 @@ if [ "$MACBOX_GPU" = metal ]; then
     case "$(/bin/realpath "$WINE")" in
         *.app/Contents/SharedSupport/CrossOver/*) d MACBOX_METAL_ARCHIVE_WRITE 0 ;;
     esac
-    d MACBOX_UNIX_WATCH 1
+    # 0: Unix SIGSEGV write-watch misses ~93% of descriptor-heap faults,
+    # leaving shaders with stale/black textures and repeating frames.
+    d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
-    d MACBOX_METAL_RT_COMPRESS 1
+    d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"

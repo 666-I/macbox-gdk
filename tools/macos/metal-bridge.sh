@@ -5027,8 +5027,8 @@ static NTSTATUS submit(void *p)
         int ind_c_saw_barrier = 0;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
-        // Preserve TBDR Vertex/Fragment overlap across command-list splits; only
-        // explicit barriers without K_BARRIER_RENDER_FRAG_ONLY force ALL_RENDER.
+        // Command buffers split across separate submissions always serialize at entry.
+        if (rfence_armed) render_barrier_pending = 1;
         id<MTLResource> last_cbar_res[8];
         int last_cbar_n = 0;
         int gprof_slot = -1;
