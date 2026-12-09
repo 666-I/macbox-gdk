@@ -21,7 +21,7 @@ Usage:
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
-  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on, 96M tex cap
+  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
   quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
@@ -224,7 +224,6 @@ apply_preset() {
             ENV_MAX_TEX_DIM="256"
             ENV_FG="1"
             ENV_PAIRED_WAVES="1"
-            ENV_TEX_UNUSED_MB="96"
             ;;
         quality)
             CONSOLE="series-x"

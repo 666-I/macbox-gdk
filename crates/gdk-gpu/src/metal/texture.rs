@@ -283,8 +283,8 @@ fn drain_pending_detach(max: usize) -> Vec<crate::watch::Tracked> {
 static TOTAL_TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// True when wrapped title memory plus cached textures approach the host GPU's
-/// recommended working set (`>= 45%` on `<= 20 GiB` working sets, `>= 50%`
-/// otherwise), matching `evict_unused` and triggering frequent eviction.
+/// recommended working set (`>= 45%` on `<= 12 GiB` working sets / 16-18 GiB
+/// Macs, `>= 58%` on larger hosts), triggering frequent unused-texture eviction.
 pub(crate) fn under_memory_pressure() -> bool {
     let ws = super::working_set();
     if ws == 0 {
@@ -292,7 +292,7 @@ pub(crate) fn under_memory_pressure() -> bool {
     }
     let (wrapped, ..) = super::memory::counts();
     let tex = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
-    let pct = if ws <= (20 << 30) { 45 } else { 50 };
+    let pct = if ws <= (12 << 30) { 45 } else { 58 };
     wrapped.saturating_add(tex) >= ws.saturating_mul(pct) / 100
 }
 

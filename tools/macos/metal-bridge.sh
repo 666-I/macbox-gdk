@@ -2386,7 +2386,7 @@ static NTSTATUS present(void *p)
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                       && (inflight <= 1 || (inflight == 2 && ema_us < 45000)));
+                       && (inflight <= 1 || (inflight == 2 && ema_us < 90000)));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
