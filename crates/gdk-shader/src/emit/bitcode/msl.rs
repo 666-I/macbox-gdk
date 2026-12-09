@@ -1772,23 +1772,35 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             }
             96 => self.emit_simple(id, mty, ind, "_flat_id".into())?,
 
-            // --- Barrier ---
+            // --- Barrier (DXIL mode bits: 1=SyncThreadGroup, 2=UAVFenceGlobal, 4=UAVFenceThreadGroup, 8=TGSMFence) ---
             80 => {
                 let mode = self.const_u32(args[1]).unwrap_or(0xf);
+                let sync_tg = (mode & 1) != 0;
                 let mut flags = Vec::new();
-                if (mode & (1 | 8)) != 0 {
+                if (mode & 8) != 0 {
                     flags.push("mem_flags::mem_threadgroup");
                 }
-                if (mode & 2) != 0 {
+                if (mode & (2 | 4)) != 0 {
                     flags.push("mem_flags::mem_device");
-                }
-                if (mode & 4) != 0 {
                     flags.push("mem_flags::mem_texture");
                 }
-                if flags.is_empty() {
-                    flags.push("mem_flags::mem_none");
+                if sync_tg {
+                    if flags.is_empty() {
+                        flags.push("mem_flags::mem_none");
+                    }
+                    let _ = writeln!(self.out, "{ind}threadgroup_barrier({});", flags.join(" | "));
+                } else if !flags.is_empty() {
+                    let scope = if (mode & 2) != 0 {
+                        "thread_scope_device"
+                    } else {
+                        "thread_scope_threadgroup"
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "{ind}atomic_thread_fence({}, memory_order_seq_cst, {scope});",
+                        flags.join(" | ")
+                    );
                 }
-                let _ = writeln!(self.out, "{ind}threadgroup_barrier({});", flags.join(" | "));
             }
 
             // --- Wave / SIMD & Quad ---
