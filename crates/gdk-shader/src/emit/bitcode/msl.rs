@@ -545,90 +545,23 @@ impl<'a> Emitter<'a> {
 
         if self.rpo.len() == 1 {
             let b = self.rpo[0];
+            self.emit_block_body(b, "    ")?;
             match self.m.blocks[b].term {
-                Some(Term::Ret) | None => {
-                    self.emit_block_body(b, "    ")?;
-                }
+                Some(Term::Ret) | None => {}
                 Some(Term::Br(_)) | Some(Term::CondBr(_, _, _)) => {
-                    self.emit_state_machine("    ")?;
+                    return Err("single_block_branch");
                 }
             }
         } else {
-            let body_start = self.out.len();
-            let saved_tmp = self.tmp_id;
-            let need_sm = match CfgInfo::build(self.m, &self.rpo, &self.block_id) {
-                Ok(cfg) => {
-                    let mut emitted = vec![false; self.rpo.len()];
-                    match self.emit_region(0, None, None, &cfg, &mut emitted, "    ") {
-                        Ok(()) => emitted.iter().any(|&x| !x),
-                        Err("unstructured_cfg" | "cfg_guard") => true,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err("unreachable_exit") => true,
-                Err(e) => return Err(e),
-            };
-            if need_sm {
-                self.out.truncate(body_start);
-                self.tmp_id = saved_tmp;
-                self.emit_state_machine("    ")?;
+            let cfg = CfgInfo::build(self.m, &self.rpo, &self.block_id)?;
+            let mut emitted = vec![false; self.rpo.len()];
+            self.emit_region(0, None, None, &cfg, &mut emitted, "    ")?;
+            if emitted.iter().any(|&x| !x) {
+                return Err("unstructured_cfg");
             }
         }
         self.out.push_str("}\n");
         Ok(std::mem::take(&mut self.out))
-    }
-
-    /// Fallback CFG emitter for irreducible / multi-exit / shared-tail graphs.
-    /// Dispatches basic blocks in RPO order using `simd_min(_bb)` so all active
-    /// lanes in a SIMD group reconverge at every forward merge point and loop
-    /// exit before entering later blocks (preserving `threadgroup_barrier` and
-    /// `simd_*` wave semantics).
-    fn emit_state_machine(&mut self, ind: &str) -> Result<(), &'static str> {
-        // Large switch-loop state machines can exhaust Apple's MTLCompilerService
-        // XPC worker (XPC_ERROR_CONNECTION_INTERRUPTED) during LLVM CFG/RA passes.
-        // Bail out in 0 ms to DXIL for oversized unstructured kernels.
-        if self.rpo.len() > 48 || self.m.insts.len() > 2500 {
-            return Err("unstructured_cfg_large");
-        }
-        let _ = writeln!(self.out, "{ind}uint _bb = 0u;");
-        let _ = writeln!(self.out, "{ind}while (simd_any(_bb != 0xffffffffu)) {{");
-        let _ = writeln!(self.out, "{ind}    uint _cur = simd_min(_bb);");
-        let _ = writeln!(self.out, "{ind}    switch (_cur) {{");
-        let case_ind = format!("{ind}        ");
-        let body_ind = format!("{ind}            ");
-        let branch_ind = format!("{ind}                ");
-        let rpo = self.rpo.clone();
-        for (rpo_idx, orig_b) in rpo.into_iter().enumerate() {
-            let _ = writeln!(self.out, "{case_ind}case {rpo_idx}u: if (_bb == {rpo_idx}u) {{");
-            self.emit_block_body(orig_b, &body_ind)?;
-            match self.m.blocks[orig_b].term {
-                Some(Term::Ret) | None => {
-                    let _ = writeln!(self.out, "{body_ind}_bb = 0xffffffffu;");
-                }
-                Some(Term::Br(dst_orig)) => {
-                    let dst = self.block_id[&dst_orig];
-                    self.emit_phi_copies(orig_b, dst_orig, &body_ind)?;
-                    let _ = writeln!(self.out, "{body_ind}_bb = {dst}u;");
-                }
-                Some(Term::CondBr(cond, t_orig, f_orig)) => {
-                    let ec = self.val_expr(cond)?;
-                    let t = self.block_id[&t_orig];
-                    let f = self.block_id[&f_orig];
-                    let _ = writeln!(self.out, "{body_ind}if ({ec}) {{");
-                    self.emit_phi_copies(orig_b, t_orig, &branch_ind)?;
-                    let _ = writeln!(self.out, "{branch_ind}_bb = {t}u;");
-                    let _ = writeln!(self.out, "{body_ind}}} else {{");
-                    self.emit_phi_copies(orig_b, f_orig, &branch_ind)?;
-                    let _ = writeln!(self.out, "{branch_ind}_bb = {f}u;");
-                    let _ = writeln!(self.out, "{body_ind}}}");
-                }
-            }
-            let _ = writeln!(self.out, "{case_ind}}} break;");
-        }
-        let _ = writeln!(self.out, "{case_ind}default: _bb = 0xffffffffu; break;");
-        let _ = writeln!(self.out, "{ind}    }}");
-        let _ = writeln!(self.out, "{ind}}}");
-        Ok(())
     }
 
     fn emit_region(
