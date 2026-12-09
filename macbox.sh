@@ -47,7 +47,7 @@ Memory & Textures:
 
 GPU, Shaders & Streaming:
   --serial-compute <0|direct|pipeline|1>  Compute barrier mode (default: 0)
-  --fast-ir <nan|0|1|2|3>         Metal IR converter fast mode (default: nan)
+  --fast-ir <nobounds|nan|0|1|2|3>        Metal IR converter fast mode (default: nobounds)
   --paired-waves | --no-paired-waves      Toggle paired wave64 compute lowering
   --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
@@ -232,7 +232,7 @@ apply_preset() {
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
-            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             ;;
         quality)
             CONSOLE="series-x"
@@ -242,7 +242,7 @@ apply_preset() {
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
-            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             ;;
         bench)
             CONSOLE="series-s"
