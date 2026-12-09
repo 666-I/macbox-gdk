@@ -22,6 +22,7 @@ Usage:
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
+  high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
   quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
@@ -238,6 +239,20 @@ apply_preset() {
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
             ;;
+        high)
+            # Between balanced and quality: keeps balanced's Series S profile
+            # and FG settings (FG keeps running there) with quality's full
+            # textures and a larger output window.
+            CONSOLE="series-s"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1600x900"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
+            preset_val ENV_FG MACBOX_METALFX_FG "1"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
+            preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
+            ;;
         quality)
             CONSOLE="series-x"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
@@ -262,7 +277,7 @@ apply_preset() {
             preset_val ENV_LOG MACBOX_LOG "info"
             ;;
         *)
-            echo "macbox: unknown preset '$1' (expected: low-ram, balanced, quality, bench)" >&2
+            echo "macbox: unknown preset '$1' (expected: low-ram, balanced, high, quality, bench)" >&2
             exit 1
             ;;
     esac
@@ -481,7 +496,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$TARGET_EXE" ]; then
 fi
 
 if [ "$AUTO_PRESET" -eq 1 ]; then
-    echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|quality|bench)"
+    echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
 else
     echo "macbox: using preset '$PRESET'"
 fi
