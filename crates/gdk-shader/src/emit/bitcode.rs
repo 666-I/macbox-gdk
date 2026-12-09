@@ -206,6 +206,19 @@ struct Func {
     body: bool,
 }
 
+/// Canonical 64 KiB title-memory page key ([`Module::memory_page_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PageKey {
+    Direct(V, V, bool),
+    /// `(lo_a + lo_b, base_hi + carry(lo_a, lo_b))` with `lo_a <= lo_b`,
+    /// optionally `& 0xFFFF` on hi. Handles both constant aligned steps (`k_hi`)
+    /// and repeated `saddr + voffset` additions.
+    Add64(V, V, V, bool),
+    /// `(base_lo + k_hi, hi)` where `base_lo` has known low-zero alignment bits
+    /// covering `k_lo`, without a 32-bit carry into `hi` (e.g. `v_add_nc_u32`).
+    AddNoCarry(V, u32, V, bool),
+}
+
 /// A metadata node operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
@@ -385,6 +398,261 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Evaluates a pure constant integer expression (such as `zext(and(6, 63))`
+    /// emitted by `v_lshlrev_b64` / `v_lshlrev_b32` before `bitcode::opt` runs)
+    /// to its unsigned value masked to its bit width.
+    fn eval_const_u64(&self, v: V, depth: u32) -> Option<u64> {
+        let bits = match self.types[self.type_of(v).0 as usize] {
+            TypeDef::Int(b) => b.min(64),
+            _ => return None,
+        };
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        if let Some(x) = self.int_value(v) {
+            return Some((x as u64) & mask);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let x = self.eval_const_u64(a, depth - 1)?;
+                let y = self.eval_const_u64(b, depth - 1)?;
+                let r = match op {
+                    Bin::Add => x.wrapping_add(y),
+                    Bin::Sub => x.wrapping_sub(y),
+                    Bin::Mul => x.wrapping_mul(y),
+                    Bin::And => x & y,
+                    Bin::Or => x | y,
+                    Bin::Xor => x ^ y,
+                    Bin::Shl if y < u64::from(bits) => x << y,
+                    Bin::LShr if y < u64::from(bits) => x >> y,
+                    _ => return None,
+                };
+                Some(r & mask)
+            }
+            Op::Cast(Cast::ZExt | Cast::Trunc, a) => {
+                Some(self.eval_const_u64(a, depth - 1)? & mask)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lower bound (`0..=64`) on the number of trailing zero bits of integer
+    /// value `v`, proven purely from SSA operations without crossing phis.
+    pub fn known_low_zeros(&self, v: V) -> u32 {
+        fn walk(m: &Module, v: V, depth: u32) -> u32 {
+            if depth == 0 {
+                return 0;
+            }
+            let bits = match m.types[m.type_of(v).0 as usize] {
+                TypeDef::Int(b) => b.min(64),
+                _ => return 0,
+            };
+            if let Some(u) = m.eval_const_u64(v, 4) {
+                return if u == 0 {
+                    bits
+                } else {
+                    u.trailing_zeros().min(bits)
+                };
+            }
+            let V::Inst(i) = v else { return 0 };
+            match m.insts[i as usize].op {
+                Op::Bin(Bin::And, a, b) => walk(m, a, depth - 1).max(walk(m, b, depth - 1)),
+                Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
+                    walk(m, a, depth - 1).min(walk(m, b, depth - 1))
+                }
+                Op::Bin(Bin::Mul, a, b) => walk(m, a, depth - 1)
+                    .saturating_add(walk(m, b, depth - 1))
+                    .min(bits),
+                Op::Bin(Bin::Shl, a, b) => {
+                    if let Some(s) = m
+                        .eval_const_u64(b, 4)
+                        .and_then(|s| u32::try_from(s).ok())
+                        .filter(|&s| s < bits)
+                    {
+                        walk(m, a, depth - 1).saturating_add(s).min(bits)
+                    } else {
+                        0
+                    }
+                }
+                Op::Bin(Bin::LShr | Bin::AShr, a, b) => {
+                    if let Some(s) = m
+                        .eval_const_u64(b, 4)
+                        .and_then(|s| u32::try_from(s).ok())
+                        .filter(|&s| s < bits)
+                    {
+                        walk(m, a, depth - 1).saturating_sub(s)
+                    } else {
+                        0
+                    }
+                }
+                Op::Cast(Cast::Trunc, a) => walk(m, a, depth - 1).min(bits),
+                Op::Cast(Cast::ZExt | Cast::SExt, a) => walk(m, a, depth - 1),
+                Op::Cast(Cast::Bitcast, a) => {
+                    // Only look through an int <-> float <-> int round-trip.
+                    if let V::Inst(j) = a
+                        && let Op::Cast(Cast::Bitcast, src) = m.insts[j as usize].op
+                    {
+                        walk(m, src, depth - 1).min(bits)
+                    } else {
+                        0
+                    }
+                }
+                Op::Select(_, t, f) => walk(m, t, depth - 1).min(walk(m, f, depth - 1)),
+                _ => 0,
+            }
+        }
+        walk(self, v, 8)
+    }
+
+    /// Canonical key identifying the 64 KiB title-memory page of `(hi:lo)`:
+    /// two addresses producing the same [`PageKey`] are guaranteed to share
+    /// the exact same `(hi_16, lo >> 16)` page-table entry.
+    pub fn memory_page_key(&self, mut lo: V, mut hi: V) -> PageKey {
+        // Peel low-16-bit operations on `lo` that cannot affect `lo >> 16`.
+        for _ in 0..8 {
+            let V::Inst(i) = lo else { break };
+            if !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(32)) {
+                break;
+            }
+            let next = match self.insts[i as usize].op {
+                Op::Bin(Bin::Or, a, b) => {
+                    if self.int_value(b).is_some_and(|k| (k as u32) < 0x1_0000) {
+                        Some(a)
+                    } else if self.int_value(a).is_some_and(|k| (k as u32) < 0x1_0000) {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                }
+                Op::Bin(Bin::And, a, b) => {
+                    if self
+                        .int_value(b)
+                        .is_some_and(|m| (m as u32) & 0xFFFF_0000 == 0xFFFF_0000)
+                    {
+                        Some(a)
+                    } else if self
+                        .int_value(a)
+                        .is_some_and(|m| (m as u32) & 0xFFFF_0000 == 0xFFFF_0000)
+                    {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                }
+                Op::Bin(Bin::Add, a, b) => {
+                    if let Some(k) = self.int_value(b).map(|k| k as u32) {
+                        let tz = self.known_low_zeros(a).min(16);
+                        let mask = (1u32 << tz) - 1;
+                        (k <= mask).then_some(a)
+                    } else if let Some(k) = self.int_value(a).map(|k| k as u32) {
+                        let tz = self.known_low_zeros(b).min(16);
+                        let mask = (1u32 << tz) - 1;
+                        (k <= mask).then_some(b)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            match next {
+                Some(n) => lo = n,
+                None => break,
+            }
+        }
+        // Normalize `& 0xFFFF` on `hi` (emitted anew by every `global_address`).
+        let mut masked16 = false;
+        let strip_mask16 = |v: V| -> Option<V> {
+            let V::Inst(i) = v else { return None };
+            let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op else {
+                return None;
+            };
+            if self.int_value(b).is_some_and(|m| (m as u32) == 0xFFFF) {
+                Some(a)
+            } else if self.int_value(a).is_some_and(|m| (m as u32) == 0xFFFF) {
+                Some(b)
+            } else {
+                None
+            }
+        };
+        while let Some(inner) = strip_mask16(hi) {
+            hi = inner;
+            masked16 = true;
+        }
+        // If `hi` already fits in 16 bits (`and _, m` with `m <= 0xFFFF`),
+        // `and(hi, 0xFFFF) == hi`, so masked and unmasked keys agree.
+        if masked16
+            && let V::Inst(i) = hi
+            && let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op
+            && (self.int_value(a).is_some_and(|m| (m as u32) <= 0xFFFF)
+                || self.int_value(b).is_some_and(|m| (m as u32) <= 0xFFFF))
+        {
+            masked16 = false;
+        }
+        // Match `add64(a, base_hi, b)` (for both constant aligned steps `k_hi`
+        // and repeated `saddr + voffset` pairs) so repeated accesses to the
+        // same 64 KiB page map to one key.
+        if let V::Inst(li) = lo
+            && let Op::Bin(Bin::Add, la, lb) = self.insts[li as usize].op
+            && let V::Inst(hi_i) = hi
+            && let Op::Bin(Bin::Add, ha, hb) = self.insts[hi_i as usize].op
+        {
+            let is_carry = |v: V| -> bool {
+                let V::Inst(zi) = v else { return false };
+                let Op::Cast(Cast::ZExt, ci) = self.insts[zi as usize].op else {
+                    return false;
+                };
+                let V::Inst(ci) = ci else { return false };
+                matches!(
+                    self.insts[ci as usize].op,
+                    Op::Cmp(pred::IULT, x, y) if x == lo && (y == la || y == lb)
+                )
+            };
+            let base_hi = if is_carry(hb) {
+                Some(ha)
+            } else if is_carry(ha) {
+                Some(hb)
+            } else {
+                None
+            };
+            if let Some(mut base_hi) = base_hi {
+                if masked16 {
+                    while let Some(inner) = strip_mask16(base_hi) {
+                        base_hi = inner;
+                    }
+                }
+                let (x, y) = if la <= lb { (la, lb) } else { (lb, la) };
+                return PageKey::Add64(x, y, base_hi, masked16);
+            }
+        }
+        // Aligned 32-bit addition without carry into `hi` (e.g. `v_add_nc_u32`):
+        // `(base + k) >> 16 == (base + (k & !align_mask)) >> 16`.
+        if let V::Inst(li) = lo
+            && let Op::Bin(Bin::Add, la, lb) = self.insts[li as usize].op
+        {
+            let pair = if let Some(k) = self.int_value(lb).map(|v| v as u32) {
+                Some((la, k))
+            } else if let Some(k) = self.int_value(la).map(|v| v as u32) {
+                Some((lb, k))
+            } else {
+                None
+            };
+            if let Some((base, k)) = pair {
+                let tz = self.known_low_zeros(base).min(16);
+                if tz > 0 {
+                    let k_hi = k & !((1u32 << tz) - 1);
+                    return PageKey::AddNoCarry(base, k_hi, hi, masked16);
+                }
+            }
+        }
+        PageKey::Direct(lo, hi, masked16)
     }
 
     #[cfg(test)]

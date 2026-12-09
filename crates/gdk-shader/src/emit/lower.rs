@@ -36,6 +36,7 @@ mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
+mod mem_cache;
 mod mesh;
 mod paired;
 mod quad_swap;
@@ -586,6 +587,8 @@ struct Lower<'a> {
     memory_null: Option<V>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
+    /// Dominating page-table lookup cache (`mem_cache`).
+    mem_cache: mem_cache::MemCache,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -1237,6 +1240,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             memory_null: None,
             pages: Default::default(),
+            mem_cache: Default::default(),
             counters: HashMap::new(),
             abort: None,
             round16: round16(p),
@@ -1381,7 +1385,12 @@ impl<'a> Lower<'a> {
         };
         // Mac (`Mac::wide_loads`): the dwords of the load four a call.
         if let (None, Some(h), true) = (sub, h, n > 1 && self.x.mac.wide_loads) {
-            for (k, x) in self.wide_dwords(h, off, n).into_iter().enumerate() {
+            let dwords = if a.param == MEMORY {
+                self.wide_memory_dwords(h, off, n)
+            } else {
+                self.wide_dwords(h, off, n)
+            };
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -1889,6 +1898,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.mem_cache.init_dominators(&p.blocks, &self.rpo, &order);
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -3826,6 +3836,7 @@ impl<'a> Lower<'a> {
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
+        self.mem_cache.guard_depth += 1;
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
@@ -3838,6 +3849,7 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        self.mem_cache.guard_depth -= 1;
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
@@ -5564,6 +5576,12 @@ impl<'a> Lower<'a> {
         }
         let coherent = cache.glc || self.device_sync;
         let (h, off) = self.memory(lo, hi, 4 * count, false, coherent, None);
+        if count > 1 && self.x.mac.wide_loads {
+            for (k, x) in self.wide_memory_dwords(h, off, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
@@ -5571,23 +5589,6 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
-    }
-
-    /// `(hi:lo) + x` with `x` zero-extended, or sign-extended when
-    /// `negative` says its top bit means it.
-    fn add64(&mut self, lo: V, hi: V, x: V, negative: bool) -> (V, V) {
-        let c = self.cur;
-        let sum = self.s.m.bin(c, Bin::Add, lo, x);
-        let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
-        let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
-        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
-        let hi = if negative {
-            let all = self.s.m.i32(u32::MAX);
-            self.s.m.bin(c, Bin::Add, hi, all)
-        } else {
-            hi
-        };
-        (sum, hi)
     }
 
     /// The umax reduction ([`Parts::atomic_umax`]): each texel's lanes of
@@ -5829,222 +5830,6 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Some((int, signed))
-    }
-
-    /// Title memory at a raw GPU address (: the unified-memory
-    /// item). Every access to an address the program computes goes through
-    /// here: scalar and global loads, stores and atomics, the BVH node
-    /// fetch, and in a program that uses title memory its root SRVs and UAVs
-    /// ([`Self::raw_view`]). `(hi:lo)` is the 64-bit address of the access's
-    /// first byte (`hi` holds bits 32-47), `bytes` its size, `write` whether
-    /// it stores or does atomics, `active` the lanes that access (`None`:
-    /// all; the others look up but mark nothing). Returns a raw buffer handle
-    /// (read-write with `write`) and the address's byte offset in it; the
-    /// access's dwords follow at `+ 4k`. Memory no host copy holds is the
-    /// null view: reads give 0, writes are dropped. Contract (`emit` "Title
-    /// memory"): a page table in the root SRV `t0` of
-    /// [`super::shader::MEMORY_SPACE`]; the root UAV `u0` there takes a bit
-    /// per page written and per page or 256 MiB region missed. May end in a
-    /// new block: callers take [`Lower::cur`] afresh.
-    // shortcut: one lookup per access, so its bytes are taken to lie in one
-    // host copy of title memory (any access within a 64 KiB page does);
-    // with `Mac::cross_page_reads` a read's next page is looked up (`pages`).
-    pub(crate) fn memory(
-        &mut self,
-        lo: V,
-        hi: V,
-        bytes: u32,
-        write: bool,
-        coherent: bool,
-        active: Option<V>,
-    ) -> (V, V) {
-        let e = self.memory_entry(lo, hi, write, coherent);
-        let c = self.cur;
-        // Writes always mark (written or missed pages), reads only misses.
-        let marks = match (write, active) {
-            (true, Some(a)) => Some(a),
-            (true, None) => None,
-            (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
-            (false, None) => Some(e.miss),
-        };
-        // A miss marks its page's entry, or with no block its region's
-        // level-1 index (bits 0-4095, block 0's entries, which no copy has).
-        let missed = self.memory_mark_index(e.entry, e.block, e.l1);
-        let first = self.s.m.select(c, e.miss, missed, e.entry);
-        let bitmap = self.s.memory_dirty_handle();
-        if write {
-            self.mark_memory_bit_if_clear(bitmap, first, marks);
-        } else {
-            let at = self.begin_guarded(marks);
-            self.mark_memory_bit(bitmap, first);
-            self.end_guarded(at, &[]);
-        }
-        if write && bytes > 1 {
-            // A multi-byte write crossing a 64 KiB boundary can enter another
-            // 256 MiB region or cross 4 GiB, so look up its last byte in the
-            // page table rather than offsetting `e.entry`.
-            let c = self.cur;
-            let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-            let (last, k16, mask) = (k(self, bytes - 1), k(self, 16), k(self, 0xFFFF));
-            let (end_lo, end_hi) = self.add64(lo, hi, last, false);
-            let end_hi = self.s.m.bin(c, Bin::And, end_hi, mask);
-            let a = self.s.m.bin(c, Bin::LShr, lo, k16);
-            let b = self.s.m.bin(c, Bin::LShr, end_lo, k16);
-            let crossed = self.s.m.cmp(c, pred::NE, a, b);
-            let t = self.s.m.bool(true);
-            let not_miss = self.s.m.bin(c, Bin::Xor, e.miss, t);
-            let mut cross = self.s.m.bin(c, Bin::And, not_miss, crossed);
-            if let Some(a) = active {
-                cross = self.s.m.bin(c, Bin::And, cross, a);
-            }
-            let at = self.begin_guarded(Some(cross));
-            let (entry2, block2, l1_2) = self.memory_page(end_lo, end_hi);
-            let second = self.memory_mark_index(entry2, block2, l1_2);
-            self.mark_memory_bit(bitmap, second);
-            self.end_guarded(at, &[]);
-        }
-        if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
-            self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
-        }
-        (e.handle, e.offset)
-    }
-
-    /// Bitmap bit for a page-table lookup: `l1` in block 0 when the 256 MiB
-    /// region has no block, otherwise `entry`.
-    fn memory_mark_index(&mut self, entry: V, block: V, l1: V) -> V {
-        let c = self.cur;
-        let zero = self.s.m.i32(0);
-        let empty = self.s.m.cmp(c, pred::EQ, block, zero);
-        self.s.m.select(c, empty, l1, entry)
-    }
-
-    /// Sets bit `n` in the title-memory dirty bitmap `bitmap`.
-    fn mark_memory_bit(&mut self, bitmap: V, n: V) {
-        let c = self.cur;
-        let k2 = self.s.m.i32(2);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let (word, bit) = self.memory_bit(n);
-        // Operation 2 is OR.
-        self.atomic_bin_op(c, &[bitmap, k2, word, iu, iu, bit]);
-    }
-
-    /// Sets bit `n` in `bitmap` in the lanes `guard` lets through (`None`:
-    /// all), with an atomic only where a load finds it clear: most stores
-    /// find their page marked. A lane that reads a stale 0 only ORs again.
-    fn mark_memory_bit_if_clear(&mut self, bitmap: V, n: V, guard: Option<V>) {
-        let c = self.cur;
-        let (k2, zero) = (self.s.m.i32(2), self.s.m.i32(0));
-        let (word, bit) = self.memory_bit(n);
-        // Read in every lane: out of the bitmap reads 0, an index the
-        // atomic then drops.
-        let old = self.raw_dword(bitmap, word);
-        let set = self.s.m.bin(c, Bin::And, old, bit);
-        let mut clear = self.s.m.cmp(c, pred::EQ, set, zero);
-        if let Some(g) = guard {
-            clear = self.s.m.bin(c, Bin::And, clear, g);
-        }
-        let at = self.begin_guarded(Some(clear));
-        let iu = self.s.m.undef(self.s.t.i32);
-        self.atomic_bin_op(self.cur, &[bitmap, k2, word, iu, iu, bit]);
-        self.end_guarded(at, &[]);
-    }
-
-    /// The byte offset of the bitmap dword holding bit `n`, and the bit's
-    /// mask in it.
-    fn memory_bit(&mut self, n: V) -> (V, V) {
-        let c = self.cur;
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let (k5, k31, k2, one) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1));
-        let word = self.s.m.bin(c, Bin::LShr, n, k5);
-        let word = self.s.m.bin(c, Bin::Shl, word, k2);
-        let bit = self.s.m.bin(c, Bin::And, n, k31);
-        (word, self.s.m.bin(c, Bin::Shl, one, bit))
-    }
-
-    /// The level-2 page-table index, block, and level-1 index of title
-    /// address `(hi:lo)` (`block == 0` when the 256 MiB region has no block).
-    fn memory_page(&mut self, lo: V, hi: V) -> (V, V, V) {
-        let c = self.cur;
-        let map = self.s.memory_handle();
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        // Level 1: (hi:lo) >> 28, 4096 entries for 40-bit addresses.
-        let (k4, k28, k256) = (k(self, 4), k(self, 28), k(self, 256));
-        let top = self.s.m.bin(c, Bin::Shl, hi, k4);
-        let low = self.s.m.bin(c, Bin::LShr, lo, k28);
-        let l1 = self.s.m.bin(c, Bin::Or, top, low);
-        let inside = self.s.m.cmp(c, pred::IULT, hi, k256);
-        let zero = k(self, 0);
-        let l1 = self.s.m.select(c, inside, l1, zero);
-        let two = k(self, 2);
-        let at = self.s.m.bin(c, Bin::Shl, l1, two);
-        let block = self.raw_dword(map, at);
-        let block = self.s.m.select(c, inside, block, zero);
-        // Level 2: block b holds 4096 entries of two dwords after level 1.
-        let (k16, k12, mask) = (k(self, 16), k(self, 12), k(self, 0xFFF));
-        let page = self.s.m.bin(c, Bin::LShr, lo, k16);
-        let page = self.s.m.bin(c, Bin::And, page, mask);
-        let entry = self.s.m.bin(c, Bin::Shl, block, k12);
-        let entry = self.s.m.bin(c, Bin::Or, entry, page);
-        (entry, block, l1)
-    }
-
-    /// [`Self::memory`]'s lookup in the page table.
-    fn memory_entry(&mut self, lo: V, hi: V, write: bool, coherent: bool) -> MemoryEntry {
-        let (entry, block, l1) = self.memory_page(lo, hi);
-        let c = self.cur;
-        let map = self.s.memory_handle();
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let (k3, first) = (k(self, 3), k(self, 4096 * 4));
-        let at = self.s.m.bin(c, Bin::Shl, entry, k3);
-        let at = self.s.m.bin(c, Bin::Add, at, first);
-        // The entry's two dwords in one load: view, then start.
-        let (u, mask, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), k(self, 4));
-        let r = self.raw_buffer_load(c, &[map, at, u, mask, al]);
-        let [view, start] = [0, 1].map(|j| {
-            let x = self.s.m.extract(c, r, j);
-            self.as_int(x)
-        });
-        let null = self.memory_null();
-        let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        // Globally coherent reads also use the UAV with `IsGloballyCoherent`
-        // (`0x4000`) so they bypass non-coherent per-core read caches.
-        let (view, props) = if write || coherent {
-            let one = k(self, 1);
-            let coh = if coherent { 0x4000 } else { 0 };
-            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000 | coh, 0))
-        } else {
-            (view, (11, 0))
-        };
-        let handle = self.s.heap_handle(c, view, false, true, props);
-        // Pages written here are marked in the page table's bitmap.
-        self.s.view_index.remove(&handle);
-        MemoryEntry {
-            handle,
-            offset: self.s.m.bin(c, Bin::Sub, lo, start),
-            entry,
-            block,
-            l1,
-            miss,
-        }
-    }
-
-    /// Block 0's first entry in the page table, the null pair's view: no
-    /// copy holds a page whose entry names it. The same for every access,
-    /// so read once, in the entry block.
-    fn memory_null(&mut self) -> V {
-        if let Some(null) = self.memory_null {
-            return null;
-        }
-        let map = self.s.memory_handle();
-        let b = self.s.entry;
-        let u = self.s.m.undef(self.s.t.i32);
-        let (mask, al, first) = (self.s.m.i8(1), self.s.m.i32(4), self.s.m.i32(4096 * 4));
-        let r = self.raw_buffer_load(b, &[map, first, u, mask, al]);
-        let x = self.s.m.extract(b, r, 0);
-        let null = self.s.m.cast(b, Cast::Bitcast, x, self.s.t.i32);
-        self.memory_null = Some(null);
-        null
     }
 
     /// A descriptor load from a table or heap whose dwords the program only

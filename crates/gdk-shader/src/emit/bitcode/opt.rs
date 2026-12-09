@@ -521,6 +521,64 @@ impl Module {
                         return Some(self.k(ty, bits, 0));
                     }
                 }
+                // Drop low-bit masks/ORs/XORs shifted out by `LShr`:
+                // `(x | k) >> s -> x >> s` when `(k >> s) == 0`, and
+                // `(x & m) >> s -> x >> s` when every bit `>= s` of `m` is 1.
+                if op == Bin::LShr
+                    && let Some(s) = kb
+                    && s < u64::from(bits)
+                    && let V::Inst(inner) = a
+                    && let Op::Bin(op2, lhs, rhs) = self.insts[inner as usize].op
+                    && matches!(op2, Bin::Or | Bin::Xor | Bin::And)
+                {
+                    let pair = match (self.int_k(lhs), self.int_k(rhs)) {
+                        (None, Some((_, k1))) => Some((lhs, k1)),
+                        (Some((_, k1)), None) => Some((rhs, k1)),
+                        _ => None,
+                    };
+                    if let Some((x, k1)) = pair {
+                        let shifted = k1 >> s;
+                        let redundant = match op2 {
+                            Bin::Or | Bin::Xor => shifted == 0,
+                            Bin::And if shifted == 0 => return Some(self.k(ty, bits, 0)),
+                            Bin::And => shifted == (all >> s),
+                            _ => false,
+                        };
+                        if redundant {
+                            self.insts[i as usize].op = Op::Bin(Bin::LShr, x, b);
+                            *changed = true;
+                            return self.simplify(i, changed);
+                        }
+                    }
+                }
+                // Drop bits OR'd/XOR'd in that a surrounding `And` clears:
+                // `(x | k) & m -> x & m` when `(k & m) == 0`.
+                if op == Bin::And {
+                    let outer = match (ka, kb) {
+                        (None, Some(m)) => Some((a, b, m)),
+                        (Some(m), None) => Some((b, a, m)),
+                        _ => None,
+                    };
+                    if let Some((inner_v, m_v, m)) = outer
+                        && let V::Inst(inner) = inner_v
+                        && let Op::Bin(op2 @ (Bin::Or | Bin::Xor), lhs, rhs) =
+                            self.insts[inner as usize].op
+                    {
+                        let _ = op2;
+                        let pair = match (self.int_k(lhs), self.int_k(rhs)) {
+                            (None, Some((_, k1))) => Some((lhs, k1)),
+                            (Some((_, k1)), None) => Some((rhs, k1)),
+                            _ => None,
+                        };
+                        if let Some((x, k1)) = pair
+                            && (k1 & m) == 0
+                        {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, x, m_v);
+                            *changed = true;
+                            return self.simplify(i, changed);
+                        }
+                    }
+                }
                 None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
@@ -578,6 +636,31 @@ impl Module {
                     && self.type_of(x) == ty
                 {
                     return Some(x);
+                }
+                // Unsigned range check against a masked value: `(x & m) <u K`
+                // always holds when `m < K` (e.g. `(hi & 255) < 256` in
+                // title-memory page lookups).
+                if matches!(p, pred::IULT | pred::IULE | pred::IUGT | pred::IUGE)
+                    && let Some((_, k)) = self.int_k(b)
+                    && let V::Inst(inner) = a
+                    && let Op::Bin(Bin::And, lhs, rhs) = self.insts[inner as usize].op
+                {
+                    let m = self
+                        .int_k(lhs)
+                        .or_else(|| self.int_k(rhs))
+                        .map(|(_, v)| v);
+                    if let Some(m) = m {
+                        let known = match p {
+                            pred::IULT if m < k => Some(true),
+                            pred::IULE if m <= k => Some(true),
+                            pred::IUGT if m <= k => Some(false),
+                            pred::IUGE if m < k => Some(false),
+                            _ => None,
+                        };
+                        if let Some(holds) = known {
+                            return Some(self.bool(holds));
+                        }
+                    }
                 }
                 None
             }
@@ -2213,5 +2296,65 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn shift_mask_and_range_folds_are_exact_for_page_table_arithmetic() {
+        let Kit {
+            mut m,
+            b,
+            pure,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let z = m.i32(0);
+        let x = m.call(b, pure, vec![z, z]);
+        let k52 = m.i32(52);
+        let k60 = m.i32(60);
+        let k16 = m.i32(16);
+        let km256 = m.i32((-256i32) as u32);
+        let k255 = m.i32(255);
+        let k256 = m.i32(256);
+        let khi_mask = m.i32(0xFFFF_0000);
+        let one = m.i32(1);
+
+        // `(x | 52) >> 16` and `(x | 60) >> 16` and `(x & -256) >> 16` all merge to `x >> 16`.
+        let or52 = m.bin(b, Bin::Or, x, k52);
+        let or60 = m.bin(b, Bin::Or, x, k60);
+        let and256 = m.bin(b, Bin::And, x, km256);
+        let s1 = m.bin(b, Bin::LShr, or52, k16);
+        let s2 = m.bin(b, Bin::LShr, or60, k16);
+        let s3 = m.bin(b, Bin::LShr, and256, k16);
+        // `(x | 52) & 0xFFFF0000` -> `x & 0xFFFF0000`
+        let m1 = m.bin(b, Bin::And, or52, khi_mask);
+        // `(x & 255) <u 256` -> `true`
+        let lo8 = m.bin(b, Bin::And, x, k255);
+        let lt256 = m.cmp(b, pred::IULT, lo8, k256);
+        let sel = m.select(b, lt256, s1, one);
+        let sum = m.bin(b, Bin::Add, s2, s3);
+        let sum = m.bin(b, Bin::Add, sum, m1);
+        let sum = m.bin(b, Bin::Add, sum, sel);
+        m.call(b, writes, vec![z, sum]);
+        m.terminate(b, Term::Ret);
+
+        let before = run(&m, &[0x1234_5678, 0xFFFF_FFFF, 0]);
+        m.optimise(ALL);
+        let after = run(&m, &[0x1234_5678, 0xFFFF_FFFF, 0]);
+        assert_eq!(before, after);
+        // Only ONE `lshr` instruction should remain (s1/s2/s3 all folded & merged).
+        let lshrs = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::LShr, ..)))
+            .count();
+        assert_eq!(lshrs, 1, "expected all three page shifts to collapse to 1");
+        // No `icmp ult` should remain (folded to constant `true`).
+        let cmps = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(..)))
+            .count();
+        assert_eq!(cmps, 0, "expected (x & 255) <u 256 to fold away");
     }
 }
