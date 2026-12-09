@@ -89,7 +89,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | Variable | Values | Default (`run.sh`) | What it does |
 |---|---|---|---|
 | `MACBOX_PAIRED_WAVES` | `0`, `1` | `1` | Exact paired wave64-to-SIMD32 compute lowering (pairs console lanes `n` and `n+32` in one 32-lane Apple SIMD group). Fixes wave64 artifacts with zero refused shaders. |
-| `MACBOX_METAL_FAST_IR` | `nan`, `1`, `0` | `nan` | Metal IR converter optimization mode. **`nan`** sanitizes sampled NaNs to zero while keeping hardware bounds checks enabled (recommended). |
+| `MACBOX_METAL_FAST_IR` | `nan`, `nobounds`, `1`, `0` | `nan` | Metal IR converter optimization mode. **`nan`** sanitizes sampled NaNs to zero while keeping hardware bounds checks enabled (default); **`nobounds`** keeps NaN sanitization while omitting redundant bounds checks for lower GPU time. |
 | `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `2` (on Metal) | Pages written on `k` consecutive takes are left unguarded (for 180 takes) to avoid repeated write-fault overhead on hot descriptor heaps. |
 | `MACBOX_FAULT_TRACKING` | `0`, `1` | `1` (macOS 27+), `0` (<27) | Page-guard write tracking for title memory. Auto-disabled below macOS 27 due to a Rosetta AVX fault-resume limitation. |
 | `MACBOX_NMT_PAGES` | `0`, `1` | `1` (Metal + fault tracking) | Enables picture-safe staged-copy page-guarding rules to cut streaming write-fault stutters. |
@@ -109,7 +109,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | Variable | Values | Default | What it does |
 |---|---|---|---|
 | `MACBOX_LOG` | `error`, `warn`, `info`, `debug` | `warn` | Rust tracing log verbosity. |
-| `MACBOX_METAL_STATS` | `0`, `1`, `2` | `0` | `1`: prints per-frame Metal command/barrier/CPU/memory breakdowns every 5 s. **`2`**: also enables Apple Silicon hardware GPU pass timestamps (`gpu_ms/frame` and `gpu_hot/frame`). |
+| `MACBOX_METAL_STATS` | `0`, `1`, `2`, `3` | `0` | `1`: prints per-frame Metal command/barrier/CPU/memory breakdowns every 5 s. **`2`**: also enables Apple Silicon hardware GPU pass timestamps (`gpu_ms/frame` and `gpu_hot/frame`). **`3`**: strict per-shader compute attribution (`Top 24` compute + `Top 8` render + `enc_cpu_split`). |
 | `MACBOX_KEYS` | `'sec:Key:hold,...'` | unset | Scripted keypresses for automated pre-warming / testing (e.g. `MACBOX_KEYS='30:Enter:0.6'`). |
 
 ### Recommended Presets
@@ -217,6 +217,10 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_STRETCH` | `0`, `1` | `0` | `1` stretches presentation to fill window instead of aspect-preserving letterboxing. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Native MetalFX upscaler replacement for console FSR/FidelityFX. |
 | `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
+| `MACBOX_FG_PACE_RATIO` | `0.20`..`0.55` | `0.48` | Target pacing ratio between interpolated and real frames under MetalFX FG. |
+| `MACBOX_FG_MAX_HOLD_MS` | `4.0`..`100.0` | `45.0` | Maximum hold duration (ms) for paced frames under MetalFX FG so slow base frames stay symmetrically paced (~50/50) instead of 1:3 jitter. |
+| `MACBOX_METAL_VSYNC` | `0`, `1` | `1` | `0` sets `CAMetalLayer.displaySyncEnabled = NO` for uncapped presentation. |
+| `MACBOX_MAX_PENDING_PRESENTS` | `1`..`3` | `2` | Maximum queued asynchronous Metal present frames before backpressure waits. |
 | `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Toggle top-left FPS / frame-time / CPU / RAM / `Compiling N` HUD overlay. |
 | `MACBOX_PRESENT_COMPOSITE` | `0`, `1` | `1` | Composite UI overlay plane during presentation. |
 
@@ -254,7 +258,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
-| `MACBOX_METAL_FAST_IR` | `nan`, `0`, `1`, `2`, `3` | `nan` | `libmetalirconverter` optimization mode (`nan` sanitizes sampled NaNs with bounds checks). |
+| `MACBOX_METAL_FAST_IR` | `nan`, `nobounds`, `0`, `1`, `2`, `3` | `nan` | `libmetalirconverter` optimization mode (`nan` sanitizes sampled NaNs with bounds checks; `nobounds` keeps NaN sanitization while dropping redundant bounds checks). |
 
 ### Shader Translation & Wave64 Lowering
 | Variable | Values | Default | Description |
@@ -265,6 +269,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_HALVES_LDS_ORDER` / `MACBOX_HALVES_SHARED_LDS` | `0`, `1` | `1` | Ordering barriers for shared LDS in 1-wave64 groups. |
 | `MACBOX_HALVES_LOCAL` | `0`, `1` | `1` | Allow half-local wave reads when cross-half exchange is not applicable. |
 | `MACBOX_FAST_MATH` / `MACBOX_FAST_FLUSH` / `MACBOX_F16_HOST` / `MACBOX_EARLY_DEPTH` / `MACBOX_SHADER_CLEAN` | `0`, `1` | `1` | Shader IR cleanup, fast-math, flush-to-zero, native FP16, and early depth-stencil flags. |
+| `MACBOX_COALESCE_READ_MISSES` | `0`, `1` | `1` (on Metal) | Coalesce title-memory read-miss atomic marks in single-exit shaders into a single branch + atomic flush before `ret`, removing inner-loop atomics and branches while preserving miss learning. |
 | `MACBOX_UAV_SIZE_LEVEL0` / `MACBOX_CODE_TABLE_LOADS` | `0`, `1` | `1` | Level-0 UAV size queries and code-table load handling. |
 | `MACBOX_SHADER_LOOP_LIMIT` | integer | default | Override translated shader loop iteration guard limit. |
 | `MACBOX_SKIP_PIPELINES` | comma-separated hashes | unset | Skip specific shader hashes for A/B debugging. |
