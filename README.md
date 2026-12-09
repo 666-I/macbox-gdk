@@ -72,7 +72,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 |---|---|---|---|
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | GPU backend. **`metal`** is the native Apple Silicon backend (fastest & most complete); `d3d12` falls back to D3DMetal for A/B debugging. |
 | `MACBOX_WINDOW_MAX` | `WxH` (e.g. `1280x720`, `1920x1080`) | unset | Caps the presentation window size. `1280x720` is a strong balance of clarity and GPU cost. |
-| `MACBOX_METAL_RETINA` | `0`, `1` | `1` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
+| `MACBOX_METAL_RETINA` | `0`, `1` | `0` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
 | `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | **`1`** omits speculative `ShaderWrite` usage on pure render targets so Apple Silicon enables lossless GPU render-target bandwidth compression. Recommended. |
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
@@ -143,7 +143,7 @@ See [docs/macos.md](docs/macos.md) for keyboard/controller mappings and deeper b
 ```bash
 cargo test --workspace        # host unit tests
 cargo xtask policy            # clean-room asset and compliance checks
-tools/macos/test-metal.sh     # 91 synthetic Metal GPU tests under Wine
+tools/macos/test-metal.sh     # 121 synthetic Metal GPU tests under Wine
 ```
 
 ## Changelog
@@ -259,7 +259,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 ### Shader Translation & Wave64 Lowering
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `MACBOX_PAIRED_WAVES` | `0`, `1` | `0` (presets) / `1` (`run.sh`) | Paired wave64-to-SIMD32 compute lowering (`0` = `--no-paired-waves`). |
+| `MACBOX_PAIRED_WAVES` | `0`, `1` | `1` (`run.sh`, `balanced`, `quality`) / `0` (`low-ram`, `bench`) | Paired wave64-to-SIMD32 compute lowering (`0` = `--no-paired-waves`). |
 | `MACBOX_HALVES_ORDER` | `0`, `1` | `1` | Order wave64 UAV loads across 32-lane halves (reduces 1-frame geometry popping). |
 | `MACBOX_HALVES_EXCHANGE` / `MACBOX_HALVES_WALK` | `0`, `1` | `1` | Cross-half lane exchange through threadgroup memory and uniform skip walking. |
 | `MACBOX_HALVES_LDS_ORDER` / `MACBOX_HALVES_SHARED_LDS` | `0`, `1` | `1` | Ordering barriers for shared LDS in 1-wave64 groups. |
