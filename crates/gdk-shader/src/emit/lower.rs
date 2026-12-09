@@ -2040,6 +2040,10 @@ impl<'a> Lower<'a> {
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
                 self.tgsm_barrier(self.cur);
             }
+            if self.paired && self.lds_last == Some(true) {
+                self.lds_fence();
+            }
+            self.lds_last = None;
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             self.level = self.cur;

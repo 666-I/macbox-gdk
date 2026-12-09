@@ -188,7 +188,7 @@ impl Lower<'_> {
 
     /// Group-shared memory fence without a threadgroup barrier (orders intra-wave
     /// LDS accesses within the 32-thread host SIMD group).
-    fn lds_fence(&mut self) {
+    pub(super) fn lds_fence(&mut self) {
         let mode = self.s.m.i32(8);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -253,26 +253,80 @@ impl Lower<'_> {
             self.mirror(inst);
             return Ok(());
         }
-        let lds_write = matches!(inst.fields, Fields::Ds { .. })
+        // Deduplicate pure VGPR-only VALU instructions and read-only memory/image
+        // loads when unguarded (`guards[b][i].is_none()`) and all inputs are
+        // identical between lower and upper console lanes. Keeping lo == hi avoids
+        // 2x ALU/fetches and halves register pressure across downstream chains.
+        let uniform_reads = self.x.st.guards[b][i].is_none()
+            && !waterfall
+            && crate::emit::sites::Synthetic::of(&inst.machine).is_none()
+            && !inst.writes.is_empty()
+            && inst.writes.iter().all(|&(r, _)| matches!(r, Reg::V(_)))
+            && self.twin.as_deref().is_some_and(|t| {
+                inst.reads.iter().all(|&(r, rv)| {
+                    !matches!(r, Reg::S(crate::ir::EXEC) | Reg::S(crate::ir::VCC))
+                        && !self.x.st.masks.contains_key(&rv)
+                        && !self.x.st.highs.contains_key(&rv)
+                        && !self.x.st.other.contains_key(&rv)
+                        && self.vals.get(&rv) == t.vals.get(&rv)
+                        && self.floats.get(&rv) == t.floats.get(&rv)
+                        && self.low16.get(&rv) == t.low16.get(&rv)
+                })
+            });
+        let uniform_valu = uniform_reads
+            && matches!(
+                &inst.fields,
+                Fields::Valu(v) if v.dpp.is_none() && v.carry.is_none()
+            )
+            && !matches!(
+                name,
+                "v_mbcnt_lo_u32_b32"
+                    | "v_mbcnt_hi_u32_b32"
+                    | "v_writelane_b32"
+                    | "v_cndmask_b32"
+            )
+            && !name.starts_with("v_interp_")
+            && !name.contains("dpp")
+            && !name.contains("permlane")
+            && !name.contains("swizzle")
+            && !name.contains("lane")
+            && !name.contains("wave");
+        let uniform_ro_load = uniform_reads
+            && !self.waterfall_loads.contains(&(b, i))
+            && ((matches!(inst.fields, Fields::Buffer { .. } | Fields::Flat { .. })
+                && (name.starts_with("buffer_load_")
+                    || name.starts_with("global_load_")
+                    || name.starts_with("flat_load_")))
+                || (matches!(inst.fields, Fields::Image { .. })
+                    && (name.starts_with("image_load")
+                        || name.starts_with("image_sample")
+                        || name.starts_with("image_gather"))));
+        if uniform_valu || uniform_ro_load {
+            self.inst(b, i)?;
+            self.mirror(inst);
+            return Ok(());
+        }
+        let is_ds_mem = matches!(inst.fields, Fields::Ds { .. })
             && !name.starts_with("ds_swizzle")
-            && !name.contains("permute")
-            && !name.starts_with("ds_read");
-        if matches!(inst.fields, Fields::Ds { .. })
-            && !name.starts_with("ds_swizzle")
-            && !name.contains("permute")
-        {
-            if lds_write && self.lds_last != Some(true) {
+            && !name.contains("permute");
+        let lds_write = is_ds_mem && !name.starts_with("ds_read");
+        let lds_pure_write = is_ds_mem && name.starts_with("ds_write");
+        if is_ds_mem {
+            if (lds_write && self.lds_last != Some(true))
+                || (!lds_pure_write && self.lds_last == Some(true))
+            {
                 self.lds_fence();
             }
-            self.lds_last = Some(lds_write);
+            self.lds_last = Some(lds_pure_write);
         }
         self.inst(b, i)?;
         self.swap_lanes();
         let r = self.inst(b, i);
         self.swap_lanes();
         r?;
-        if lds_write {
+        if lds_write && !lds_pure_write {
             self.lds_fence();
+            self.lds_last = Some(false);
         }
         Ok(())
     }
