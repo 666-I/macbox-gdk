@@ -848,10 +848,14 @@ impl<'a> Emitter<'a> {
                         } else {
                             let _ = writeln!(self.out, "{ind}}} else if (_ex{ex_var} == {k}u) {{");
                         }
-                        if Some(ex) == after_merge || Some(ex) == stop {
-                            // Falls through to merge after the exit dispatch.
-                        } else if self.emit_loop_jump(ex, loop_ctx, cfg, &inner_ind) {
+                        // An exit that leaves or continues the enclosing loop
+                        // jumps first, as in `emit_edge`: it may also be `stop`
+                        // (that loop's exit), and falling through to the end of
+                        // the loop body would run the loop again.
+                        if self.emit_loop_jump(ex, loop_ctx, cfg, &inner_ind) {
                             // Continues or breaks outer loop.
+                        } else if Some(ex) == after_merge || Some(ex) == stop {
+                            // Falls through to merge after the exit dispatch.
                         } else {
                             self.emit_region(ex, after_merge, loop_ctx, cfg, emitted, &inner_ind)?;
                         }
@@ -2734,5 +2738,68 @@ impl CfgInfo {
             loop_bodies,
             loop_exits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dispatch after a multi-exit inner loop: each arm's lines, in order.
+    fn exit_arms(msl: &str) -> Vec<Vec<String>> {
+        let lines: Vec<&str> = msl.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("if (_ex") && l.trim_end().ends_with("== 0u) {"))
+            .expect("no exit dispatch");
+        let indent = lines[start].len() - lines[start].trim_start().len();
+        let mut arms = vec![Vec::new()];
+        for line in &lines[start + 1..] {
+            let at = line.len() - line.trim_start().len();
+            if at == indent && line.trim_start().starts_with('}') {
+                if line.trim() == "}" {
+                    break;
+                }
+                arms.push(Vec::new());
+            } else {
+                arms.last_mut().unwrap().push(line.trim().to_string());
+            }
+        }
+        arms
+    }
+
+    #[test]
+    fn an_inner_loop_exit_to_the_outer_loops_exit_breaks_the_outer_loop() {
+        // entry -> outer; outer: -> inner | done; inner: -> body | latch;
+        // body: -> inner | done; latch -> outer; done: return.
+        // The outer loop's only exit is `done`, which the inner loop also
+        // exits to straight from `body`.
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (outer, inner, body, latch, done) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        m.terminate(entry, Term::Br(outer));
+        let c = m.cmp(outer, pred::EQ, one, two);
+        m.terminate(outer, Term::CondBr(c, inner, done));
+        let c = m.cmp(inner, pred::EQ, one, one);
+        m.terminate(inner, Term::CondBr(c, body, latch));
+        let c = m.cmp(body, pred::EQ, two, two);
+        m.terminate(body, Term::CondBr(c, inner, done));
+        m.terminate(latch, Term::Br(outer));
+        m.terminate(done, Term::Ret);
+
+        let msl = emit_compute_msl(&m, &MslRootMap { threads: [64, 1, 1], ..Default::default() }).unwrap();
+        let arms = exit_arms(&msl);
+        assert_eq!(arms.len(), 2, "{msl}");
+        // `latch` continues the outer loop; `done` must leave it. Before the
+        // fix the `done` arm was empty, so those lanes fell off the end of
+        // the outer `while (true)` body and ran it again.
+        assert!(arms.iter().any(|a| a.last().is_some_and(|l| l == "continue;")), "{msl}");
+        assert!(arms.iter().any(|a| a.last().is_some_and(|l| l == "break;")), "{msl}");
+        assert!(arms.iter().all(|a| !a.is_empty()), "{msl}");
     }
 }
