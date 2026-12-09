@@ -537,6 +537,13 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit(&mut self) -> Result<String, &'static str> {
+        // Oversized kernels (>2500 IR instructions or >96 KiB MSL text) compile
+        // slowly through Apple's newLibraryWithSource: Clang frontend and can
+        // crash MTLCompilerService (XPC_ERROR_CONNECTION_INTERRUPTED). Bail out
+        // in 0 ms so they take the binary AIR/DXIL path instead.
+        if self.m.insts.len() > 2500 {
+            return Err("msl_too_large");
+        }
         self.emit_header()?;
         self.emit_const_globals()?;
         self.emit_kernel_sig();
@@ -568,6 +575,9 @@ impl<'a> Emitter<'a> {
             }
         }
         self.out.push_str("}\n");
+        if self.out.len() > 96 * 1024 {
+            return Err("msl_too_large");
+        }
         Ok(std::mem::take(&mut self.out))
     }
 

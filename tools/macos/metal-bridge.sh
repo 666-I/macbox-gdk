@@ -3467,10 +3467,16 @@ static NTSTATUS make_pipeline(void *p)
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeFast;
             }
+            // Direct MSL has an instant DXIL fallback in the caller: run a single
+            // attempt under compiler_xpc_sem (no 2x retry loop on XPC interrupts).
+            atomic_fetch_add(&hud_compiles_active, 1);
+            dispatch_semaphore_t sem = compiler_xpc_sem();
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             NSError *lerr = nil;
-            id<MTLLibrary> lib = compile_with_retry("msl", &lerr, ^id(NSError **e) {
-                return [device newLibraryWithSource:src options:opts error:e];
-            });
+            id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&lerr];
+            dispatch_semaphore_signal(sem);
+            atomic_store(&hud_last_compile_ns, now_ns());
+            atomic_fetch_sub(&hud_compiles_active, 1);
             a->convert_us = (now_ns() - t) / 1000;
             if (!lib) {
                 const char *desc = lerr.localizedDescription.UTF8String ?: "?";
