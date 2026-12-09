@@ -3193,6 +3193,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             ok = false;
                             break;
                         }
+                        // A twin may first be allocated by another list before submission.
+                        // A texture-scope barrier also covers that future writable plane.
+                        if format::has_depth(t.format) && t.twin_newer().is_none() {
+                            ok = false;
+                            break;
+                        }
                         if let Some(tw) = t.depth_twin() {
                             for p in &tw.planes {
                                 if !push_handle(p.handle, None) {
@@ -3513,6 +3519,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 for &res in &touched {
                     if let Some(t) = crate::metal::texture::texture(res) {
                         if !push_handle(t.handle, None) {
+                            ok = false;
+                            break;
+                        }
+                        // A twin may first be allocated by another list before submission.
+                        // A texture-scope barrier also covers that future writable plane.
+                        if format::has_depth(t.format) && t.twin_newer().is_none() {
                             ok = false;
                             break;
                         }
@@ -5037,6 +5049,35 @@ mod tests {
             crate::metal::memory::unwrap(at(b).0 as usize, 0);
         }
         m.release(pipeline.handle);
+    }
+
+    #[test]
+    fn a_depth_write_barrier_does_not_allocate_a_writable_twin() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        use crate::object::S_OK;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED depth barrier allocation: no Metal bridge");
+            return;
+        }
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let res = test_texture(16, 16, 55, 1);
+        let depth = crate::metal::texture::texture(res).expect("depth texture");
+        let transition = super::super::Barrier { kind: 0, flags: 0, first: res, second: 0x10u64 << 32, last: 0x20 };
+        assert_eq!(barrier(list, 1, &transition), 0);
+        assert!(depth.twin_newer().is_none(), "an ordinary depth write-to-read transition allocated a UAV twin");
+        let enhanced = TextureBarrier {
+            sync_before: 0x20, sync_after: 0x10, access_before: 0x20, access_after: 0x80,
+            layout_before: 4, layout_after: 7, resource: res, subresources: [0; 6], flags: 0,
+        };
+        let group = BarrierGroup { kind: 1, count: 1, barriers: std::ptr::from_ref(&enhanced).cast() };
+        barrier_groups(list, 1, std::ptr::from_ref(&group).cast());
+        assert!(depth.twin_newer().is_none(), "an enhanced depth barrier allocated a UAV twin");
+        list_release(list);
+        allocator_release(allocator);
+        crate::object::release_ref(res);
     }
 
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for
