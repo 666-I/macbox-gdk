@@ -489,6 +489,7 @@ impl Update {
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            tracing::warn!(name = %self.name, "game save: container name hash collision (NO_ACCESS)");
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -514,6 +515,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(name = %self.name, written, max = MAX_UPDATE, "game save: update too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -526,6 +528,7 @@ impl Update {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+            tracing::warn!(name = %self.name, written, replaced, free, hr = format_args!("{:#010x}", hr as u32), "game save: no room");
             return hr;
         }
         let display = self.display.as_deref();
