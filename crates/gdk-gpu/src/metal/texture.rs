@@ -295,13 +295,10 @@ pub(crate) fn under_memory_pressure() -> bool {
     }
     let (wrapped, ..) = super::memory::counts();
     let tex = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
-    let pct = if ws <= (12 << 30) { 45 } else { 65 };
+    let pct = if ws <= (12 << 30) { 45 } else { 58 };
     if wrapped.saturating_add(tex) >= ws.saturating_mul(pct) / 100 {
         return true;
     }
-    // Real Metal device.currentAllocatedSize governor: engage pressure when
-    // actual allocated GPU memory comes within max(ws/16, 256 MiB) of the
-    // recommended working set (catches heap fragmentation, MetalFX, and RTs).
     let alloc = super::metal().map_or(0, |m| m.current_allocated_bytes());
     let margin = (ws >> 4).max(256 << 20);
     ws > margin && alloc >= ws - margin
@@ -467,7 +464,7 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         TOTAL_TEX_BYTES.store(lb.saturating_add(ub).saturating_add(tb), Ordering::Relaxed);
-        let pressure_pct = if low_mem { 45 } else { 65 };
+        let pressure_pct = if mid_mem { 45 } else { 50 };
         let alloc_b = super::metal().map_or(0, |m| m.current_allocated_bytes());
         let margin = (ws >> 4).max(256 << 20);
         let real_pressure = ws > margin && alloc_b >= ws - margin;
