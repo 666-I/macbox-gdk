@@ -645,14 +645,6 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"paired waves");
-        if let Some(max_vgprs) = std::env::var("MACBOX_PAIRED_MAX_VGPRS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|&v| v != 64)
-        {
-            h.update(b"max vgprs");
-            h.update(&max_vgprs.to_le_bytes());
-        }
         *h.finalize().as_bytes()
     } else {
         key

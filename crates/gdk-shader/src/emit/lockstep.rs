@@ -680,30 +680,11 @@ fn one_wave_exact(
 /// (zero threadgroup barriers, zero shared memory), so waves in the group can
 /// diverge freely while keeping cross-half ballots, lane reads, reductions and
 /// intra-wave LDS 100% exact.
-fn paired_max_vgprs() -> u16 {
-    static MAX: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("MACBOX_PAIRED_MAX_VGPRS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(64)
-    })
-}
-
 fn paired_exact(
     input: &EmitInput<'_>,
     options: Options,
     threads: u32,
 ) -> Option<HostShader> {
-    // Pairing two console lanes per SIMD32 thread doubles live VGPR pressure.
-    // When `halves_local` is available as a fallback, skip pairing on very
-    // high-VGPR shaders (> 64 VGPRs by default) so Apple Silicon never hits
-    // catastrophic register-spill stalls (>100ms) while lightweight GI/lighting
-    // shaders still run with exact wave64 semantics.
-    let max_vgprs = paired_max_vgprs();
-    if max_vgprs > 0 && options.halves_local && input.native.vgprs > max_vgprs {
-        return None;
-    }
     let mut padded;
     let p = if !threads.is_multiple_of(64) && !input.p.thread_counts {
         padded = input.p.clone();
