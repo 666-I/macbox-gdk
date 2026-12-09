@@ -584,6 +584,12 @@ impl<'a> Emitter<'a> {
     /// exit before entering later blocks (preserving `threadgroup_barrier` and
     /// `simd_*` wave semantics).
     fn emit_state_machine(&mut self, ind: &str) -> Result<(), &'static str> {
+        // Large switch-loop state machines can exhaust Apple's MTLCompilerService
+        // XPC worker (XPC_ERROR_CONNECTION_INTERRUPTED) during LLVM CFG/RA passes.
+        // Bail out in 0 ms to DXIL for oversized unstructured kernels.
+        if self.rpo.len() > 48 || self.m.insts.len() > 2500 {
+            return Err("unstructured_cfg_large");
+        }
         let _ = writeln!(self.out, "{ind}uint _bb = 0u;");
         let _ = writeln!(self.out, "{ind}while (simd_any(_bb != 0xffffffffu)) {{");
         let _ = writeln!(self.out, "{ind}    uint _cur = simd_min(_bb);");
