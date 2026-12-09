@@ -1949,6 +1949,87 @@ static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
 static int fg_snap_pso_failed;
 
+// opt/ab-perf: on-glass FG pacing telemetry (`macbox_metal: fg pacing`), fed by
+// `addPresentedHandler:` on every presented drawable. Kinds: 0 = real frame
+// without FG, 1 = interpolated frame, 2 = real frame paced after an
+// interpolated one. Every 5 s it prints how many of each reached the glass,
+// how many the compositor dropped (`presentedTime == 0`), and the on-glass
+// interval spread, so cadence (not just the FPS count) can be measured.
+static os_unfair_lock fgp_lock = OS_UNFAIR_LOCK_INIT;
+static double fgp_last_t, fgp_report_t;
+static int fgp_last_kind = -1;
+static u64 fgp_shown[3], fgp_dropped[3];
+static u64 fgp_n, fgp_long34, fgp_long50;
+static double fgp_sum, fgp_sumsq, fgp_max;
+static double fgp_tr_sum[3][3];
+static u64 fgp_tr_n[3][3];
+static _Atomic u64 fgp_fg_skipped;
+static double fgp_hold_sum;
+static u64 fgp_hold_n;
+
+static void fgp_note(int kind, double t)
+{
+    os_unfair_lock_lock(&fgp_lock);
+    if (t <= 0.0) {
+        fgp_dropped[kind]++;
+    } else {
+        fgp_shown[kind]++;
+        if (fgp_last_t > 0.0 && t > fgp_last_t) {
+            double d = (t - fgp_last_t) * 1000.0;
+            if (d < 1000.0) {
+                fgp_n++;
+                fgp_sum += d;
+                fgp_sumsq += d * d;
+                if (d > fgp_max) fgp_max = d;
+                if (d > 34.0) fgp_long34++;
+                if (d > 50.0) fgp_long50++;
+                if (fgp_last_kind >= 0) {
+                    fgp_tr_sum[fgp_last_kind][kind] += d;
+                    fgp_tr_n[fgp_last_kind][kind]++;
+                }
+            }
+        }
+        fgp_last_t = t;
+        fgp_last_kind = kind;
+    }
+    if (fgp_report_t <= 0.0) fgp_report_t = t > 0.0 ? t : CACurrentMediaTime();
+    double now = t > 0.0 ? t : CACurrentMediaTime();
+    if (now - fgp_report_t >= 5.0 && fgp_n) {
+        double mean = fgp_sum / (double)fgp_n;
+        double var = fgp_sumsq / (double)fgp_n - mean * mean;
+#define FGP_TR(a, b) (fgp_tr_n[a][b] ? fgp_tr_sum[a][b] / (double)fgp_tr_n[a][b] : 0.0)
+        fprintf(stderr,
+                "macbox_metal: fg pacing (%.1fs): shown real=%llu interp=%llu paced=%llu dropped real=%llu interp=%llu paced=%llu "
+                "fg_skipped=%llu glass_ms(mean=%.1f sd=%.1f max=%.1f >34=%llu >50=%llu) "
+                "interp->paced=%.1f(%llu) paced->interp=%.1f(%llu) real->real=%.1f(%llu) hold=%.1fms\n",
+                now - fgp_report_t, fgp_shown[0], fgp_shown[1], fgp_shown[2],
+                fgp_dropped[0], fgp_dropped[1], fgp_dropped[2],
+                atomic_exchange(&fgp_fg_skipped, 0),
+                mean, var > 0.0 ? sqrt(var) : 0.0, fgp_max, fgp_long34, fgp_long50,
+                FGP_TR(1, 2), fgp_tr_n[1][2], FGP_TR(2, 1), fgp_tr_n[2][1], FGP_TR(0, 0), fgp_tr_n[0][0],
+                fgp_hold_n ? fgp_hold_sum / (double)fgp_hold_n * 1000.0 : 0.0);
+#undef FGP_TR
+        memset(fgp_shown, 0, sizeof(fgp_shown));
+        memset(fgp_dropped, 0, sizeof(fgp_dropped));
+        memset(fgp_tr_sum, 0, sizeof(fgp_tr_sum));
+        memset(fgp_tr_n, 0, sizeof(fgp_tr_n));
+        fgp_n = fgp_long34 = fgp_long50 = 0;
+        fgp_sum = fgp_sumsq = fgp_max = 0.0;
+        fgp_hold_sum = 0.0;
+        fgp_hold_n = 0;
+        fgp_report_t = now;
+    }
+    os_unfair_lock_unlock(&fgp_lock);
+}
+
+static void fgp_watch(id<CAMetalDrawable> d, int kind)
+{
+    if (!d || !mfx_fg_enabled) return;
+    [d addPresentedHandler:^(id<MTLDrawable> shown) {
+        fgp_note(kind, shown.presentedTime);
+    }];
+}
+
 static int mfx_is_depth_format(MTLPixelFormat f)
 {
     return f == MTLPixelFormatDepth32Float
@@ -2519,10 +2600,25 @@ static NTSTATUS present(void *p)
                                 // Cap `afterMinimumDuration` to 15.5 ms (< 1 60Hz VSync tick) when base frames
                                 // exceed 36 ms so WindowServer releases the real drawable on the immediate next
                                 // VSync (`present_ms < 1 ms`) while keeping 2x FG active every single frame.
+                                // opt/ab-perf: the 15.5 ms cap for slow base frames showed an interpolated
+                                // frame for ~16 ms and the real one for the rest of the base frame (a 1:3
+                                // cadence at 15-20 base FPS, i.e. visible judder). `MACBOX_FG_MAX_HOLD_MS`
+                                // sets the cap (default 45 ms: an even cadence down to ~11 base FPS);
+                                // `MACBOX_FG_MAX_HOLD_MS=15.5` restores the old behaviour.
+                                static double max_hold_cfg = -1.0;
+                                if (max_hold_cfg < 0.0) {
+                                    const char *mh = getenv("MACBOX_FG_MAX_HOLD_MS");
+                                    double v = mh ? atof(mh) : 45.0;
+                                    max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
+                                }
                                 double half_dt = fg_ema_dt * pace_ratio;
-                                double max_hold = (fg_ema_dt >= 0.036) ? 0.0155 : 0.022;
+                                double max_hold = max_hold_cfg;
                                 if (half_dt < 0.004) half_dt = 0.004;
                                 if (half_dt > max_hold) half_dt = max_hold;
+                                os_unfair_lock_lock(&fgp_lock);
+                                fgp_hold_sum += half_dt;
+                                fgp_hold_n++;
+                                os_unfair_lock_unlock(&fgp_lock);
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
@@ -2641,6 +2737,7 @@ static NTSTATUS present(void *p)
                                     }
                                 }];
                                 track_drawable_gpu(cb_interp);
+                                fgp_watch(drawable_interp, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
@@ -2743,6 +2840,9 @@ static NTSTATUS present(void *p)
             }
         }];
         track_drawable_gpu(commands);
+        fgp_watch(drawable, fg_paced_real ? 2 : 0);
+        if (mfx_fg_enabled && !fg_paced_real && src && atomic_load_explicit(&fg_prev_ready, memory_order_acquire))
+            atomic_fetch_add(&fgp_fg_skipped, 1);
         if (fg_paced_real) {
             [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         } else {
