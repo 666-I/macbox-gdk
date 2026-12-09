@@ -1916,8 +1916,6 @@ static u64 mfx_fg_use_clock;
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
 static _Atomic int fg_inflight_drawables;
-static _Atomic u64 fg_present_prev_ns;
-static _Atomic u64 fg_present_ema_us;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -2374,19 +2372,9 @@ static NTSTATUS present(void *p)
         atomic_store(&hud_waiting_pipelines, waiting);
         if (a->refit & 1ull) fit_layer();
         u64 asked = now_ns();
-        u64 prev_p = atomic_exchange_explicit(&fg_present_prev_ns, asked, memory_order_relaxed);
-        u64 ema_us = atomic_load_explicit(&fg_present_ema_us, memory_order_relaxed);
-        if (prev_p > 0 && asked > prev_p) {
-            u64 dt_us = (asked - prev_p) / 1000;
-            if (dt_us > 500000) dt_us = 500000;
-            ema_us = (ema_us == 0) ? dt_us : (ema_us * 3 + dt_us) / 4;
-            atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
-        }
-        int inflight = atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire);
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                       && (inflight <= 1 || (inflight == 2 && ema_us < 90000)));
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
