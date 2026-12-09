@@ -2307,7 +2307,6 @@ mod tests {
             writes,
             ..
         } = kit();
-        let i32t = m.int(32);
         let z = m.i32(0);
         let x = m.call(b, pure, vec![z, z]);
         let k52 = m.i32(52);

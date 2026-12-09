@@ -301,8 +301,12 @@ impl Lower<'_> {
     fn raw_load(&mut self, address: V, offset: u32, dwords: u32) -> (Vec<V>, Lookup) {
         let c = self.cur;
         let i64t = self.s.m.int(64);
-        let off = self.s.m.int_const(i64t, i64::from(offset));
-        let a = self.s.m.bin(c, Bin::Add, address, off);
+        let a = if offset == 0 {
+            address
+        } else {
+            let off = self.s.m.int_const(i64t, i64::from(offset));
+            self.s.m.bin(c, Bin::Add, address, off)
+        };
         let k32 = self.s.m.int_const(i64t, 32);
         let lo = self.s.m.cast(c, Cast::Trunc, a, self.s.t.i32);
         let hi = self.s.m.bin(c, Bin::LShr, a, k32);

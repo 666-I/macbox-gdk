@@ -491,6 +491,8 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// True when any `memory(..., write=true, ...)` writes to title memory.
+    writes_title_memory: bool,
     /// The program synchronizes across threadgroups through device memory
     /// (globally coherent loads/stores, cache invalidations, or standalone
     /// `s_waitcnt_vscnt 0` with buffer/global atomics): UAV accesses use
@@ -1183,6 +1185,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            writes_title_memory: false,
             device_sync,
             heap: [false; 2],
             heap_domains: 0,
@@ -1899,6 +1902,12 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         self.mem_cache.init_dominators(&p.blocks, &self.rpo, &order);
+        self.mem_cache.init_coalesce(
+            &p.blocks,
+            &self.rpo,
+            &order,
+            self.x.mac.coalesce_read_misses && !self.paired && self.root_memory,
+        );
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -1947,6 +1956,7 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            self.mem_cache_enter_block(b, &preds);
             self.each_lane(|l| {
                 for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                     let val = match phi.reg {
@@ -2009,9 +2019,11 @@ impl<'a> Lower<'a> {
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
+            self.mem_cache_leave_block(b);
             self.level = self.cur;
             self.exit(b)?;
         }
+        self.finish_coalesced_read_misses();
         self.each_lane(|l| l.fill_phis())?;
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
@@ -2061,7 +2073,7 @@ impl<'a> Lower<'a> {
             offsets.into_iter().zip(masks).collect()
         };
         self.s.m.read_only_buffers =
-            !self.writes_uavs && self.s.memory_dirty.is_none() && !self.heap[1];
+            !self.writes_uavs && !self.writes_title_memory && !self.heap[1];
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,
@@ -3836,7 +3848,7 @@ impl<'a> Lower<'a> {
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
-        self.mem_cache.guard_depth += 1;
+        self.mem_cache.push_guard();
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
@@ -3849,10 +3861,11 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
-        self.mem_cache.guard_depth -= 1;
+        let saved_miss = self.mem_cache.pop_guard();
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        self.mem_cache_join_guard(head, then, join, saved_miss);
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -11060,6 +11073,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
+                self.mem_cache_note_ret(self.cur);
                 Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
@@ -11710,6 +11724,7 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        self.fill_miss_phis();
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;

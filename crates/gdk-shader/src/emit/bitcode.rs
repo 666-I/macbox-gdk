@@ -463,15 +463,15 @@ impl Module {
                 };
             }
             let V::Inst(i) = v else { return 0 };
-            match m.insts[i as usize].op {
-                Op::Bin(Bin::And, a, b) => walk(m, a, depth - 1).max(walk(m, b, depth - 1)),
-                Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
+            match &m.insts[i as usize].op {
+                &Op::Bin(Bin::And, a, b) => walk(m, a, depth - 1).max(walk(m, b, depth - 1)),
+                &Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
                     walk(m, a, depth - 1).min(walk(m, b, depth - 1))
                 }
-                Op::Bin(Bin::Mul, a, b) => walk(m, a, depth - 1)
+                &Op::Bin(Bin::Mul, a, b) => walk(m, a, depth - 1)
                     .saturating_add(walk(m, b, depth - 1))
                     .min(bits),
-                Op::Bin(Bin::Shl, a, b) => {
+                &Op::Bin(Bin::Shl, a, b) => {
                     if let Some(s) = m
                         .eval_const_u64(b, 4)
                         .and_then(|s| u32::try_from(s).ok())
@@ -482,7 +482,7 @@ impl Module {
                         0
                     }
                 }
-                Op::Bin(Bin::LShr | Bin::AShr, a, b) => {
+                &Op::Bin(Bin::LShr | Bin::AShr, a, b) => {
                     if let Some(s) = m
                         .eval_const_u64(b, 4)
                         .and_then(|s| u32::try_from(s).ok())
@@ -493,9 +493,9 @@ impl Module {
                         0
                     }
                 }
-                Op::Cast(Cast::Trunc, a) => walk(m, a, depth - 1).min(bits),
-                Op::Cast(Cast::ZExt | Cast::SExt, a) => walk(m, a, depth - 1),
-                Op::Cast(Cast::Bitcast, a) => {
+                &Op::Cast(Cast::Trunc, a) => walk(m, a, depth - 1).min(bits),
+                &Op::Cast(Cast::ZExt | Cast::SExt, a) => walk(m, a, depth - 1),
+                &Op::Cast(Cast::Bitcast, a) => {
                     // Only look through an int <-> float <-> int round-trip.
                     if let V::Inst(j) = a
                         && let Op::Cast(Cast::Bitcast, src) = m.insts[j as usize].op
@@ -505,7 +505,34 @@ impl Module {
                         0
                     }
                 }
-                Op::Select(_, t, f) => walk(m, t, depth - 1).min(walk(m, f, depth - 1)),
+                &Op::Select(_, t, f) => walk(m, t, depth - 1).min(walk(m, f, depth - 1)),
+                // Cross-lane reads copy a value from another lane verbatim,
+                // preserving any alignment guaranteed across every lane.
+                Op::Call(f, args)
+                    if args.len() >= 2
+                        && matches!(
+                            m.funcs[*f as usize].name.as_str(),
+                            "dx.op.waveReadLaneFirst.i32"
+                                | "dx.op.waveReadLaneAt.i32"
+                                | "dx.op.quadReadLaneAt.i32"
+                        ) =>
+                {
+                    walk(m, args[1], depth - 1).min(bits)
+                }
+                // Populated non-loop phis (e.g. `end_guarded` joins) keep the
+                // minimum alignment across all incoming values.
+                Op::Phi(inc) if !inc.is_empty() && inc.len() <= 4 => inc
+                    .iter()
+                    .map(|&(val, _)| {
+                        if val == v {
+                            bits
+                        } else {
+                            walk(m, val, depth - 1)
+                        }
+                    })
+                    .min()
+                    .unwrap_or(0)
+                    .min(bits),
                 _ => 0,
             }
         }
@@ -653,6 +680,54 @@ impl Module {
             }
         }
         PageKey::Direct(lo, hi, masked16)
+    }
+
+    /// Whether an access of `bytes` bytes starting at low 32-bit address `lo`
+    /// can cross a 64 KiB page boundary.
+    pub fn can_cross_64k_page(&self, lo: V, bytes: u32) -> bool {
+        if bytes <= 1 {
+            return false;
+        }
+        let tz = self.known_low_zeros(lo).min(16);
+        if bytes <= (1u32 << tz) {
+            return false;
+        }
+        if let V::Inst(i) = lo
+            && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(32))
+        {
+            match self.insts[i as usize].op {
+                Op::Bin(Bin::Or, a, b) => {
+                    let pair = self
+                        .int_value(b)
+                        .map(|k| (a, k as u32))
+                        .or_else(|| self.int_value(a).map(|k| (b, k as u32)));
+                    if let Some((base, k)) = pair {
+                        let btz = self.known_low_zeros(base).min(16);
+                        let align = 1u32 << btz;
+                        let mask = align - 1;
+                        if (k & !mask) == 0 && k.saturating_add(bytes) <= align {
+                            return false;
+                        }
+                    }
+                }
+                Op::Bin(Bin::Add, a, b) => {
+                    let pair = self
+                        .int_value(b)
+                        .map(|k| (a, k as u32))
+                        .or_else(|| self.int_value(a).map(|k| (b, k as u32)));
+                    if let Some((base, k)) = pair {
+                        let btz = self.known_low_zeros(base).min(16);
+                        let align = 1u32 << btz;
+                        let rem = k & (align - 1);
+                        if rem.saturating_add(bytes) <= align {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     #[cfg(test)]
@@ -843,6 +918,9 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+    pub fn clear_terminator(&mut self, block: usize) {
+        self.blocks[block].term = None;
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

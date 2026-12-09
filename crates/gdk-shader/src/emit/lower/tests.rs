@@ -2491,3 +2491,144 @@ fn wide_loads_batches_dynamic_title_memory_dwordx4_reads() {
         "two dwordx4 loads: 2 wide calls vs 8 scalar calls"
     );
 }
+
+fn lower_memory_mac(body: &[u32], mac: super::Mac) -> Lowered {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let l = lower_mac(
+        &words,
+        vec![constants, root(RootType::Table, 4, 1)],
+        vec![buffer],
+        false,
+        mac,
+    )
+    .expect("lower");
+    assert!(l.memory);
+    l
+}
+
+/// Wave 4A: `coalesce_read_misses` collapses per-read title-memory miss
+/// `if (miss) { atomicBinOp }` diamonds across distinct pages into a single
+/// exit-time flush before `Term::Ret`, cutting branches and blocks while
+/// preserving `memory_writes`.
+#[test]
+fn coalesce_read_misses_collapses_multiple_reads_to_single_exit_atomic() {
+    let mut w = vec![
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        // Three distinct 64 KiB pages: base, base + 0x1_0000, base + 0x2_0000.
+        0x800C_FF00, 0x0001_0000, // s_add_u32 s12, s0, 0x10000
+        0x820D_8001,              // s_addc_u32 s13, s1, 0
+        0x7E08_020C,              // v_mov_b32 v4, s12
+        0x7E0A_020D,              // v_mov_b32 v5, s13
+        0x800E_FF00, 0x0002_0000, // s_add_u32 s14, s0, 0x20000
+        0x820F_8001,              // s_addc_u32 s15, s1, 0
+        0x7E0C_020E,              // v_mov_b32 v6, s14
+        0x7E0E_020F,              // v_mov_b32 v7, s15
+    ];
+    w.extend(global(0x0C, 10, 2, 0x7D, 0));
+    w.extend(global(0x0C, 11, 4, 0x7D, 0));
+    w.extend(global(0x0C, 12, 6, 0x7D, 0));
+    w.push(0xBF8C_0000);
+    for (k, v) in [10u32, 11, 12].into_iter().enumerate() {
+        w.extend([0xE070_0000 | (4 * k as u32), 0x8002_0000 | (v << 8)]);
+    }
+    let plain = lower_memory_mac(&w, super::Mac::default());
+    let coalesced = lower_memory_mac(
+        &w,
+        super::Mac {
+            coalesce_read_misses: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(plain.shape.atomics.len(), 3, "plain: {:?}", plain.shape.atomics);
+    assert_eq!(
+        coalesced.shape.atomics.len(),
+        1,
+        "coalesced: {:?}",
+        coalesced.shape.atomics
+    );
+    assert!(coalesced.memory_writes);
+    assert!(
+        coalesced.shape.branches + 2 <= plain.shape.branches,
+        "expected fewer branches: coalesced={} plain={}",
+        coalesced.shape.branches,
+        plain.shape.branches
+    );
+}
+
+/// Wave 4A: consecutive aligned 4-byte writes to the same 64 KiB page reuse
+/// the single dominating page-table lookup, skip redundant write-mark atomics
+/// for already-marked pages, and omit impossible cross-page tail checks.
+#[test]
+fn aligned_same_page_writes_skip_duplicate_marks_and_cross_page_tail() {
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E06_0207,              // v_mov_b32 v3, s7
+        0x7E00_0202,              // v_mov_b32 v0, s2
+    ];
+    // global_store_dword v[2:3], v0, off offset:0/4/8 (op 0x1C)
+    let store = |off: u32| -> [u32; 2] {
+        [0xDC70_8000 | (off & 0x1FFF), 0x007D_0002]
+    };
+    w.extend(store(0));
+    w.extend(store(4));
+    w.extend(store(8));
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    // 1 null-pair read + 1 page-table walk (2 reads) = 3 (no cross-page tail walks!).
+    assert_eq!(table.len(), 1 + 2, "expected 1 walk (3 table reads), got {table:?}");
+    // Only 1 write-mark atomic for the whole aligned 64 KiB page (not 3 + 3 cross-page tails).
+    assert_eq!(
+        l.shape.atomics.len(),
+        1,
+        "expected 1 write-mark atomic, got {:?}",
+        l.shape.atomics
+    );
+}
+
+/// Wave 4A: `known_low_zeros` propagates alignment through `waveReadLaneFirst`,
+/// allowing consecutive scalar reads off a broadcast aligned pointer to share
+/// one page-table walk.
+#[test]
+fn wave_read_first_lane_preserves_alignment_for_page_cache() {
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E18_0502,              // v_readfirstlane_b32 s12, v2 (VOP1 op=2, vdst=12, src0=v2=0x102)
+        0xBE8D_0301,              // s_mov_b32 s13, s1
+        // s_load_dword s14, s[12:13], 0; s_load_dword s15, s[12:13], 16
+        0xF400_0386, 0xFA00_0000,
+        0xF400_03C6, 0xFA00_0010,
+        0xBF8C_0000,
+        0x7E00_020E,              // v_mov_b32 v0, s14
+        0x7E02_020F,              // v_mov_b32 v1, s15
+        0xE070_0000, 0x8002_0000,
+        0xE070_0004, 0x8002_0100,
+    ];
+    let _ = &mut w;
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    assert_eq!(table.len(), 1 + 2, "expected 1 walk (3 table reads), got {table:?}");
+}

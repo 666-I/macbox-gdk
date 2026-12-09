@@ -1,4 +1,5 @@
-//! Dominating per-page cache for title-memory page-table lookups (`Lower::memory`).
+//! Dominating & guard-scoped per-page cache for title-memory page-table lookups
+//! (`Lower::memory`), plus optional single-exit coalescing of read-miss marks.
 //!
 //! Many GPU shaders (especially SW BVH4 ray-tracing and instance-node traversal)
 //! issue consecutive reads to adjacent fields of the same aligned struct or node
@@ -6,15 +7,18 @@
 //! Without caching, each access repeats the full two-level page-table walk,
 //! `createHandleFromHeap`, and miss-marking branch + `atomicBinOp`.
 //!
-//! Entries are only recorded when `guard_depth == 0` (on the unconditional spine
-//! of an IR block) and reused only in blocks dominated by the recording IR block,
-//! preserving exact SSA dominance, exact read-miss marking, and exact write marking.
+//! Entries recorded at `guard_depth == 0` (the unconditional spine of an IR
+//! block) are reused in any IR block dominated by the recording block. Entries
+//! recorded inside `begin_guarded` (`guard_depth > 0`) live on a per-guard
+//! frame stack and are popped on `end_guarded`, so guarded accesses reuse
+//! lookups within their own guard scope without leaking SSA values past the
+//! join block.
 
 use super::*;
 use crate::emit::bitcode::PageKey;
 
-/// One cached title-memory page lookup recorded on the unconditional spine of
-/// `ir_block` (`guard_depth == 0`).
+/// One cached title-memory page lookup.
+#[derive(Clone, Copy)]
 struct CachedPage {
     ir_block: usize,
     view: V,
@@ -23,22 +27,46 @@ struct CachedPage {
     block: V,
     l1: V,
     miss: V,
-    /// Handles created at `guard_depth == 0`: `[srv, uav, uav_coherent]`, each
+    /// Handles created in a dominating scope: `[srv, uav, uav_coherent]`, each
     /// paired with the IR block that created it so dominance is checked per kind.
     handles: [Option<(usize, V)>; 3],
-    /// Lanes for which a miss mark was already emitted in `ir_block` at
-    /// `guard_depth == 0`: `None` = none yet, `Some(None)` = all active lanes,
-    /// `Some(Some(g))` = lanes where `g` held.
+    /// Lanes for which a miss mark was already emitted in this scope:
+    /// `None` = none yet, `Some(None)` = all active lanes, `Some(Some(g))` =
+    /// lanes where `g` held.
     miss_marked: Option<Option<V>>,
+    /// Lanes for which a write mark (covering both hit and miss bits for this
+    /// page) was already emitted in this scope.
+    write_marked: Option<Option<V>>,
+}
+
+/// Scope frame pushed by `begin_guarded` and popped by `end_guarded`.
+struct GuardFrame {
+    entries: Vec<(PageKey, CachedPage)>,
+    saved_miss: Option<V>,
 }
 
 #[derive(Default)]
 pub(super) struct MemCache {
     /// Immediate dominator per IR block (`usize::MAX` if unreachable).
     ir_idom: Vec<usize>,
-    /// Nesting depth of `begin_guarded` branches around `self.cur`.
-    pub(super) guard_depth: u32,
+    /// Depth-0 spine cache entries indexed by canonical 64 KiB page key.
     entries: Map<PageKey, Vec<CachedPage>>,
+    /// Guard-scoped cache frames around `self.cur`.
+    guard_frames: Vec<GuardFrame>,
+    /// Coalesce per-read miss marks into a single per-thread first-miss-wins
+    /// slot flushed once before `Term::Ret` (`Mac::coalesce_read_misses`).
+    pub(super) coalesce: bool,
+    /// Current SSA value of the thread's first learnable read-miss entry
+    /// (`0` = none yet, `>= 4096` = first uncovered page-table entry).
+    cur_miss: Option<V>,
+    /// Outgoing coalesced read-miss SSA value per IR block.
+    miss_out: Vec<Option<V>>,
+    /// IR-block entry phis for `cur_miss`, populated in `fill_phis`.
+    miss_phis: Vec<(V, usize)>,
+    /// Exit DXIL blocks (`LaneExit::End`) paired with their `cur_miss` value.
+    ret_flushes: Vec<(usize, V)>,
+    /// True once at least one title-memory read recorded a coalesced miss.
+    had_coalesced_read_miss: bool,
 }
 
 impl MemCache {
@@ -84,6 +112,44 @@ impl MemCache {
         }
     }
 
+    /// Enables single-exit coalesced read-miss tracking when requested and the
+    /// CFG entry block has no reachable backedge predecessors.
+    pub(super) fn init_coalesce(
+        &mut self,
+        blocks: &[Block],
+        rpo: &[usize],
+        order: &[usize],
+        enable: bool,
+    ) {
+        let entry_has_pred = order
+            .first()
+            .is_some_and(|&entry| blocks[entry].preds.iter().any(|&q| rpo[q] != usize::MAX));
+        self.coalesce = enable && !order.is_empty() && !entry_has_pred;
+        if self.coalesce {
+            self.miss_out = vec![None; blocks.len()];
+        }
+    }
+
+    pub(super) fn push_guard(&mut self) {
+        self.guard_frames.push(GuardFrame {
+            entries: Vec::new(),
+            saved_miss: self.cur_miss,
+        });
+    }
+
+    /// Pops the innermost guard frame, returning its saved coalesced miss value.
+    pub(super) fn pop_guard(&mut self) -> Option<V> {
+        self.guard_frames
+            .pop()
+            .expect("balanced guard frames")
+            .saved_miss
+    }
+
+    #[inline]
+    pub(super) fn guard_depth(&self) -> usize {
+        self.guard_frames.len()
+    }
+
     /// Whether IR block `a` dominates IR block `b`.
     fn dominates(&self, a: usize, mut b: usize) -> bool {
         if a == b {
@@ -117,6 +183,132 @@ fn handle_slot(write: bool, coherent: bool) -> usize {
 }
 
 impl Lower<'_> {
+    /// Initializes `cur_miss` at the entry of reachable IR block `b`.
+    pub(super) fn mem_cache_enter_block(&mut self, b: usize, preds: &[usize]) {
+        if !self.mem_cache.coalesce {
+            return;
+        }
+        let cur = if preds.is_empty() {
+            self.s.m.i32(0)
+        } else if preds.len() == 1 && self.rpo[preds[0]] < self.rpo[b] {
+            self.mem_cache.miss_out[preds[0]].expect("rpo pred lowered")
+        } else {
+            let phi = self.s.m.phi(self.cur, self.s.t.i32);
+            self.mem_cache.miss_phis.push((phi, b));
+            phi
+        };
+        self.mem_cache.cur_miss = Some(cur);
+    }
+
+    /// Records the outgoing `cur_miss` value for IR block `b`.
+    pub(super) fn mem_cache_leave_block(&mut self, b: usize) {
+        debug_assert_eq!(self.mem_cache.guard_depth(), 0);
+        if self.mem_cache.coalesce {
+            self.mem_cache.miss_out[b] = self.mem_cache.cur_miss;
+        }
+    }
+
+    /// Notes a `LaneExit::End` DXIL block so its coalesced read-miss value can
+    /// be flushed once before `Term::Ret` after all IR blocks are lowered.
+    pub(super) fn mem_cache_note_ret(&mut self, ret_block: usize) {
+        if self.mem_cache.coalesce
+            && let Some(miss) = self.mem_cache.cur_miss
+        {
+            self.mem_cache.ret_flushes.push((ret_block, miss));
+        }
+    }
+
+    /// Reconciles `cur_miss` across a `begin_guarded` / `end_guarded` join when
+    /// a coalesced title-memory read occurred inside the guarded branch.
+    pub(super) fn mem_cache_join_guard(
+        &mut self,
+        head: usize,
+        then: usize,
+        join: usize,
+        saved_miss: Option<V>,
+    ) {
+        if !self.mem_cache.coalesce {
+            return;
+        }
+        let (Some(inside), Some(outside)) = (self.mem_cache.cur_miss, saved_miss) else {
+            return;
+        };
+        if inside != outside {
+            let phi = self.s.m.phi(join, self.s.t.i32);
+            self.s.m.set_phi(phi, vec![(inside, then), (outside, head)]);
+            self.mem_cache.cur_miss = Some(phi);
+        }
+    }
+
+    /// Records a branchless first-miss-wins update to `cur_miss` for a
+    /// title-memory read. Only non-block-0 misses (`entry >= 4096`) carry a
+    /// learnable 64 KiB page address on Metal; skipping block 0 prevents
+    /// speculative null-pointer reads from shadowing a real uncovered wrap.
+    pub(super) fn record_coalesced_read_miss(
+        &mut self,
+        entry: V,
+        miss: V,
+        active: Option<V>,
+    ) {
+        let c = self.cur;
+        let mut m = match active {
+            Some(a) => self.s.m.bin(c, Bin::And, miss, a),
+            None => miss,
+        };
+        let k4096 = self.s.m.i32(4096);
+        let valid = self.s.m.cmp(c, pred::IUGE, entry, k4096);
+        m = self.s.m.bin(c, Bin::And, m, valid);
+        let zero = self.s.m.i32(0);
+        let cur = self.mem_cache.cur_miss.expect("coalesce active");
+        let next = if cur == zero {
+            self.s.m.select(c, m, entry, zero)
+        } else {
+            let empty = self.s.m.cmp(c, pred::EQ, cur, zero);
+            let take = self.s.m.bin(c, Bin::And, m, empty);
+            self.s.m.select(c, take, entry, cur)
+        };
+        self.mem_cache.cur_miss = Some(next);
+        self.mem_cache.had_coalesced_read_miss = true;
+    }
+
+    /// Emits a single exit-time read-miss flush before `Term::Ret` on every
+    /// exit block whose coalesced miss slot can be non-zero.
+    pub(super) fn finish_coalesced_read_misses(&mut self) {
+        if !self.mem_cache.had_coalesced_read_miss {
+            return;
+        }
+        let zero = self.s.m.i32(0);
+        let flushes = std::mem::take(&mut self.mem_cache.ret_flushes);
+        for (ret_blk, miss) in flushes {
+            if miss == zero {
+                continue;
+            }
+            let bitmap = self.s.memory_dirty_handle();
+            self.s.m.clear_terminator(ret_blk);
+            self.cur = ret_blk;
+            let has = self.s.m.cmp(ret_blk, pred::NE, miss, zero);
+            let at = self.begin_guarded(Some(has));
+            self.mark_memory_bit(bitmap, miss);
+            self.end_guarded(at, &[]);
+            self.s.m.terminate(self.cur, Term::Ret);
+        }
+    }
+
+    /// Populates the IR-block entry phis created for `cur_miss`.
+    pub(super) fn fill_miss_phis(&mut self) {
+        let p = self.x.p;
+        for (phi, b) in std::mem::take(&mut self.mem_cache.miss_phis) {
+            let mut incoming = Vec::new();
+            for &q in &p.blocks[b].preds {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let val = self.mem_cache.miss_out[q].expect("miss_out lowered");
+                incoming.push((val, qb));
+            }
+            self.s.m.set_phi(phi, incoming);
+        }
+    }
+
     /// Builds a resource-heap handle for page-table view index `view` with the
     /// SRV/UAV/coherent properties requested.
     pub(super) fn memory_view_handle(&mut self, view: V, write: bool, coherent: bool) -> V {
@@ -134,10 +326,12 @@ impl Lower<'_> {
         handle
     }
 
-    /// Looks up `(hi:lo)` in the dominating page-table cache, returning the
-    /// resolved [`MemoryEntry`] and whether a dominating read/write already
-    /// marked misses for a superset of `active` lanes. On a miss, performs the
-    /// page-table walk and records it when on an unconditional IR-block spine.
+    /// Looks up `(hi:lo)` in the guard-scoped and dominating page-table caches,
+    /// returning the resolved [`MemoryEntry`] and whether a dominating lookup
+    /// already emitted the required mark (write mark for writes, miss mark for
+    /// reads) for a superset of `active` lanes. On a miss, performs the
+    /// page-table walk and records it in the current guard frame (or depth-0
+    /// spine when unguarded).
     pub(super) fn memory_lookup_cached(
         &mut self,
         lo: V,
@@ -147,83 +341,212 @@ impl Lower<'_> {
         coherent: bool,
         active: Option<V>,
     ) -> (MemoryEntry, bool) {
-        let needs_fresh_handle =
-            !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page;
+        let needs_fresh_handle = !write
+            && bytes > 4
+            && self.x.mac.cross_page_reads
+            && !self.pages.one_page
+            && self.s.m.can_cross_64k_page(lo, bytes);
         let slot = handle_slot(write, coherent);
         let cur_ir = self.cur_ir;
-        let on_spine = self.mem_cache.guard_depth == 0 && !self.paired;
+        let mark_covered = |mark: Option<Option<V>>| match mark {
+            Some(None) => true,
+            Some(Some(g)) => active == Some(g),
+            None => false,
+        };
 
         if !self.paired {
             let key = self.s.m.memory_page_key(lo, hi);
-            let hit_idx = self.mem_cache.entries.get(&key).and_then(|list| {
-                list.iter()
-                    .position(|e| self.mem_cache.dominates(e.ir_block, cur_ir))
+            let depth = self.mem_cache.guard_frames.len();
+
+            // 1. Search enclosing guard frames from innermost to outermost.
+            let guard_hit = (0..depth).rev().find_map(|fi| {
+                self.mem_cache.guard_frames[fi]
+                    .entries
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .map(|ei| (fi, ei))
             });
-            if let Some(idx) = hit_idx {
-                let (view, start, entry, block, l1, miss, cached_handle, miss_already_marked) = {
-                    let e = &self.mem_cache.entries[&key][idx];
-                    let h = if needs_fresh_handle {
-                        None
-                    } else {
-                        e.handles[slot]
-                            .filter(|&(hb, _)| self.mem_cache.dominates(hb, cur_ir))
-                            .map(|(_, h)| h)
-                    };
-                    let marked = match e.miss_marked {
-                        Some(None) => true,
-                        Some(Some(g)) => active == Some(g),
-                        None => false,
-                    };
-                    (e.view, e.start, e.entry, e.block, e.l1, e.miss, h, marked)
+            if let Some((fi, ei)) = guard_hit {
+                let mut e = self.mem_cache.guard_frames[fi].entries[ei].1;
+                let cached_handle = if needs_fresh_handle {
+                    None
+                } else {
+                    e.handles[slot].map(|(_, h)| h)
                 };
+                let already_marked = mark_covered(if write { e.write_marked } else { e.miss_marked });
+                let mut updated = false;
                 let handle = match cached_handle {
                     Some(h) => h,
                     None => {
-                        let h = self.memory_view_handle(view, write, coherent);
-                        if on_spine && !needs_fresh_handle {
-                            let list = self.mem_cache.entries.get_mut(&key).unwrap();
-                            if list[idx].handles[slot].is_none() {
-                                list[idx].handles[slot] = Some((cur_ir, h));
-                            }
+                        let h = self.memory_view_handle(e.view, write, coherent);
+                        if !needs_fresh_handle {
+                            e.handles[slot] = Some((cur_ir, h));
+                            updated = true;
                         }
                         h
                     }
                 };
-                let offset = self.s.m.bin(self.cur, Bin::Sub, lo, start);
+                if !already_marked {
+                    if write {
+                        if e.write_marked.is_none() || active.is_none() {
+                            e.write_marked = Some(active);
+                            updated = true;
+                        }
+                    }
+                    if e.miss_marked.is_none() || active.is_none() {
+                        e.miss_marked = Some(active);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    if fi + 1 == depth {
+                        self.mem_cache.guard_frames[fi].entries[ei].1 = e;
+                    } else {
+                        self.mem_cache.guard_frames[depth - 1]
+                            .entries
+                            .push((key, e));
+                    }
+                }
+                let offset = self.s.m.bin(self.cur, Bin::Sub, lo, e.start);
                 return (
                     MemoryEntry {
                         handle,
                         offset,
-                        entry,
-                        block,
-                        l1,
-                        miss,
+                        entry: e.entry,
+                        block: e.block,
+                        l1: e.l1,
+                        miss: e.miss,
                     },
-                    miss_already_marked,
+                    already_marked,
                 );
             }
 
-            let (me, view, start) = self.memory_entry_raw(lo, hi, write, coherent);
-            if on_spine {
-                let mut handles = [None; 3];
-                if !needs_fresh_handle {
-                    handles[slot] = Some((cur_ir, me.handle));
+            // 2. Search dominating depth-0 spine entries (most-recent/deepest first
+            //    so derived entries carrying newly cached handles or write marks win).
+            let hit_idx = self.mem_cache.entries.get(&key).and_then(|list| {
+                list.iter()
+                    .rposition(|e| self.mem_cache.dominates(e.ir_block, cur_ir))
+            });
+            if let Some(idx) = hit_idx {
+                let mut e = self.mem_cache.entries[&key][idx];
+                let cached_handle = if needs_fresh_handle {
+                    None
+                } else {
+                    e.handles[slot]
+                        .filter(|&(hb, _)| self.mem_cache.dominates(hb, cur_ir))
+                        .map(|(_, h)| h)
+                };
+                let already_marked = mark_covered(if write { e.write_marked } else { e.miss_marked });
+                let mut updated = false;
+                let handle = match cached_handle {
+                    Some(h) => h,
+                    None => {
+                        let h = self.memory_view_handle(e.view, write, coherent);
+                        if !needs_fresh_handle {
+                            e.handles[slot] = Some((cur_ir, h));
+                            updated = true;
+                        }
+                        h
+                    }
+                };
+                if !already_marked {
+                    if write && (e.write_marked.is_none() || active.is_none()) {
+                        e.write_marked = Some(active);
+                        updated = true;
+                    }
+                    if e.miss_marked.is_none() || active.is_none() {
+                        e.miss_marked = Some(active);
+                        updated = true;
+                    }
                 }
+                if updated {
+                    if depth == 0 {
+                        // Only mutate the depth-0 entry in place when recorded
+                        // in the same IR block; otherwise record a new entry
+                        // dominated by `cur_ir` so non-dominated blocks never
+                        // see a handle or mark created below them.
+                        if e.ir_block == cur_ir {
+                            let list = self.mem_cache.entries.get_mut(&key).unwrap();
+                            if !needs_fresh_handle && list[idx].handles[slot].is_none() {
+                                list[idx].handles[slot] = Some((cur_ir, handle));
+                            }
+                            if !already_marked {
+                                if write && (list[idx].write_marked.is_none() || active.is_none()) {
+                                    list[idx].write_marked = Some(active);
+                                }
+                                if list[idx].miss_marked.is_none() || active.is_none() {
+                                    list[idx].miss_marked = Some(active);
+                                }
+                            }
+                        } else {
+                            // Keep `handles[slot]` only if it already dominates `cur_ir`
+                            // or was just created in `cur_ir`.
+                            let mut derived = e;
+                            derived.ir_block = cur_ir;
+                            for hs in &mut derived.handles {
+                                if let Some((hb, _)) = *hs
+                                    && !self.mem_cache.dominates(hb, cur_ir)
+                                {
+                                    *hs = None;
+                                }
+                            }
+                            if !needs_fresh_handle {
+                                derived.handles[slot] = Some((cur_ir, handle));
+                            }
+                            self.mem_cache
+                                .entries
+                                .get_mut(&key)
+                                .unwrap()
+                                .push(derived);
+                        }
+                    } else {
+                        self.mem_cache.guard_frames[depth - 1]
+                            .entries
+                            .push((key, e));
+                    }
+                }
+                let offset = self.s.m.bin(self.cur, Bin::Sub, lo, e.start);
+                return (
+                    MemoryEntry {
+                        handle,
+                        offset,
+                        entry: e.entry,
+                        block: e.block,
+                        l1: e.l1,
+                        miss: e.miss,
+                    },
+                    already_marked,
+                );
+            }
+
+            // 3. Cache miss: walk the page table and record in the current scope.
+            let (me, view, start) = self.memory_entry_raw(lo, hi, write, coherent);
+            let mut handles = [None; 3];
+            if !needs_fresh_handle {
+                handles[slot] = Some((cur_ir, me.handle));
+            }
+            let cached = CachedPage {
+                ir_block: cur_ir,
+                view,
+                start,
+                entry: me.entry,
+                block: me.block,
+                l1: me.l1,
+                miss: me.miss,
+                handles,
+                miss_marked: Some(active),
+                write_marked: write.then_some(active),
+            };
+            if depth == 0 {
                 self.mem_cache
                     .entries
                     .entry(key)
                     .or_default()
-                    .push(CachedPage {
-                        ir_block: cur_ir,
-                        view,
-                        start,
-                        entry: me.entry,
-                        block: me.block,
-                        l1: me.l1,
-                        miss: me.miss,
-                        handles,
-                        miss_marked: Some(active),
-                    });
+                    .push(cached);
+            } else {
+                self.mem_cache.guard_frames[depth - 1]
+                    .entries
+                    .push((key, cached));
             }
             return (me, false);
         }
@@ -301,31 +624,38 @@ impl Lower<'_> {
         coherent: bool,
         active: Option<V>,
     ) -> (V, V) {
-        let (e, miss_already_marked) =
+        if write {
+            self.writes_title_memory = true;
+        }
+        let (e, already_marked) =
             self.memory_lookup_cached(lo, hi, bytes, write, coherent, active);
-        if write || !miss_already_marked {
-            let c = self.cur;
-            // Writes always mark (written or missed pages), reads only misses.
-            let marks = match (write, active) {
-                (true, Some(a)) => Some(a),
-                (true, None) => None,
-                (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
-                (false, None) => Some(e.miss),
-            };
-            // A miss marks its page's entry, or with no block its region's
-            // level-1 index (bits 0-4095, block 0's entries, which no copy has).
-            let missed = self.memory_mark_index(e.entry, e.block, e.l1);
-            let first = self.s.m.select(c, e.miss, missed, e.entry);
-            let bitmap = self.s.memory_dirty_handle();
-            if write {
-                self.mark_memory_bit_if_clear(bitmap, first, marks);
+        if write {
+            if !already_marked {
+                let c = self.cur;
+                // Writes always mark (written or missed pages).
+                let missed = self.memory_mark_index(e.entry, e.block, e.l1);
+                let first = self.s.m.select(c, e.miss, missed, e.entry);
+                let bitmap = self.s.memory_dirty_handle();
+                self.mark_memory_bit_if_clear(bitmap, first, active);
+            }
+        } else if !already_marked {
+            if self.mem_cache.coalesce {
+                self.record_coalesced_read_miss(e.entry, e.miss, active);
             } else {
+                let c = self.cur;
+                let marks = match active {
+                    Some(a) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
+                    None => Some(e.miss),
+                };
+                let bitmap = self.s.memory_dirty_handle();
                 let at = self.begin_guarded(marks);
-                self.mark_memory_bit(bitmap, first);
+                let missed = self.memory_mark_index(e.entry, e.block, e.l1);
+                self.mark_memory_bit(bitmap, missed);
                 self.end_guarded(at, &[]);
             }
         }
-        if write && bytes > 1 {
+        let may_cross = bytes > 1 && self.s.m.can_cross_64k_page(lo, bytes);
+        if write && may_cross {
             // A multi-byte write crossing a 64 KiB boundary can enter another
             // 256 MiB region or cross 4 GiB, so look up its last byte in the
             // page table rather than offsetting `e.entry`.
@@ -350,7 +680,7 @@ impl Lower<'_> {
             self.mark_memory_bit(bitmap, second);
             self.end_guarded(at, &[]);
         }
-        if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
+        if !write && bytes > 4 && may_cross && self.x.mac.cross_page_reads && !self.pages.one_page {
             self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
         }
         (e.handle, e.offset)

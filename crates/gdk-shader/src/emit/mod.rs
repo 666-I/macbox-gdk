@@ -1060,6 +1060,13 @@ pub struct Options {
     /// exact with zero threadgroup barriers or shared-memory hand-overs.
     /// The shader cache keys on it.
     pub paired_waves: bool,
+    /// Coalesce title-memory read-miss marks into a single per-thread
+    /// first-miss-wins slot flushed once before shader return, ignoring
+    /// block-0 (`entry < 4096`) misses (`lower::mem_cache`). Removes cold
+    /// `if (miss) { atomicBinOp }` diamonds and their global memory write
+    /// alias barriers from inner loops while preserving dynamic page learning
+    /// for uncovered wrapped arenas. The shader cache keys on it. Mac.
+    pub coalesce_read_misses: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1640,6 +1647,7 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            coalesce_read_misses: options.coalesce_read_misses,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

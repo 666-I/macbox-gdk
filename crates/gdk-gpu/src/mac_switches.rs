@@ -679,6 +679,28 @@ pub(crate) fn cross_page_reads() -> bool {
     })
 }
 
+/// Whether title-memory read-miss marks are coalesced into a single exit-time
+/// first-miss-wins flush (`gdk_shader::emit::Options::coalesce_read_misses`):
+/// on by default on native Metal (`MACBOX_COALESCE_READ_MISSES=0` disables it).
+pub(crate) fn coalesce_read_misses() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("MACBOX_COALESCE_READ_MISSES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !cfg!(test) && metal_default(),
+        };
+        if on {
+            tracing::info!("coalesce_read_misses on: title-memory read-miss marks coalesced to shader exit");
+        }
+        on
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and
