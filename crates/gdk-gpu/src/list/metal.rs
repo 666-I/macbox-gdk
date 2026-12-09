@@ -1420,21 +1420,36 @@ impl Recording {
         let want = self.wave.pending_barrier_scope | self.wave.deferred_barrier_seen;
         let mut emit_scope = want & conflict;
         let mut deferred_res_skip = false;
-        // When a pending barrier names concrete texture handles, defer flushing it
-        // if this dispatch touches none of those handles (lets unrelated texture
+        // When a pending barrier names concrete handles, defer flushing it if
+        // this dispatch touches none of those handles/ranges (lets unrelated
         // compute dispatches overlap concurrently on Apple Silicon).
-        if emit_scope == 2
+        if (emit_scope == 1 || emit_scope == 2)
             && !self.wave.pending_barrier_global
             && !self.wave.pending_barrier_res.is_empty()
-            && !self.wave.scratch.unk_tex_r
-            && !self.wave.scratch.unk_tex_w
         {
-            let touches = self.wave.pending_barrier_res.iter().any(|&(h, _)| {
-                self.wave.scratch.tex_reads.contains(&h) || self.wave.scratch.tex_writes.contains(&h)
-            });
-            if !touches {
-                emit_scope = 0;
-                deferred_res_skip = true;
+            if emit_scope == 2 && !self.wave.scratch.unk_tex_r && !self.wave.scratch.unk_tex_w {
+                let touches = self.wave.pending_barrier_res.iter().any(|&(h, _)| {
+                    self.wave.scratch.tex_reads.contains(&h) || self.wave.scratch.tex_writes.contains(&h)
+                });
+                if !touches {
+                    emit_scope = 0;
+                    deferred_res_skip = true;
+                }
+            } else if emit_scope == 1
+                && !self.wave.scratch.unk_buf_r
+                && !self.wave.scratch.unk_buf_w
+                && self.wave.pending_barrier_res.iter().all(|&(_, r)| r.is_some())
+            {
+                let touches = self.wave.pending_barrier_res.iter().any(|&(_, range)| {
+                    let (va, len) = range.unwrap();
+                    let end = va.saturating_add(len);
+                    self.wave.scratch.buf_reads.iter().any(|&(s, e)| va < e && s < end)
+                        || self.wave.scratch.buf_writes.iter().any(|&(s, e)| va < e && s < end)
+                });
+                if !touches {
+                    emit_scope = 0;
+                    deferred_res_skip = true;
+                }
             }
         }
         if emit_scope != 0 {
