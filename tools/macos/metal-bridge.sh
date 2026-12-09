@@ -2516,10 +2516,16 @@ static NTSTATUS present(void *p)
             atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
         }
         int inflight = atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire);
+        // Steady-state 2x FG commits 2 drawables per frame (interp + paced real), so
+        // `inflight == 2` is normal while the previous frame executes on GPU. Allow
+        // `inflight == 2` up to 115 ms (~8.7 base FPS) so heavy 85-105 ms scenes keep
+        // continuous 2x FG without 1-on/1-off oscillation, while still backing off above
+        // 115 ms before `[layer nextDrawable]` blocks the single submit thread long enough
+        // to starve the GPU (`gpu_gap`) and trigger AGX downclocking.
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                       && (inflight <= 1 || (inflight == 2 && ema_us < 85000)));
+                       && (inflight <= 1 || (inflight == 2 && ema_us < 115000)));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
