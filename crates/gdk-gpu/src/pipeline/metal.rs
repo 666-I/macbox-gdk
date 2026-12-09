@@ -164,7 +164,7 @@ impl ComputeAccess {
             out.read_mask |= 1;
             out.unbounded_buf_read = true;
         }
-        if t.host.memory_writes || t.host.view_marks {
+        if t.host.writes_title_memory || t.host.view_marks {
             out.read_mask |= 1;
             out.uav_write_mask |= 1;
             out.unbounded_buf_read = true;

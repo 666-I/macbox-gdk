@@ -1493,7 +1493,7 @@ impl Recording {
             self.wave.pending_barrier_scope = 0;
             self.wave.pending_barrier_flags = 0;
         }
-        if was_active && conflict == 0 {
+        if was_active && (conflict == 0 || emit_scope != 0) {
             hflags |= crate::metal::Stream::DISPATCH_NO_IMP_BARRIER_BIT;
         }
         let acc = std::mem::take(&mut self.wave.scratch);

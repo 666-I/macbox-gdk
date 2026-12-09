@@ -797,14 +797,18 @@ impl Module {
                     let is_imm = args
                         .get(1)
                         .is_some_and(|h| self.immutable_handles.contains(h));
+                    let op_name = self.funcs[*f as usize].name.strip_prefix("dx.op.");
                     let is_ro_buf = self.read_only_buffers
-                        && self.funcs[*f as usize]
-                            .name
-                            .strip_prefix("dx.op.")
-                            .is_some_and(|n| {
-                                n.starts_with("rawBufferLoad") || n.starts_with("bufferLoad")
-                            });
-                    if is_imm || is_ro_buf {
+                        && op_name.is_some_and(|n| {
+                            n.starts_with("rawBufferLoad") || n.starts_with("bufferLoad")
+                        });
+                    let is_ro_tex = self.read_only_textures
+                        && op_name.is_some_and(|n| {
+                            n.starts_with("textureLoad")
+                                || n.starts_with("sampleLevel")
+                                || n.starts_with("sampleGrad")
+                        });
+                    if is_imm || is_ro_buf || is_ro_tex {
                         Effect::Pure
                     } else {
                         e

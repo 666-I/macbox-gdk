@@ -394,15 +394,21 @@ impl Lower<'_> {
                 };
                 let (h, byte) =
                     self.raw_view(site, src, byte, 4 * count, (11, 0), false, false, guard)?;
-                for k in 0..count {
-                    let four = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, byte, four);
-                    let (mask, al) = (self.s.m.i8(1), self.s.m.i32(4));
-                    let u = self.s.m.undef(self.s.t.i32);
-                    let r = self.raw_buffer_load(c, &[h, a, u, mask, al]);
-                    let x = self.s.m.extract(c, r, 0);
-                    let x = self.as_int(x);
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                if count > 1 && self.x.mac.wide_loads {
+                    for (k, x) in self.wide_dwords(h, byte, count).into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                } else {
+                    for k in 0..count {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        let (mask, al) = (self.s.m.i8(1), self.s.m.i32(4));
+                        let u = self.s.m.undef(self.s.t.i32);
+                        let r = self.raw_buffer_load(c, &[h, a, u, mask, al]);
+                        let x = self.s.m.extract(c, r, 0);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
                 }
                 return Ok(());
             }

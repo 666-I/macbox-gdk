@@ -68,6 +68,7 @@ fn host_shader(stage: &'static str, hw_stage: gdk_shader::HwStage, bytes: &[u8])
             root_srv_bytes: Vec::new(),
             memory: false,
             memory_writes: false,
+            writes_title_memory: false,
             view_addresses: false,
             heap: false,
             heap_writes: false,

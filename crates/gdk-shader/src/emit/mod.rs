@@ -659,6 +659,9 @@ pub struct HostShader {
     /// Whether the host binds the page bitmap `u0` in [`MEMORY_SPACE`]
     /// (pages written and pages missed): whenever [`HostShader::memory`].
     pub memory_writes: bool,
+    /// True when the shader actually writes to title memory (not merely
+    /// recording read-miss bits in the host `u0` bitmap).
+    pub writes_title_memory: bool,
     /// Whether it reads buffer views' title addresses or texture views'
     /// sizes from their descriptors: the host binds the view addresses `t1`
     /// in [`MEMORY_SPACE`] (module notes, "View addresses").
@@ -1690,6 +1693,7 @@ fn emit_form_with(
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
@@ -2346,6 +2350,7 @@ mod tests {
             root_srv_bytes: Vec::new(),
             memory: false,
             memory_writes: false,
+            writes_title_memory: false,
             view_addresses: false,
             heap: false,
             heap_writes: false,
@@ -2367,6 +2372,7 @@ mod tests {
                 root_srv_bytes: Vec::new(),
                 memory: false,
                 memory_writes: false,
+            writes_title_memory: false,
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,

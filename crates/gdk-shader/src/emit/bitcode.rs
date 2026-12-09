@@ -254,6 +254,10 @@ pub(crate) struct Module {
     /// True when the shader performs no UAV/memory buffer stores, so every
     /// `rawBufferLoad` / `bufferLoad` is invariant across the dominator tree.
     pub read_only_buffers: bool,
+    /// True when the shader performs no texture UAV stores/atomics, so every
+    /// `textureLoad` / `sampleLevel` / `sampleGrad` is invariant across the
+    /// dominator tree.
+    pub read_only_textures: bool,
     /// Loads whose first four fields may lie on the next page of title
     /// memory: per field, the condition under which it does and the load
     /// (of that one dword, through that page's view) whose first field is

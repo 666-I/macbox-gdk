@@ -2103,11 +2103,42 @@ impl Tracked {
         if self.changed.3 && crate::nmt_pages::copies() {
             self.keep_zero_copy_open(&mut whole);
         }
+        let hot_k = hot_open();
+        if self.changed.5 == crate::nmt_pages::Kind::Heap
+            && hot_k.is_some()
+            && !self.changed.6.load(Ordering::Acquire)
+        {
+            let frame = crate::frame::current();
+            if frame > 0 {
+                let mut streaks = self.changed.4.lock().unwrap_or_else(|e| e.into_inner());
+                if streaks.len() > 64 {
+                    streaks.retain(|_, (last, _)| *last == frame);
+                }
+                whole.retain(|&p| {
+                    if !faulted_this_frame(p, frame) {
+                        streaks.remove(&p);
+                        return true;
+                    }
+                    let entry = streaks.entry(p).or_insert((frame, 0));
+                    if entry.0 != frame {
+                        *entry = (frame, 1);
+                        true
+                    } else {
+                        entry.1 = entry.1.saturating_add(1);
+                        // Page faulted again within the same frame: active
+                        // descriptor-heap ring tail. Leave unguarded until the
+                        // next frame so subsequent syncs in this frame avoid
+                        // repeat write-faults, mprotect churn, and GUARDS lock
+                        // contention.
+                        entry.1 < 2
+                    }
+                });
+            }
+        }
         // From staged-copy (`MACBOX_NMT_COPIES=locks`): taken with the guard
         // lock shared if nothing is to be guarded (all pages already guarded
         // or hot-open), else what Windows says of the pages to guard, asked
         // before the lock is taken for writing.
-        let hot_k = hot_open();
         let asked = if crate::nmt_copies::locks() {
             match self.take_guarded(&whole, hot_k.is_some()) {
                 Ok(()) => return split_runs(&pages, from, to, &[]),

@@ -1107,6 +1107,7 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         root_srv_bytes,
         memory,
         memory_writes,
+        writes_title_memory,
         view_addresses,
         heap,
         heap_writes,
@@ -1169,7 +1170,8 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5
-            | u32::from(*heap_domains & 0xf) << 6,
+            | u32::from(*heap_domains & 0xf) << 6
+            | u32::from(*writes_title_memory) << 10,
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
@@ -1292,6 +1294,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         root_srv_bytes,
         memory: memory & 1 != 0,
         memory_writes: memory & 2 != 0,
+        writes_title_memory: memory & 1024 != 0,
         view_addresses: memory & 4 != 0,
         heap,
         heap_writes: memory & 16 != 0,
@@ -1609,6 +1612,7 @@ mod tests {
             root_srv_bytes: vec![(1, 48), (5, 16384)],
             memory: true,
             memory_writes: true,
+            writes_title_memory: true,
             view_addresses: true,
             heap: true,
             heap_writes: true,

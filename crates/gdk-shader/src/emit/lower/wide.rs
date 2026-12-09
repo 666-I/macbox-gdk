@@ -41,7 +41,11 @@ impl Lower<'_> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let start = base.map(|b| b.wrapping_add(4 * first));
-            if start.is_some_and(|s| u64::from(s) + u64::from(4 * n) <= 1 << 32) {
+            let safe = match start {
+                Some(s) => u64::from(s) + u64::from(4 * n) <= 1 << 32,
+                None => true,
+            };
+            if safe {
                 let a = match first {
                     0 => addr,
                     _ => {

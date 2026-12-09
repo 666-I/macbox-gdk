@@ -185,6 +185,7 @@ fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,

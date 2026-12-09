@@ -104,6 +104,9 @@ pub(crate) struct Lowered {
     pub memory: bool,
     /// Writes there (the written-pages bitmap).
     pub memory_writes: bool,
+    /// True when the shader actually writes to title memory (not merely
+    /// recording read-miss bits in the host `u0` bitmap).
+    pub writes_title_memory: bool,
     /// Reads buffer views' addresses or texture views' sizes from
     /// descriptors (the view addresses).
     pub view_addresses: bool,
@@ -520,8 +523,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// The program writes buffer/texture UAVs.
+    writes_buf_uavs: bool,
+    writes_tex_uavs: bool,
     uav_barriers: Set<(usize, usize)>,
     /// True when any `memory(..., write=true, ...)` writes to title memory.
     writes_title_memory: bool,
@@ -946,12 +950,15 @@ impl<'a> Lower<'a> {
             }
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let mut writes_uavs = insts().any(|i| {
-            matches!(
-                i.fields,
-                Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
-            ) && (i.name().contains("store") || i.name().contains("atomic"))
+        let writes_buf_uavs = insts().any(|i| {
+            matches!(i.fields, Fields::Buffer { .. } | Fields::Flat { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let writes_tex_uavs = insts().any(|i| {
+            matches!(i.fields, Fields::Image { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
+        });
+        let mut writes_uavs = writes_buf_uavs || writes_tex_uavs;
         let device_sync = {
             let has_glc_mem = insts().any(|i| {
                 let n = i.name();
@@ -1230,7 +1237,8 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            writes_buf_uavs,
+            writes_tex_uavs,
             uav_barriers: barriers::uav_fence_sites(p, writes_uavs, device_sync),
             writes_title_memory: false,
             device_sync,
@@ -2119,9 +2127,14 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        let heap_writes_buf =
+            (self.heap_domains & 4) != 0 || (self.heap[1] && self.heap_domains == 0);
+        let heap_writes_tex =
+            (self.heap_domains & 8) != 0 || (self.heap[1] && self.heap_domains == 0);
         self.s.m.read_only_buffers =
-            !self.writes_uavs && !self.writes_title_memory && self.s.memory_dirty.is_none() && !self.heap[1];
-        if !self.device_sync && !self.writes_title_memory && self.s.memory_dirty.is_none() && self.uav_barriers.is_empty() {
+            !self.writes_buf_uavs && !self.writes_title_memory && !heap_writes_buf;
+        self.s.m.read_only_textures = !self.writes_tex_uavs && !heap_writes_tex;
+        if !self.device_sync && !self.writes_title_memory && self.uav_barriers.is_empty() {
             for &(_, h) in &self.s.root_srvs {
                 if !self.s.m.immutable_handles.contains(&h) {
                     self.s.m.immutable_handles.push(h);
@@ -2136,6 +2149,7 @@ impl<'a> Lower<'a> {
             root_srv_bytes,
             memory,
             memory_writes,
+            writes_title_memory: self.writes_title_memory,
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
