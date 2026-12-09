@@ -523,6 +523,7 @@ struct stream_stats {
     u64 barriers_c, barriers_c_imp, barriers_c_narrow, barriers_c_res, barriers_c_skip, barriers_r, sync_depth, clear_uav, res_commits;
     u64 res_commit_ns;
     u64 enc_cpu_ns;
+    u64 enc_pre_ticks, enc_pass_ticks, enc_comp_ticks, enc_bar_ticks, enc_draw_ticks, enc_args_ticks, enc_other_ticks;
     u64 last_report_ns;
     u64 hud_samples, hud_dips10, hud_dips5;
     double hud_fps_sum, hud_min_fps;
@@ -604,9 +605,12 @@ enum {
     GPROF_CB_WALL_NS  = 10,
     GPROF_MFX_WALL_NS = 11,
     GPROF_BUCKETS     = 12,
-    GPROF_MAX_SAMPLES = 4096,
-    GPROF_MAX_RECS    = 1024,
+    GPROF_MAX_SAMPLES = 8192,
+    GPROF_MAX_RECS    = 4096,
     GPROF_SLOTS       = 32,
+    GPROF_CMETA_MAX   = 16384,
+    GPROF_CHOT_MAX    = 1024,
+    GPROF_RHOT_MAX    = 64,
 };
 
 struct gprof_rec {
@@ -614,19 +618,21 @@ struct gprof_rec {
     uint16_t flags;  // compute: 1=title 2=clamp 4=aux; render: 1=depth_only; blit: 1=sdepth 2=other
     uint16_t s0, s1, s2, s3;
     uint16_t rw, rh;
+    uint32_t disps;  // compute: total dispatches / indirect records in this encoder
     u64 cpipe;       // 0=none, ~0ull=multi-pipeline, else single pipeline handle
 };
 
 struct gprof_cmeta { u64 handle, hash; uint32_t dxil_len; uint16_t tx, ty, tz; };
-struct gprof_chot  { u64 cpipe, ticks, encs; };
+struct gprof_chot  { u64 cpipe, ticks, encs, disps; };
 struct gprof_rhot  { uint16_t w, h, depth_only; u64 ticks, encs; };
 static os_unfair_lock gprof_hot_lock = OS_UNFAIR_LOCK_INIT;
-static struct gprof_cmeta gprof_cmeta_tab[4096];
+static struct gprof_cmeta gprof_cmeta_tab[GPROF_CMETA_MAX];
 static u64 gprof_cmeta_n;
-static struct gprof_chot gprof_chot_tab[512];
+static struct gprof_chot gprof_chot_tab[GPROF_CHOT_MAX];
 static u64 gprof_chot_n;
-static struct gprof_rhot gprof_rhot_tab[64];
+static struct gprof_rhot gprof_rhot_tab[GPROF_RHOT_MAX];
 static u64 gprof_rhot_n;
+static _Atomic u64 gprof_dropped;
 
 static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u64 ty, u64 tz)
 {
@@ -634,7 +640,7 @@ static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u
     for (u64 i = 0; i < len && i < 4096; i++) { h ^= dxil[i]; h *= 1099511628211ull; }
     h ^= len * 1099511628211ull;
     os_unfair_lock_lock(&gprof_hot_lock);
-    if (gprof_cmeta_n < 4096) {
+    if (gprof_cmeta_n < GPROF_CMETA_MAX) {
         gprof_cmeta_tab[gprof_cmeta_n++] = (struct gprof_cmeta){
             .handle = handle, .hash = h, .dxil_len = (uint32_t)len,
             .tx = (uint16_t)tx, .ty = (uint16_t)ty, .tz = (uint16_t)tz,
@@ -647,6 +653,7 @@ static _Atomic u64 gprof_accum[GPROF_BUCKETS];
 static id<MTLCounterSet> gprof_ts_set;
 static int gprof_ts_checked;
 static __strong id<MTLCounterSampleBuffer> gprof_ring_sb[GPROF_SLOTS];
+static u64 gprof_ring_cap[GPROF_SLOTS];
 static _Atomic int gprof_ring_busy[GPROF_SLOTS];
 static u64 gprof_cal_wall_ns;
 static MTLTimestamp gprof_cal_gpu;
@@ -660,9 +667,10 @@ static int stats_enabled(void)
     return metal_stats;
 }
 
-static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
+static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot, u64 *out_cap)
 {
     *out_slot = -1;
+    if (out_cap) *out_cap = 0;
     if (!device) return nil;
     if (!gprof_ts_checked) {
         gprof_ts_checked = 1;
@@ -686,18 +694,27 @@ static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot)
         int expected = 0;
         if (atomic_compare_exchange_strong(&gprof_ring_busy[i], &expected, 1)) {
             if (!gprof_ring_sb[i]) {
+                u64 cap = GPROF_MAX_SAMPLES;
                 MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
                 d.counterSet = gprof_ts_set;
-                d.sampleCount = GPROF_MAX_SAMPLES;
+                d.sampleCount = cap;
                 d.storageMode = MTLStorageModeShared;
                 NSError *err = nil;
                 gprof_ring_sb[i] = [device newCounterSampleBufferWithDescriptor:d error:&err];
+                if (!gprof_ring_sb[i] && cap > 4096) {
+                    cap = 4096;
+                    d.sampleCount = cap;
+                    err = nil;
+                    gprof_ring_sb[i] = [device newCounterSampleBufferWithDescriptor:d error:&err];
+                }
                 if (!gprof_ring_sb[i]) {
                     atomic_store(&gprof_ring_busy[i], 0);
                     return nil;
                 }
+                gprof_ring_cap[i] = cap;
             }
             *out_slot = i;
+            if (out_cap) *out_cap = gprof_ring_cap[i];
             return gprof_ring_sb[i];
         }
     }
@@ -785,12 +802,25 @@ static void stats_maybe_report_locked(void)
                 n[1][0], b[1][0] * m, n[1][1], b[1][1] * m, n[1][2], b[1][2] * m, n[1][3], b[1][3] * m,
                 hu[0] * m, hs[0] * m, hu[1] * m, hs[1] * m, hu[2] * m, hs[2] * m);
     }
+    if (st >= 2) {
+        static mach_timebase_info_data_t tb;
+        if (!tb.denom) mach_timebase_info(&tb);
+        double tk_ms = ((double)tb.numer / (double)tb.denom) * 1e-6 / f;
+        fprintf(stderr,
+                "macbox_metal: enc_cpu_split/frame (n=%llu): total=%.2fms pre=%.2fms pass=%.2fms comp=%.2fms bar=%.2fms draw=%.2fms args=%.2fms other=%.2fms\n",
+                gstats.frames, (gstats.enc_cpu_ns * 1e-6) / f,
+                gstats.enc_pre_ticks * tk_ms, gstats.enc_pass_ticks * tk_ms,
+                gstats.enc_comp_ticks * tk_ms, gstats.enc_bar_ticks * tk_ms,
+                gstats.enc_draw_ticks * tk_ms, gstats.enc_args_ticks * tk_ms,
+                gstats.enc_other_ticks * tk_ms);
+    }
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
         u64 w1 = now_ns();
         u64 raw[GPROF_BUCKETS];
         for (int b = 0; b < GPROF_BUCKETS; b++) raw[b] = atomic_exchange(&gprof_accum[b], 0);
+        u64 dropped = atomic_exchange(&gprof_dropped, 0);
         if (w1 > gprof_cal_wall_ns && g1 > gprof_cal_gpu) {
             double to_ms = ((double)(w1 - gprof_cal_wall_ns) / (double)(g1 - gprof_cal_gpu)) * 1e-6 / f;
             double cb_ms = (double)raw[GPROF_CB_WALL_NS] * 1e-6 / f;
@@ -808,38 +838,42 @@ static void stats_maybe_report_locked(void)
             double enc_sum = ct + cc + cm + ca + rd + rc + bs + bo;
             fprintf(stderr,
                     "macbox_metal: gpu_ms/frame (n=%llu): cb=%.2f mfx=%.2f | comp(title=%.2f clamp=%.2f mix=%.2f aux=%.2f) "
-                    "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f\n",
-                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum);
-            struct gprof_chot csnap[512];
-            struct gprof_rhot rsnap[64];
+                    "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f%s\n",
+                    gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum,
+                    dropped ? " [SAMPLES_CAPPED]" : "");
+            static struct gprof_chot csnap[GPROF_CHOT_MAX];
+            static struct gprof_rhot rsnap[GPROF_RHOT_MAX];
             u64 cn = 0, rn = 0;
             os_unfair_lock_lock(&gprof_hot_lock);
             cn = gprof_chot_n;
-            if (cn > 512) cn = 512;
+            if (cn > GPROF_CHOT_MAX) cn = GPROF_CHOT_MAX;
             memcpy(csnap, gprof_chot_tab, cn * sizeof(csnap[0]));
             gprof_chot_n = 0;
             rn = gprof_rhot_n;
-            if (rn > 64) rn = 64;
+            if (rn > GPROF_RHOT_MAX) rn = GPROF_RHOT_MAX;
             memcpy(rsnap, gprof_rhot_tab, rn * sizeof(rsnap[0]));
             gprof_rhot_n = 0;
             os_unfair_lock_unlock(&gprof_hot_lock);
-            u64 top_c = (st >= 3) ? 12 : 6;
-            // Selection-sort top compute & top 5 render buckets.
+            u64 top_c = (st >= 3) ? 24 : 6;
+            u64 top_r = (st >= 3) ? 8 : 5;
+            double c_total_ms = 0.0;
+            for (u64 i = 0; i < cn; i++) c_total_ms += csnap[i].ticks * to_ms;
+            // Selection-sort top compute & top render buckets.
             for (u64 i = 0; i < cn && i < top_c; i++) {
                 u64 best = i;
                 for (u64 j = i + 1; j < cn; j++) if (csnap[j].ticks > csnap[best].ticks) best = j;
                 if (best != i) { struct gprof_chot tmp = csnap[i]; csnap[i] = csnap[best]; csnap[best] = tmp; }
             }
-            for (u64 i = 0; i < rn && i < 5; i++) {
+            for (u64 i = 0; i < rn && i < top_r; i++) {
                 u64 best = i;
                 for (u64 j = i + 1; j < rn; j++) if (rsnap[j].ticks > rsnap[best].ticks) best = j;
                 if (best != i) { struct gprof_rhot tmp = rsnap[i]; rsnap[i] = rsnap[best]; rsnap[best] = tmp; }
             }
-            fprintf(stderr, "macbox_metal: gpu_hot/frame: comp=[");
+            fprintf(stderr, "macbox_metal: gpu_hot/frame (uniq_c=%llu sum_c=%.2fms drop=%llu): comp=[", cn, c_total_ms, dropped);
             for (u64 i = 0; i < cn && i < top_c; i++) {
                 if (i) fprintf(stderr, " ");
                 if (csnap[i].cpipe == ~0ull) {
-                    fprintf(stderr, "multi:%.2fms(%.1f)", csnap[i].ticks * to_ms, csnap[i].encs / f);
+                    fprintf(stderr, "multi:%.2fms(%.1fe/%.1fd)", csnap[i].ticks * to_ms, csnap[i].encs / f, csnap[i].disps / f);
                 } else {
                     u64 h = 0; uint32_t dl = 0; uint16_t tx = 0, ty = 0, tz = 0;
                     os_unfair_lock_lock(&gprof_hot_lock);
@@ -851,12 +885,12 @@ static void stats_maybe_report_locked(void)
                         }
                     }
                     os_unfair_lock_unlock(&gprof_hot_lock);
-                    fprintf(stderr, "%08llx(%ux%ux%u,%uB):%.2fms(%.1f)",
-                            h & 0xffffffffull, tx, ty, tz, dl, csnap[i].ticks * to_ms, csnap[i].encs / f);
+                    fprintf(stderr, "%08llx(%ux%ux%u,%uB):%.2fms(%.1fe/%.1fd)",
+                            h & 0xffffffffull, tx, ty, tz, dl, csnap[i].ticks * to_ms, csnap[i].encs / f, csnap[i].disps / f);
                 }
             }
             fprintf(stderr, "] rend=[");
-            for (u64 i = 0; i < rn && i < 5; i++) {
+            for (u64 i = 0; i < rn && i < top_r; i++) {
                 if (i) fprintf(stderr, " ");
                 fprintf(stderr, "%ux%u%c:%.2fms(%.1f)",
                         rsnap[i].w, rsnap[i].h, rsnap[i].depth_only ? 'd' : 'c',
@@ -4804,23 +4838,34 @@ static NTSTATUS submit(void *p)
         // Command buffers split across separate submissions always serialize at entry.
         if (rfence_armed) render_barrier_pending = 1;
         int gprof_slot = -1;
-        id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot) : nil;
+        u64 gprof_sb_cap = 0;
+        id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
         if (gprof_sb) {
             MTLTimestamp _c = 0;
             [device sampleTimestamps:&_c gpuTimestamp:&gprof_min_ts];
         }
-        struct gprof_rec gprof_recs[GPROF_MAX_RECS];
+        struct gprof_rec *gprof_recs = gprof_sb ? malloc(GPROF_MAX_RECS * sizeof(struct gprof_rec)) : NULL;
+        if (gprof_sb && !gprof_recs) {
+            if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
+            gprof_slot = -1;
+            gprof_sb = nil;
+        }
         u64 gprof_rc = 0, gprof_nsamp = 0;
         int gprof_cur = -1;
         static Class c_imp_cls = Nil;
-        static SEL sel_c_pipe, sel_c_boff, sel_c_disp, sel_c_idisp;
+        static SEL sel_c_pipe, sel_c_buf, sel_c_boff, sel_c_bytes, sel_c_disp, sel_c_idisp, sel_c_bar, sel_c_rbar;
         static void (*fn_c_pipe)(id, SEL, id<MTLComputePipelineState>) = NULL;
+        static void (*fn_c_buf)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger) = NULL;
         static void (*fn_c_boff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_c_bytes)(id, SEL, const void *, NSUInteger, NSUInteger) = NULL;
         static void (*fn_c_disp)(id, SEL, MTLSize, MTLSize) = NULL;
         static void (*fn_c_idisp)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize) = NULL;
+        static void (*fn_c_bar)(id, SEL, MTLBarrierScope) = NULL;
+        static void (*fn_c_rbar)(id, SEL, const __unsafe_unretained id<MTLResource> *, NSUInteger) = NULL;
         static Class r_imp_cls = Nil;
         static SEL sel_r_pipe, sel_r_dstate, sel_r_vboff, sel_r_fboff, sel_r_mboff, sel_r_oboff;
+        static SEL sel_r_vbuf, sel_r_fbuf, sel_r_mbuf, sel_r_obuf, sel_r_vbufs, sel_r_bar, sel_r_rbar;
         static SEL sel_r_draw, sel_r_idraw, sel_r_mesh, sel_r_ind_draw, sel_r_ind_idraw, sel_r_ind_mesh;
         static void (*fn_r_pipe)(id, SEL, id<MTLRenderPipelineState>) = NULL;
         static void (*fn_r_dstate)(id, SEL, id<MTLDepthStencilState>) = NULL;
@@ -4828,6 +4873,13 @@ static NTSTATUS submit(void *p)
         static void (*fn_r_fboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
         static void (*fn_r_mboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
         static void (*fn_r_oboff)(id, SEL, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_vbuf)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_fbuf)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_mbuf)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_obuf)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_vbufs)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger) = NULL;
+        static void (*fn_r_bar)(id, SEL, MTLBarrierScope, MTLRenderStages, MTLRenderStages) = NULL;
+        static void (*fn_r_rbar)(id, SEL, const __unsafe_unretained id<MTLResource> *, NSUInteger, MTLRenderStages, MTLRenderStages) = NULL;
         static void (*fn_r_draw)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger) = NULL;
         static void (*fn_r_idraw)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger) = NULL;
         static void (*fn_r_mesh)(id, SEL, MTLSize, MTLSize, MTLSize) = NULL;
@@ -4836,15 +4888,26 @@ static NTSTATUS submit(void *p)
         static void (*fn_r_ind_mesh)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) = NULL;
         if (!sel_c_pipe) {
             sel_c_pipe = @selector(setComputePipelineState:);
+            sel_c_buf = @selector(setBuffer:offset:atIndex:);
             sel_c_boff = @selector(setBufferOffset:atIndex:);
+            sel_c_bytes = @selector(setBytes:length:atIndex:);
             sel_c_disp = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
             sel_c_idisp = @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:);
+            sel_c_bar = @selector(memoryBarrierWithScope:);
+            sel_c_rbar = @selector(memoryBarrierWithResources:count:);
             sel_r_pipe = @selector(setRenderPipelineState:);
             sel_r_dstate = @selector(setDepthStencilState:);
             sel_r_vboff = @selector(setVertexBufferOffset:atIndex:);
             sel_r_fboff = @selector(setFragmentBufferOffset:atIndex:);
             sel_r_mboff = @selector(setMeshBufferOffset:atIndex:);
             sel_r_oboff = @selector(setObjectBufferOffset:atIndex:);
+            sel_r_vbuf = @selector(setVertexBuffer:offset:atIndex:);
+            sel_r_fbuf = @selector(setFragmentBuffer:offset:atIndex:);
+            sel_r_mbuf = @selector(setMeshBuffer:offset:atIndex:);
+            sel_r_obuf = @selector(setObjectBuffer:offset:atIndex:);
+            sel_r_vbufs = @selector(setVertexBuffer:offset:attributeStride:atIndex:);
+            sel_r_bar = @selector(memoryBarrierWithScope:afterStages:beforeStages:);
+            sel_r_rbar = @selector(memoryBarrierWithResources:count:afterStages:beforeStages:);
             sel_r_draw = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
             sel_r_idraw = @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:);
             sel_r_mesh = @selector(drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
@@ -4853,18 +4916,26 @@ static NTSTATUS submit(void *p)
             sel_r_ind_mesh = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
         }
 #define GPROF_TAG(bit) do { if (gprof_cur >= 0) gprof_recs[gprof_cur].flags |= (uint16_t)(bit); } while (0)
+#define GPROF_DISP(n) do { if (gprof_cur >= 0) gprof_recs[gprof_cur].disps += (uint32_t)(n); } while (0)
 #define GPROF_CPIPE(h) do { if (gprof_cur >= 0 && (h)) { \
             u64 _cp = gprof_recs[gprof_cur].cpipe; \
             if (_cp == 0) gprof_recs[gprof_cur].cpipe = (h); \
             else if (_cp != (h)) gprof_recs[gprof_cur].cpipe = ~0ull; \
         } } while (0)
+#define GPROF_SPLIT_COMPUTE(pipe) do { \
+            if (__builtin_expect(st_on >= 3, 0) && compute && gprof_cur >= 0 \
+                && ((gprof_recs[gprof_cur].cpipe && gprof_recs[gprof_cur].cpipe != (pipe)) \
+                    || (gprof_recs[gprof_cur].flags & 6) != 0)) { \
+                END_COMPUTE \
+            } \
+        } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
-            if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
+            if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb; \
@@ -4872,9 +4943,10 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(gprof_nsamp + 1); \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
                 gprof_cur = (int)gprof_rc; \
-                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
+                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 0, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0, .disps = 0, .cpipe = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
+                if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1); \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
@@ -4882,21 +4954,26 @@ static NTSTATUS submit(void *p)
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
                 fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)compute methodForSelector:sel_c_pipe]; \
+                fn_c_buf = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger))[(id)compute methodForSelector:sel_c_buf]; \
                 fn_c_boff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)compute methodForSelector:sel_c_boff]; \
+                fn_c_bytes = (void (*)(id, SEL, const void *, NSUInteger, NSUInteger))[(id)compute methodForSelector:sel_c_bytes]; \
                 fn_c_disp = (void (*)(id, SEL, MTLSize, MTLSize))[(id)compute methodForSelector:sel_c_disp]; \
                 fn_c_idisp = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))[(id)compute methodForSelector:sel_c_idisp]; \
+                fn_c_bar = (void (*)(id, SEL, MTLBarrierScope))[(id)compute methodForSelector:sel_c_bar]; \
+                fn_c_rbar = (void (*)(id, SEL, const __unsafe_unretained id<MTLResource> *, NSUInteger))[(id)compute methodForSelector:sel_c_rbar]; \
             } }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
+            if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
                 bpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb; \
                 bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)gprof_nsamp; \
                 bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(gprof_nsamp + 1); \
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
                 gprof_cur = (int)gprof_rc; \
-                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 2, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0 }; \
+                gprof_recs[gprof_rc++] = (struct gprof_rec){ .kind = 2, .flags = 0, .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1), .s2 = 0, .s3 = 0, .disps = 0, .cpipe = 0 }; \
                 gprof_nsamp += 2; \
             } else { \
+                if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1); \
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
@@ -4935,6 +5012,8 @@ static NTSTATUS submit(void *p)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
+        u64 ec_t0 = (st_on >= 2) ? mach_absolute_time() : 0;
+        u64 ec_pre = 0, ec_pass = 0, ec_comp = 0, ec_bar = 0, ec_draw = 0, ec_args = 0, ec_other = 0;
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0;
         u64 sync_depth_run_bytes = 0, sync_depth_run_count = 0;
@@ -5053,6 +5132,8 @@ static NTSTATUS submit(void *p)
         }
         u64 at = 0;
         int ok = 1;
+        u64 ec_prev = (st_on >= 2) ? mach_absolute_time() : 0;
+        if (st_on >= 2) ec_pre = ec_prev - ec_t0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
@@ -5071,28 +5152,30 @@ static NTSTATUS submit(void *p)
                             END_COMPUTE
                             COMPUTE
                         } else if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                            fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
                             st_bc_imp++;
                             compute_dirty = 0;
                         }
-                        if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
+                        GPROF_SPLIT_COMPUTE(o[8]);
+                        COMPUTE
                         st_icu1++;
                         if (cur_cpipe != o[8]) { fn_c_pipe(compute, sel_c_pipe, OBJ(o[8])); cur_cpipe = o[8]; }
-                        if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
-                        if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
+                        if (o[9] && cur_ch0 != o[9]) { fn_c_buf(compute, sel_c_buf, OBJ(o[9]), 0, 0); cur_ch0 = o[9]; }
+                        if (o[10] && cur_ch1 != o[10]) { fn_c_buf(compute, sel_c_buf, OBJ(o[10]), 0, 1); cur_ch1 = o[10]; }
                         if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
                             u64 toff = tlab_used;
                             memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
                             tlab_used += (o[12] + 15) & ~15ull;
-                            if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
+                            if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
                             else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
                         } else {
-                            [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                            fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[11], (NSUInteger)o[12], 2);
                             cur_ctlab = 0;
                         }
                         fn_c_idisp(compute, sel_c_idisp, OBJ(o[1]), (NSUInteger)o[2], MTLSizeMake(o[13], o[14], o[15]));
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
+                        GPROF_DISP(1);
                         st_icc += 1;
                         if (header & K_DISPATCH_HAS_WRITE_MASK) {
                             int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
@@ -5185,31 +5268,33 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[8]) { END_COMPUTE COMPUTE }
+                    GPROF_SPLIT_COMPUTE(o[8]);
+                    COMPUTE
                     if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
                         st_bc_imp++;
                         compute_dirty = 0;
                     }
                     if (o[5] == 0 && records == 1) st_icu1++;
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
-                    if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
-                    if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
+                    if (cur_cpipe != o[8]) { fn_c_pipe(compute, sel_c_pipe, OBJ(o[8])); cur_cpipe = o[8]; }
+                    if (o[9] && cur_ch0 != o[9]) { fn_c_buf(compute, sel_c_buf, OBJ(o[9]), 0, 0); cur_ch0 = o[9]; }
+                    if (o[10] && cur_ch1 != o[10]) { fn_c_buf(compute, sel_c_buf, OBJ(o[10]), 0, 1); cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
                         u64 toff = tlab_used;
                         memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
                         tlab_used += (o[12] + 15) & ~15ull;
-                        if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else [compute setBufferOffset:toff atIndex:2];
+                        if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
+                        else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
                     } else {
-                        [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                        fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[11], (NSUInteger)o[12], 2);
                         cur_ctlab = 0;
                     }
+                    MTLSize tg = MTLSizeMake(o[13], o[14], o[15]);
                     for (u64 r = 0; r < records; r++)
-                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
-                                                 threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        fn_c_idisp(compute, sel_c_idisp, scratch, (NSUInteger)(off + 20 * r), tg);
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
+                    GPROF_DISP(records);
                     st_icc += records;
                     if (header & K_DISPATCH_HAS_WRITE_MASK) {
                         int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
@@ -5269,7 +5354,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
-                if (st_on >= 3 && compute && cur_cpipe && cur_cpipe != o[0]) { END_COMPUTE }
+                GPROF_SPLIT_COMPUTE(o[0]);
                 COMPUTE
                 if (compute_dirty && (serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]) {
                     if (serial_compute == 3 && (header & K_DISPATCH_NO_IMP_BARRIER)) {
@@ -5279,27 +5364,28 @@ static NTSTATUS submit(void *p)
                         if (compute_dirty & 1) iscope |= MTLBarrierScopeBuffers;
                         if (compute_dirty & 2) iscope |= MTLBarrierScopeTextures;
                         if (compute_dirty != 3) st_bc_narrow++;
-                        [compute memoryBarrierWithScope:iscope];
+                        fn_c_bar(compute, sel_c_bar, iscope);
                         st_bc_imp++;
                         compute_dirty = 0;
                     }
                 }
                 if (cur_cpipe != o[0]) { fn_c_pipe(compute, sel_c_pipe, OBJ(o[0])); cur_cpipe = o[0]; }
-                if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
-                if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
+                if (o[1] && cur_ch0 != o[1]) { fn_c_buf(compute, sel_c_buf, OBJ(o[1]), 0, 0); cur_ch0 = o[1]; }
+                if (o[2] && cur_ch1 != o[2]) { fn_c_buf(compute, sel_c_buf, OBJ(o[2]), 0, 1); cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
                     u64 toff = tlab_used;
                     memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
                     tlab_used += (o[4] + 15) & ~15ull;
-                    if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
+                    if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
                     else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
                 } else {
-                    [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
+                    fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[3], (NSUInteger)o[4], 2);
                     cur_ctlab = 0;
                 }
                 fn_c_disp(compute, sel_c_disp, MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
+                GPROF_DISP(1);
                 st_disp++;
                 if (header & K_DISPATCH_HAS_WRITE_MASK) {
                     int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
@@ -5319,10 +5405,10 @@ static NTSTATUS submit(void *p)
                 // `memoryBarrierWithResources:count:` when concrete handles are
                 // supplied so unrelated concurrent waves keep overlapping.
                 u64 n_res = (res_barrier && len > 1 && len <= 9) ? (len - 1) : 0;
-                id<MTLResource> bres[8];
+                __unsafe_unretained id<MTLResource> bres[8];
                 if (n_res) {
                     for (u64 ri = 0; ri < n_res; ri++) {
-                        id obj = OBJ(o[ri]);
+                        __unsafe_unretained id obj = OBJ(o[ri]);
                         if (!obj) { n_res = 0; break; }
                         bres[ri] = obj;
                     }
@@ -5337,7 +5423,7 @@ static NTSTATUS submit(void *p)
                         if (eff == 0) {
                             st_bc_skip++;
                         } else if (n_res) {
-                            [compute memoryBarrierWithResources:bres count:(NSUInteger)n_res];
+                            fn_c_rbar(compute, sel_c_rbar, bres, (NSUInteger)n_res);
                             st_bc++;
                             st_bc_res++;
                         } else {
@@ -5345,7 +5431,7 @@ static NTSTATUS submit(void *p)
                             if (eff & 1) scope |= MTLBarrierScopeBuffers;
                             if (eff & 2) scope |= MTLBarrierScopeTextures;
                             if (eff != 3) st_bc_narrow++;
-                            [compute memoryBarrierWithScope:scope];
+                            fn_c_bar(compute, sel_c_bar, scope);
                             st_bc++;
                             compute_dirty &= ~eff;
                         }
@@ -5354,17 +5440,13 @@ static NTSTATUS submit(void *p)
                 if (compute && (header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 if (render && render_dirty && (header & K_BARRIER_NO_RENDER) == 0) {
                     if (n_res) {
-                        [render memoryBarrierWithResources:bres count:(NSUInteger)n_res
-                                               afterStages:ALL_RENDER
-                                              beforeStages:ALL_RENDER];
+                        fn_r_rbar(render, sel_r_rbar, bres, (NSUInteger)n_res, ALL_RENDER, ALL_RENDER);
                         st_br++;
                     } else {
                         MTLBarrierScope rscope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
                         if (header & K_BARRIER_SCOPE_TEX_ONLY) rscope = MTLBarrierScopeTextures;
                         else if (header & K_BARRIER_SCOPE_BUF_ONLY) rscope = MTLBarrierScopeBuffers;
-                        [render memoryBarrierWithScope:rscope
-                                           afterStages:ALL_RENDER
-                                          beforeStages:ALL_RENDER];
+                        fn_r_bar(render, sel_r_bar, rscope, ALL_RENDER, ALL_RENDER);
                         st_br++;
                         render_dirty = 0;
                     }
@@ -5379,31 +5461,31 @@ static NTSTATUS submit(void *p)
                 // active compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
                 if (compute && o[4] > 0 && o[4] <= 262144 && ((o[1] | o[3] | o[4]) & 3) == 0
                     && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
-                    id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
+                    __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
                     if (cp) {
-                        id<MTLBuffer> src_b = OBJ(o[0]);
-                        id<MTLBuffer> dst_b = OBJ(o[2]);
+                        __unsafe_unretained id<MTLBuffer> src_b = OBJ(o[0]);
+                        __unsafe_unretained id<MTLBuffer> dst_b = OBJ(o[2]);
                         if (compute_dirty & 1) {
                             if (res_barrier && src_b) {
-                                id<MTLResource> sr = src_b;
-                                [compute memoryBarrierWithResources:&sr count:1];
+                                __unsafe_unretained id<MTLResource> sr = src_b;
+                                fn_c_rbar(compute, sel_c_rbar, &sr, 1);
                             } else {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                                 compute_dirty &= ~1;
                             }
                         }
                         uint32_t nw = (uint32_t)(o[4] >> 2);
-                        [compute setComputePipelineState:cp];
-                        [compute setBuffer:src_b offset:o[1] atIndex:0];
-                        [compute setBuffer:dst_b offset:o[3] atIndex:1];
-                        [compute setBytes:&nw length:sizeof(nw) atIndex:2];
-                        [compute dispatchThreadgroups:MTLSizeMake((nw + 255) / 256, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        fn_c_pipe(compute, sel_c_pipe, cp);
+                        fn_c_buf(compute, sel_c_buf, src_b, (NSUInteger)o[1], 0);
+                        fn_c_buf(compute, sel_c_buf, dst_b, (NSUInteger)o[3], 1);
+                        fn_c_bytes(compute, sel_c_bytes, &nw, sizeof(nw), 2);
+                        fn_c_disp(compute, sel_c_disp, MTLSizeMake((nw + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+                        GPROF_TAG(4);
                         if (res_barrier && dst_b) {
-                            id<MTLResource> dr = dst_b;
-                            [compute memoryBarrierWithResources:&dr count:1];
+                            __unsafe_unretained id<MTLResource> dr = dst_b;
+                            fn_c_rbar(compute, sel_c_rbar, &dr, 1);
                         } else {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                             compute_dirty &= ~1;
                         }
                         RESET_COMPUTE_CACHE();
@@ -5419,30 +5501,30 @@ static NTSTATUS submit(void *p)
                 if (len != 5) { ok = 0; break; }
                 // Keep small/medium 4-byte-aligned buffer fills inside an active compute encoder.
                 if (compute && o[2] > 0 && o[2] <= 262144 && ((o[1] | o[2]) & 3) == 0) {
-                    id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
+                    __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
                     if (fp) {
-                        id<MTLBuffer> dst_b = OBJ(o[0]);
+                        __unsafe_unretained id<MTLBuffer> dst_b = OBJ(o[0]);
                         if (compute_dirty & 1) {
                             if (res_barrier && dst_b) {
-                                id<MTLResource> dr = dst_b;
-                                [compute memoryBarrierWithResources:&dr count:1];
+                                __unsafe_unretained id<MTLResource> dr = dst_b;
+                                fn_c_rbar(compute, sel_c_rbar, &dr, 1);
                             } else {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                                 compute_dirty &= ~1;
                             }
                         }
                         uint32_t b = (uint32_t)(o[3] & 0xffu);
                         uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
-                        [compute setComputePipelineState:fp];
-                        [compute setBuffer:dst_b offset:o[1] atIndex:0];
-                        [compute setBytes:args length:sizeof(args) atIndex:1];
-                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 255) / 256, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        fn_c_pipe(compute, sel_c_pipe, fp);
+                        fn_c_buf(compute, sel_c_buf, dst_b, (NSUInteger)o[1], 0);
+                        fn_c_bytes(compute, sel_c_bytes, args, sizeof(args), 1);
+                        fn_c_disp(compute, sel_c_disp, MTLSizeMake((args[0] + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+                        GPROF_TAG(4);
                         if (res_barrier && dst_b) {
-                            id<MTLResource> dr = dst_b;
-                            [compute memoryBarrierWithResources:&dr count:1];
+                            __unsafe_unretained id<MTLResource> dr = dst_b;
+                            fn_c_rbar(compute, sel_c_rbar, &dr, 1);
                         } else {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                             compute_dirty &= ~1;
                         }
                         RESET_COMPUTE_CACHE();
@@ -5684,7 +5766,7 @@ static NTSTATUS submit(void *p)
                 for (int ci = 0; ci < 8; ci++) {
                     if (o[5 * ci]) { has_color_att = 1; break; }
                 }
-                if (gprof_sb && gprof_nsamp + 4 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) {
+                if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
                     pass.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)(gprof_nsamp + 1);
@@ -5695,10 +5777,11 @@ static NTSTATUS submit(void *p)
                         .kind = 1, .flags = (uint16_t)(has_color_att ? 0 : 1),
                         .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1),
                         .s2 = (uint16_t)(gprof_nsamp + 2), .s3 = (uint16_t)(gprof_nsamp + 3),
-                        .rw = (uint16_t)o[48], .rh = (uint16_t)o[49], .cpipe = 0,
+                        .rw = (uint16_t)o[48], .rh = (uint16_t)o[49], .disps = 0, .cpipe = 0,
                     };
                     gprof_nsamp += 4;
                 } else {
+                    if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1);
                     gprof_cur = -1;
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
@@ -5711,6 +5794,13 @@ static NTSTATUS submit(void *p)
                     fn_r_fboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_fboff];
                     fn_r_mboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_mboff];
                     fn_r_oboff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_oboff];
+                    fn_r_vbuf = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_vbuf];
+                    fn_r_fbuf = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_fbuf];
+                    fn_r_mbuf = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_mbuf];
+                    fn_r_obuf = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_obuf];
+                    fn_r_vbufs = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_vbufs];
+                    fn_r_bar = (void (*)(id, SEL, MTLBarrierScope, MTLRenderStages, MTLRenderStages))[(id)render methodForSelector:sel_r_bar];
+                    fn_r_rbar = (void (*)(id, SEL, const __unsafe_unretained id<MTLResource> *, NSUInteger, MTLRenderStages, MTLRenderStages))[(id)render methodForSelector:sel_r_rbar];
                     fn_r_draw = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger))[(id)render methodForSelector:sel_r_draw];
                     fn_r_idraw = (void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger))[(id)render methodForSelector:sel_r_idraw];
                     fn_r_mesh = (void (*)(id, SEL, MTLSize, MTLSize, MTLSize))[(id)render methodForSelector:sel_r_mesh];
@@ -5801,8 +5891,8 @@ static NTSTATUS submit(void *p)
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
                 if (cur_rpipe != o[0]) {
-                    id<MTLRenderPipelineState> pipeline = OBJ(o[0]);
-                    if (packed_color_target != MTLPixelFormatInvalid) {
+                    __unsafe_unretained id<MTLRenderPipelineState> pipeline = OBJ(o[0]);
+                    if (__builtin_expect(packed_color_target != MTLPixelFormatInvalid, 0)) {
                         pipeline = pipeline_for_color_target(pipeline, packed_color_target);
                         if (!pipeline) { ok = 0; break; }
                     }
@@ -5884,34 +5974,34 @@ static NTSTATUS submit(void *p)
                 }
                 switch (o[0]) {
                 case 0:
-                    if (o[3] && cur_rh[0][0] != o[3]) { [render setVertexBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[0][0] = o[3]; }
-                    if (o[4] && cur_rh[0][1] != o[4]) { [render setVertexBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[0][1] = o[4]; }
+                    if (o[3] && cur_rh[0][0] != o[3]) { fn_r_vbuf(render, sel_r_vbuf, OBJ(o[3]), 0, 0); cur_rh[0][0] = o[3]; }
+                    if (o[4] && cur_rh[0][1] != o[4]) { fn_r_vbuf(render, sel_r_vbuf, OBJ(o[4]), 0, 1); cur_rh[0][1] = o[4]; }
                     if (use_tlab) {
-                        if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
+                        if (!cur_rtlab[0]) { fn_r_vbuf(render, sel_r_vbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[0] = 1; }
                         else fn_r_vboff(render, sel_r_vboff, toff, 2);
                     } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
                     break;
                 case 1:
-                    if (o[3] && cur_rh[1][0] != o[3]) { [render setFragmentBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[1][0] = o[3]; }
-                    if (o[4] && cur_rh[1][1] != o[4]) { [render setFragmentBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[1][1] = o[4]; }
+                    if (o[3] && cur_rh[1][0] != o[3]) { fn_r_fbuf(render, sel_r_fbuf, OBJ(o[3]), 0, 0); cur_rh[1][0] = o[3]; }
+                    if (o[4] && cur_rh[1][1] != o[4]) { fn_r_fbuf(render, sel_r_fbuf, OBJ(o[4]), 0, 1); cur_rh[1][1] = o[4]; }
                     if (use_tlab) {
-                        if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
+                        if (!cur_rtlab[1]) { fn_r_fbuf(render, sel_r_fbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[1] = 1; }
                         else fn_r_fboff(render, sel_r_fboff, toff, 2);
                     } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
                     break;
                 case 2:
-                    if (o[3] && cur_rh[2][0] != o[3]) { [render setMeshBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[2][0] = o[3]; }
-                    if (o[4] && cur_rh[2][1] != o[4]) { [render setMeshBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[2][1] = o[4]; }
+                    if (o[3] && cur_rh[2][0] != o[3]) { fn_r_mbuf(render, sel_r_mbuf, OBJ(o[3]), 0, 0); cur_rh[2][0] = o[3]; }
+                    if (o[4] && cur_rh[2][1] != o[4]) { fn_r_mbuf(render, sel_r_mbuf, OBJ(o[4]), 0, 1); cur_rh[2][1] = o[4]; }
                     if (use_tlab) {
-                        if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
+                        if (!cur_rtlab[2]) { fn_r_mbuf(render, sel_r_mbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[2] = 1; }
                         else fn_r_mboff(render, sel_r_mboff, toff, 2);
                     } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
                     break;
                 case 3:
-                    if (o[3] && cur_rh[3][0] != o[3]) { [render setObjectBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[3][0] = o[3]; }
-                    if (o[4] && cur_rh[3][1] != o[4]) { [render setObjectBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[3][1] = o[4]; }
+                    if (o[3] && cur_rh[3][0] != o[3]) { fn_r_obuf(render, sel_r_obuf, OBJ(o[3]), 0, 0); cur_rh[3][0] = o[3]; }
+                    if (o[4] && cur_rh[3][1] != o[4]) { fn_r_obuf(render, sel_r_obuf, OBJ(o[4]), 0, 1); cur_rh[3][1] = o[4]; }
                     if (use_tlab) {
-                        if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
+                        if (!cur_rtlab[3]) { fn_r_obuf(render, sel_r_obuf, tlab, (NSUInteger)toff, 2); cur_rtlab[3] = 1; }
                         else fn_r_oboff(render, sel_r_oboff, toff, 2);
                     } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
                     break;
@@ -5977,7 +6067,7 @@ static NTSTATUS submit(void *p)
                         cur_vb_off[slot] = b[2];
                         cur_vb_str[slot] = b[3];
                     }
-                    [render setVertexBuffer:OBJ(b[1]) offset:b[2] attributeStride:b[3] atIndex:6 + slot];
+                    fn_r_vbufs(render, sel_r_vbufs, OBJ(b[1]), (NSUInteger)b[2], (NSUInteger)b[3], (NSUInteger)(6 + slot));
                 }
                 break;
             }
@@ -6948,7 +7038,7 @@ static NTSTATUS submit(void *p)
                     rpd.colorAttachments[0].resolveSlice = target_slc;
                     rpd.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
                 }
-                if (gprof_sb && gprof_nsamp + 4 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) {
+                if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     rpd.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
                     rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)(gprof_nsamp + 1);
@@ -6958,9 +7048,11 @@ static NTSTATUS submit(void *p)
                         .kind = 1, .flags = (uint16_t)(o[5] & 1),
                         .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1),
                         .s2 = (uint16_t)(gprof_nsamp + 2), .s3 = (uint16_t)(gprof_nsamp + 3),
-                        .rw = (uint16_t)sw, .rh = (uint16_t)sh,
+                        .rw = (uint16_t)sw, .rh = (uint16_t)sh, .disps = 0, .cpipe = 0,
                     };
                     gprof_nsamp += 4;
+                } else if (gprof_sb) {
+                    atomic_fetch_add(&gprof_dropped, 1);
                 }
                 id<MTLRenderCommandEncoder> renc = [commands renderCommandEncoderWithDescriptor:rpd];
                 if (!renc) { ok = 0; break; }
@@ -6986,6 +7078,21 @@ static NTSTATUS submit(void *p)
             default:
                 ok = 0;
             }
+            if (__builtin_expect(st_on >= 2, 0)) {
+                u64 ec_now = mach_absolute_time();
+                u64 ec_dt = ec_now - ec_prev;
+                ec_prev = ec_now;
+                switch (kind) {
+                case K_PASS: case K_END_PASS: ec_pass += ec_dt; break;
+                case K_DISPATCH: ec_comp += ec_dt; break;
+                case K_INDIRECT: if (o[0] == 2) ec_comp += ec_dt; else ec_draw += ec_dt; break;
+                case K_BARRIER: ec_bar += ec_dt; break;
+                case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_GEOMETRY: case K_DRAW_MESH: ec_draw += ec_dt; break;
+                case K_ARGS: case K_RENDER_PIPELINE: case K_VERTEX_BUFFERS: case K_RASTER:
+                case K_VIEWPORTS: case K_SCISSORS: case K_BLEND_COLOR: case K_STENCIL_REF: ec_args += ec_dt; break;
+                default: ec_other += ec_dt; break;
+                }
+            }
             if (!ok) break;
             at += len;
         }
@@ -6994,6 +7101,8 @@ static NTSTATUS submit(void *p)
         END_RENDER
         free(clamped_at);
         free(rect_offs);
+#undef GPROF_SPLIT_COMPUTE
+#undef GPROF_DISP
 #undef GPROF_CPIPE
 #undef GPROF_TAG
 #undef RESET_COMPUTE_CACHE
@@ -7010,6 +7119,7 @@ static NTSTATUS submit(void *p)
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
             }
+            free(gprof_recs);
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
@@ -7044,6 +7154,16 @@ static NTSTATUS submit(void *p)
             gstats.res_commits += st_rcom;
             gstats.res_commit_ns += st_rcom_ns;
             gstats.enc_cpu_ns += now_ns() - st_enc_t0;
+            if (st_on >= 2) {
+                ec_other += mach_absolute_time() - ec_prev;
+                gstats.enc_pre_ticks += ec_pre;
+                gstats.enc_pass_ticks += ec_pass;
+                gstats.enc_comp_ticks += ec_comp;
+                gstats.enc_bar_ticks += ec_bar;
+                gstats.enc_draw_ticks += ec_draw;
+                gstats.enc_args_ticks += ec_args;
+                gstats.enc_other_ticks += ec_other;
+            }
         }
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
@@ -7051,9 +7171,12 @@ static NTSTATUS submit(void *p)
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
         struct gprof_rec *recs_heap = NULL;
-        if (gprof_sb && gprof_rc > 0 && gprof_nsamp > 0) {
-            recs_heap = malloc(gprof_rc * sizeof(struct gprof_rec));
-            if (recs_heap) memcpy(recs_heap, gprof_recs, gprof_rc * sizeof(struct gprof_rec));
+        if (gprof_sb && gprof_recs && gprof_rc > 0 && gprof_nsamp > 0) {
+            recs_heap = gprof_recs;
+            gprof_recs = NULL;
+        } else {
+            free(gprof_recs);
+            gprof_recs = NULL;
         }
         if (gprof_slot >= 0 && !recs_heap) {
             atomic_store(&gprof_ring_busy[gprof_slot], 0);
@@ -7089,7 +7212,7 @@ static NTSTATUS submit(void *p)
                     if (resolved && resolved.length >= nsamp_cap * sizeof(MTLCounterResultTimestamp)) {
                         const MTLCounterResultTimestamp *ts = (const MTLCounterResultTimestamp *)resolved.bytes;
                         u64 loc[GPROF_BUCKETS] = {0};
-                        struct gprof_chot lchot[256];
+                        struct gprof_chot lchot[512];
                         struct gprof_rhot lrhot[32];
                         u64 lcn = 0, lrn = 0;
                         for (u64 ri = 0; ri < recs_count; ri++) {
@@ -7107,8 +7230,8 @@ static NTSTATUS submit(void *p)
                                     if (rec.cpipe) {
                                         u64 found = lcn;
                                         for (u64 ci = 0; ci < lcn; ci++) if (lchot[ci].cpipe == rec.cpipe) { found = ci; break; }
-                                        if (found < lcn) { lchot[found].ticks += dt; lchot[found].encs++; }
-                                        else if (lcn < 256) lchot[lcn++] = (struct gprof_chot){ rec.cpipe, dt, 1 };
+                                        if (found < lcn) { lchot[found].ticks += dt; lchot[found].encs++; lchot[found].disps += rec.disps; }
+                                        else if (lcn < 512) lchot[lcn++] = (struct gprof_chot){ rec.cpipe, dt, 1, rec.disps };
                                     }
                                 }
                             } else if (rec.kind == 1) {
@@ -7155,8 +7278,12 @@ static NTSTATUS submit(void *p)
                             for (u64 ci = 0; ci < lcn; ci++) {
                                 u64 f2 = gprof_chot_n;
                                 for (u64 g = 0; g < gprof_chot_n; g++) if (gprof_chot_tab[g].cpipe == lchot[ci].cpipe) { f2 = g; break; }
-                                if (f2 < gprof_chot_n) { gprof_chot_tab[f2].ticks += lchot[ci].ticks; gprof_chot_tab[f2].encs += lchot[ci].encs; }
-                                else if (gprof_chot_n < 512) gprof_chot_tab[gprof_chot_n++] = lchot[ci];
+                                if (f2 < gprof_chot_n) {
+                                    gprof_chot_tab[f2].ticks += lchot[ci].ticks;
+                                    gprof_chot_tab[f2].encs += lchot[ci].encs;
+                                    gprof_chot_tab[f2].disps += lchot[ci].disps;
+                                }
+                                else if (gprof_chot_n < GPROF_CHOT_MAX) gprof_chot_tab[gprof_chot_n++] = lchot[ci];
                             }
                             for (u64 ri2 = 0; ri2 < lrn; ri2++) {
                                 u64 f2 = gprof_rhot_n;
@@ -7166,7 +7293,7 @@ static NTSTATUS submit(void *p)
                                     }
                                 }
                                 if (f2 < gprof_rhot_n) { gprof_rhot_tab[f2].ticks += lrhot[ri2].ticks; gprof_rhot_tab[f2].encs += lrhot[ri2].encs; }
-                                else if (gprof_rhot_n < 64) gprof_rhot_tab[gprof_rhot_n++] = lrhot[ri2];
+                                else if (gprof_rhot_n < GPROF_RHOT_MAX) gprof_rhot_tab[gprof_rhot_n++] = lrhot[ri2];
                             }
                             os_unfair_lock_unlock(&gprof_hot_lock);
                         }

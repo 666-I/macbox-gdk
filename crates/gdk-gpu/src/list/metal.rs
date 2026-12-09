@@ -658,8 +658,8 @@ impl ComputeWave {
     }
 }
 
-const REC_WRAP_SETS: usize = 32;
-const REC_ROOT_SLOTS: usize = 64;
+const REC_WRAP_SETS: usize = 128;
+const REC_ROOT_SLOTS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct RecWrapEntry {
@@ -986,7 +986,7 @@ impl Recording {
         }
         let caches = self.caches.get_or_insert_with(RecordingCaches::new);
         let stamp = caches.stamp;
-        let slot = ((va >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        let slot = ((va >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
         let entry = caches.root_entries[slot];
         if entry.stamp == stamp && entry.va == va {
             return Some(entry.place);

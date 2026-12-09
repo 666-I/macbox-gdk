@@ -847,8 +847,8 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
     if todo.len() >= 2 {
         struct PendingTracked {
             tex: Arc<MetalTexture>,
-            memory: usize,
-            len: usize,
+            track_start: usize,
+            track_len: usize,
             tried: bool,
             mip_needed: bool,
         }
@@ -867,8 +867,8 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 continue;
             }
             let Some(layout) = t.layout.as_ref() else { continue };
-            let (memory, len) = (t.memory, layout.size as usize);
-            if len == 0 {
+            let (track_start, track_len) = t.tracked_span();
+            if track_len == 0 {
                 continue;
             }
             let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { t.depth_or_layers };
@@ -881,7 +881,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             if t.tracked_state.load(Ordering::Acquire) == 0 {
                 need_track_idx.push(eligible.len());
             }
-            eligible.push((t, memory, len, tried, mip_needed));
+            eligible.push((t, track_start, track_len, tried, mip_needed));
         }
         if need_track_idx.len() >= 2 {
             let reqs: Vec<(usize, usize, bool)> = need_track_idx
@@ -892,10 +892,10 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             let mut surplus: Vec<crate::watch::Tracked> = Vec::new();
             let mut attached = 0u64;
             for (idx, made) in need_track_idx.into_iter().zip(made_list) {
-                let (ref t, memory, len, _, _) = eligible[idx];
-                let end = memory + len;
+                let (ref t, track_start, track_len, _, _) = eligible[idx];
+                let end = track_start + track_len;
                 let made = match made {
-                    Some(tr) if tr.untracked(memory, end).is_empty() => Some(tr),
+                    Some(tr) if tr.untracked(track_start, end).is_empty() => Some(tr),
                     Some(tr) => {
                         surplus.push(tr);
                         None
@@ -930,7 +930,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 UP_TRACK_N.fetch_add(attached, Ordering::Relaxed);
             }
         }
-        for (t, memory, len, tried, mip_needed) in eligible {
+        for (t, track_start, track_len, tried, mip_needed) in eligible {
             let was_unattached = t.tracked_state.load(Ordering::Relaxed) == 0;
             if t.ensure_tracked() {
                 if timed && record_stats && was_unattached {
@@ -942,9 +942,9 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                     }
                     continue;
                 }
-                pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed });
+                pending.push(PendingTracked { tex: t, track_start, track_len, tried, mip_needed });
             } else {
-                let sum = sampled_sum(memory, len);
+                let sum = sampled_sum(track_start, track_len);
                 if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
                     continue;
                 }
@@ -982,7 +982,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                     .iter()
                     .map(|(idx, g)| {
                         let item = &pending[*idx];
-                        (g.as_ref().unwrap(), item.memory, item.memory + item.len)
+                        (g.as_ref().unwrap(), item.track_start, item.track_start + item.track_len)
                     })
                     .collect();
                 crate::watch::Tracked::take_many(&reqs)
@@ -2372,6 +2372,25 @@ impl MetalTexture {
         any
     }
 
+    /// Byte span `(start, len)` in title memory covering all mips present in
+    /// `self.handle` (`base_mip..mips` across every slice). Trimmed leading
+    /// mips (`0..base_mip`) cannot be uploaded into `self.handle` (a finer
+    /// view or newly wrapped top mip remakes the texture), so leaving them
+    /// outside `crate::watch` avoids guarding and false-faulting gigabytes of
+    /// unresident top-mip memory.
+    fn tracked_span(&self) -> (usize, usize) {
+        let Some(layout) = self.layout.as_ref() else {
+            return (self.memory, 0);
+        };
+        let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d {
+            1
+        } else {
+            self.depth_or_layers
+        };
+        let mips = self.mips.min(layout.mips.len() as u32);
+        tracked_span_for(self.memory, layout.size as usize, &self.spans, slices, mips, self.base_mip)
+    }
+
     /// Attaches a write-watch tracker for this texture if eligible (`tracked_state == 0`).
     fn ensure_tracked(&self) -> bool {
         match self.tracked_state.load(Ordering::Acquire) {
@@ -2379,13 +2398,14 @@ impl MetalTexture {
             2 => return false,
             _ => {}
         }
-        let Some(layout) = self.layout.as_ref() else {
+        let (track_start, track_len) = self.tracked_span();
+        if track_len == 0 {
             self.tracked_state.store(2, Ordering::Release);
             return false;
-        };
-        let end = self.memory + layout.size as usize;
-        let made = crate::watch::track(self.memory, layout.size as usize, true)
-            .filter(|t| t.untracked(self.memory, end).is_empty());
+        }
+        let end = track_start + track_len;
+        let made = crate::watch::track(track_start, track_len, true)
+            .filter(|t| t.untracked(track_start, end).is_empty());
         let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
         if self.tracked_state.load(Ordering::Relaxed) != 0 {
             let st = self.tracked_state.load(Ordering::Relaxed);
@@ -2475,8 +2495,8 @@ impl MetalTexture {
             return None;
         }
         let layout = self.layout.as_ref()?;
-        let (memory, len) = (self.memory, layout.size as usize);
-        if len == 0 {
+        let (track_start, track_len) = self.tracked_span();
+        if track_len == 0 {
             return None;
         }
         let tried = self.tried.load(Ordering::Relaxed);
@@ -2493,13 +2513,13 @@ impl MetalTexture {
             if tried && !mip_needed && t.clean() {
                 return None;
             }
-            let (copy, zero) = t.take_split(memory, memory + len);
+            let (copy, zero) = t.take_split(track_start, track_start + track_len);
             if tried && !mip_needed && copy.is_empty() && zero.is_empty() {
                 return None;
             }
             (copy, zero, 0)
         } else {
-            let sum = sampled_sum(memory, len);
+            let sum = sampled_sum(track_start, track_len);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
@@ -2646,11 +2666,14 @@ impl MetalTexture {
         };
         let fast_verify = VERIFY_FAST.load(Ordering::Relaxed);
         let mut zero_hits = 0u64;
+        let (track_start, track_len) = self.tracked_span();
+        let wrap_lo = (track_start / page * page).max(memory);
+        let wrap_hi = (track_start + track_len).div_ceil(page).saturating_mul(page).min(memory + len);
         let mut run_with_phys = |in_direct_res: bool| {
         // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
         // taking `WRAPS.read()` per dirty page and per subresource.
         let wrapped_spans: Vec<(usize, usize)> = if in_direct_res {
-            super::memory::wrapped_spans_in(memory, memory + len)
+            super::memory::wrapped_spans_in(wrap_lo, wrap_hi)
         } else {
             Vec::new()
         };
@@ -2797,7 +2820,7 @@ impl MetalTexture {
                 plan.push((sub, None));
             }
         } else {
-            if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
+            if sum == 1 && !crate::texture::committed(track_start as *const u8, track_len) {
                 self.sum.store(1, Ordering::Relaxed);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
@@ -3044,9 +3067,82 @@ impl MetalTexture {
     }
 }
 
+/// Computes the contiguous title-memory byte span `(start, len)` covering all
+/// subresources with `mip >= base_mip`, skipping trimmed leading top mips.
+fn tracked_span_for(
+    memory: usize,
+    full_len: usize,
+    spans: &[(usize, usize)],
+    slices: u32,
+    mips: u32,
+    base_mip: u32,
+) -> (usize, usize) {
+    if full_len == 0 || mips == 0 || slices == 0 {
+        return (memory, 0);
+    }
+    if base_mip == 0 || spans.is_empty() {
+        return (memory, full_len);
+    }
+    let sub_count = slices.saturating_mul(mips) as usize;
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for sub in 0..sub_count {
+        if (sub as u32 % mips) >= base_mip
+            && let Some(&(a, b)) = spans.get(sub)
+            && a < b
+        {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+    }
+    if lo < hi && hi <= full_len {
+        (memory + lo, hi - lo)
+    } else {
+        (memory, full_len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_span_skips_trimmed_leading_mips_and_covers_all_active_slices() {
+        let base = 0x1000_0000usize;
+        // Single-slice 4-mip texture: mip0=[0, 1M), mip1=[1M, 1.25M), mip2=[1.25M, 1.3125M), mip3=[1.3125M, 1.375M).
+        let spans_1 = [
+            (0usize, 1 << 20),
+            (1 << 20, (1 << 20) + (256 << 10)),
+            ((1 << 20) + (256 << 10), (1 << 20) + (320 << 10)),
+            ((1 << 20) + (320 << 10), (1 << 20) + (384 << 10)),
+        ];
+        let full = (1 << 20) + (384 << 10);
+        assert_eq!(tracked_span_for(base, full, &spans_1, 1, 4, 0), (base, full));
+        assert_eq!(
+            tracked_span_for(base, full, &spans_1, 1, 4, 1),
+            (base + (1 << 20), 384 << 10)
+        );
+        assert_eq!(
+            tracked_span_for(base, full, &spans_1, 1, 4, 2),
+            (base + (1 << 20) + (256 << 10), 128 << 10)
+        );
+        // 2-slice array texture with interleaved slices: base_mip=1 skips slice 0 mip 0
+        // and covers slice 0 mip 1..2 through slice 1 mip 1..2.
+        let spans_2 = [
+            (0usize, 512 << 10),
+            (512 << 10, 640 << 10),
+            (640 << 10, 704 << 10),
+            (704 << 10, 1216 << 10),
+            (1216 << 10, 1344 << 10),
+            (1344 << 10, 1408 << 10),
+        ];
+        assert_eq!(
+            tracked_span_for(base, 1408 << 10, &spans_2, 2, 3, 1),
+            (base + (512 << 10), (1408 - 512) << 10)
+        );
+        // Empty / invalid fallback.
+        assert_eq!(tracked_span_for(base, full, &[], 1, 4, 1), (base, full));
+        assert_eq!(tracked_span_for(base, 0, &spans_1, 1, 4, 1), (base, 0));
+    }
 
     #[test]
     fn clean_page_verification_preserves_the_full_hash() {

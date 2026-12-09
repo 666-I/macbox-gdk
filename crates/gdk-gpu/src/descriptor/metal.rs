@@ -28,7 +28,7 @@
 //! descriptors) and found no buffer view at computed indices.
 
 use crate::fx::{CachePadded, FxHashMap as HashMap, FxHashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{
@@ -196,6 +196,7 @@ struct CachedMetalView {
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
+    typed_view: Option<Weak<TypedView>>,
 }
 
 struct ResolvedCachedView {
@@ -207,6 +208,7 @@ struct ResolvedCachedView {
     wrap_id: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    typed_view: Option<Arc<TypedView>>,
 }
 
 static VIEW_CACHE: [CachePadded<RwLock<Vec<Option<CachedMetalView>>>>; VIEW_CACHE_SHARDS] =
@@ -234,6 +236,8 @@ impl PlacedTexShard {
         let started = crate::metal::queue::stats_timing_on().then(std::time::Instant::now);
         self.entries.retain(|_, v| {
             v.owner.as_ref().is_none_or(|w| w.upgrade().is_some_and(|t| !t.is_evicted()))
+                && v.typed_view.as_ref().is_none_or(|w| w.strong_count() > 0)
+                && (v.wrap_id == 0 || !is_wrap_dead(v.wrap_id))
         });
         if self.entries.len() > PLACED_TEX_CACHE_CAP * 2 {
             self.entries.clear();
@@ -266,39 +270,67 @@ fn placed_tex_shard(key: u64) -> usize {
     ((key ^ (key >> 16) ^ (key >> 33)) as usize) & (VIEW_CACHE_SHARDS - 1)
 }
 
-/// Monotonic `wrap_id` tombstone bitset: bit `wrap_id` is set in [`wrap_gone`]
-/// under `BUILDING.write()` when a wrap or span is removed. Because `wrap_id`s
-/// are strictly monotonic and cached buffer views always fit completely inside
-/// their wrap (`meta.missed_va == 0`), a cached buffer view remains valid
-/// across unrelated wrap additions until its own `wrap_id` is retired.
-static DEAD_WRAP_BITS: RwLock<Vec<AtomicU64>> = RwLock::new(Vec::new());
+/// Lock-free 2-level monotonic `wrap_id` tombstone bitset: bit `wrap_id` is set
+/// in [`wrap_gone`] under `BUILDING.write()` when a wrap or span is removed.
+/// Covers 33.5M monotonic wrap ids with zero lock acquisitions on the hot
+/// `VIEW_CACHE` / `PLACED_TEX_CACHE` lookup path; overflows cleanly to a fallback
+/// set beyond that.
+const DEAD_CHUNK_WORDS: usize = 1024;
+const DEAD_CHUNKS: usize = 512;
+static DEAD_WRAP_CHUNKS: [AtomicPtr<[AtomicU64; DEAD_CHUNK_WORDS]>; DEAD_CHUNKS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; DEAD_CHUNKS];
+static DEAD_WRAP_OVERFLOW: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
 
 fn mark_wrap_dead(wrap_id: u64) {
     if wrap_id == 0 {
         return;
     }
     let word = (wrap_id >> 6) as usize;
+    let chunk_idx = word >> 10;
     let mask = 1u64 << (wrap_id & 63);
-    {
-        let bits = DEAD_WRAP_BITS.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = bits.get(word) {
-            slot.fetch_or(mask, Ordering::Release);
-            return;
+    if chunk_idx < DEAD_CHUNKS {
+        let slot = &DEAD_WRAP_CHUNKS[chunk_idx];
+        let mut ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { AtomicU64::new(0) }; DEAD_CHUNK_WORDS]));
+            match slot.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never published.
+                    unsafe { drop(Box::from_raw(fresh)) };
+                    ptr = existing;
+                }
+            }
         }
+        // SAFETY: chunks installed in `DEAD_WRAP_CHUNKS` live for the process lifetime.
+        let chunk = unsafe { &*ptr };
+        chunk[word & (DEAD_CHUNK_WORDS - 1)].fetch_or(mask, Ordering::Release);
+        return;
     }
-    let mut bits = DEAD_WRAP_BITS.write().unwrap_or_else(|e| e.into_inner());
-    if bits.len() <= word {
-        let target = (word + 1).next_power_of_two().max(1024);
-        bits.resize_with(target, || AtomicU64::new(0));
-    }
-    bits[word].fetch_or(mask, Ordering::Release);
+    DEAD_WRAP_OVERFLOW
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(FxHashSet::default)
+        .insert(wrap_id);
 }
 
 #[inline]
 fn is_wrap_dead(wrap_id: u64) -> bool {
-    let bits = DEAD_WRAP_BITS.read().unwrap_or_else(|e| e.into_inner());
-    bits.get((wrap_id >> 6) as usize)
-        .is_some_and(|w| (w.load(Ordering::Acquire) & (1u64 << (wrap_id & 63))) != 0)
+    let word = (wrap_id >> 6) as usize;
+    let chunk_idx = word >> 10;
+    if chunk_idx < DEAD_CHUNKS {
+        let ptr = DEAD_WRAP_CHUNKS[chunk_idx].load(Ordering::Acquire);
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: chunks installed in `DEAD_WRAP_CHUNKS` live for the process lifetime.
+        return (unsafe { &*ptr }[word & (DEAD_CHUNK_WORDS - 1)].load(Ordering::Acquire) & (1u64 << (wrap_id & 63))) != 0;
+    }
+    DEAD_WRAP_OVERFLOW
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&wrap_id))
 }
 
 fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
@@ -308,6 +340,16 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
     if cached.wrap_id != 0 && is_wrap_dead(cached.wrap_id) {
         return None;
     }
+    let typed_view = match &cached.typed_view {
+        Some(w) => {
+            let tv = w.upgrade()?;
+            if tv.last_used.load(Ordering::Relaxed) != frame {
+                tv.last_used.store(frame, Ordering::Relaxed);
+            }
+            Some(tv)
+        }
+        None => None,
+    };
     if let Some(w) = &cached.owner {
         let t = w.upgrade()?;
         if t.is_evicted() {
@@ -344,6 +386,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         wrap_id: cached.wrap_id,
         texture,
         depth,
+        typed_view,
     })
 }
 
@@ -807,7 +850,7 @@ impl MetalHeap {
     }
 
     fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
-        let mut changed = Vec::new();
+        let mut changed = Vec::with_capacity(64);
         let mut scanned = 0u64;
         let key_diff = |slot_key: &AtomicU64, handle: u64| {
             // SAFETY: caller verified the region containing `[first, end)` is mapped,
@@ -816,6 +859,48 @@ impl MetalHeap {
             let expected = if (raw as u32) == VIEW_TAG { (raw >> 32) as u64 } else { 0 };
             slot_key.load(Ordering::Relaxed) ^ expected
         };
+        if step == 32 {
+            for &(first, last) in ranges {
+                let end = last.min(self.count);
+                if first >= end {
+                    continue;
+                }
+                let range = &self.keys[first as usize..end as usize];
+                scanned += range.len() as u64;
+                let mut index = first;
+                let mut handle = start + (u64::from(first) << 5);
+                let (blocks, tail) = range.as_chunks::<4>();
+                for block in blocks {
+                    let d0 = key_diff(&block[0], handle);
+                    let d1 = key_diff(&block[1], handle + 32);
+                    let d2 = key_diff(&block[2], handle + 64);
+                    let d3 = key_diff(&block[3], handle + 96);
+                    if (d0 | d1 | d2 | d3) != 0 {
+                        if d0 != 0 {
+                            changed.push((index, handle));
+                        }
+                        if d1 != 0 {
+                            changed.push((index + 1, handle + 32));
+                        }
+                        if d2 != 0 {
+                            changed.push((index + 2, handle + 64));
+                        }
+                        if d3 != 0 {
+                            changed.push((index + 3, handle + 96));
+                        }
+                    }
+                    index += 4;
+                    handle += 128;
+                }
+                for (lane, slot_key) in tail.iter().enumerate() {
+                    let at = handle + ((lane as u64) << 5);
+                    if key_diff(slot_key, at) != 0 {
+                        changed.push((index + lane as u32, at));
+                    }
+                }
+            }
+            return (changed, scanned);
+        }
         for &(first, last) in ranges {
             let end = last.min(self.count);
             if first >= end {
@@ -876,7 +961,7 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 8_192 {
+        let (changed, scanned) = if slots_n >= 32_768 {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
             let parts: Vec<(Vec<(u32, u64)>, u64)> = if ranges.len() >= workers {
@@ -1330,7 +1415,6 @@ impl MetalHeap {
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
-        self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = if wrap_id == 0 || *last_chunk_wrap == (chunk, wrap_id) {
             None
@@ -1436,7 +1520,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        self.set_typed_slot(index, None);
+        self.set_typed_slot(index, hit.typed_view);
         self.set(index, hit.entry, late, old_tex.as_ref());
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -1502,7 +1586,6 @@ impl MetalHeap {
             && (kind == 0 || (kind == super::inline::PLACED && !self.sampler))
             && meta.missed_va == 0
             && new_texback.is_none()
-            && new_typed_view.is_none()
             && (meta.cache_owner.is_some() || meta.cache_sampler || wrap_id != 0)
         {
             Some(CachedMetalView {
@@ -1517,10 +1600,23 @@ impl MetalHeap {
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
+                typed_view: new_typed_view.as_ref().map(Arc::downgrade),
             })
         } else {
             None
         };
+        if crate::metal::queue::stats_timing_on() {
+            let reason = if cached.is_some() {
+                0usize // cached on miss (cold insert)
+            } else if new_texback.is_some() {
+                1 // texback
+            } else if meta.missed_va != 0 {
+                2 // missed_va
+            } else {
+                3 // uncacheable (e.g. RTAS / null / kind != 0,PLACED)
+            };
+            super::note_metal_miss_reason(reason);
+        }
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
@@ -3286,6 +3382,7 @@ mod tests {
             owner: None,
             texture: None,
             depth: None,
+            typed_view: None,
             tex_root: 0,
             wrap_id: 0,
         };
@@ -3325,6 +3422,7 @@ mod tests {
             owner: None,
             texture: None,
             depth: None,
+            typed_view: None,
             tex_root: 0,
             wrap_id: wid,
         };
