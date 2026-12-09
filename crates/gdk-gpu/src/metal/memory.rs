@@ -114,6 +114,17 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
     }
     let chunk = split_chunk_bytes();
     let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let taken = take_deferred_covering_in(&mut map, va, chunk);
+    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    taken
+}
+
+/// [`take_deferred_covering`] on `map` with split chunk `chunk` (0: off).
+fn take_deferred_covering_in(
+    map: &mut BTreeMap<usize, (usize, bool)>,
+    va: usize,
+    chunk: usize,
+) -> Option<(usize, usize, bool)> {
     let (&s, &(l, locked)) = map.range(..=va).next_back()?;
     let end = s.saturating_add(l);
     if va < end {
@@ -122,7 +133,7 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
         // than one chunk (and 64 KiB aligned), promote only the aligned chunk
         // containing `va` and leave untouched prefix/suffix slices deferred so
         // they stay out of Metal's wired residency set.
-        if chunk > 0 && l > chunk && (s & 0xFFFF) == 0 && (l & 0xFFFF) == 0 {
+        if splits_into_chunks(s, l, chunk) {
             let rel = (va - s) & !(chunk - 1);
             let cs = s.saturating_add(rel);
             let ce = cs.saturating_add(chunk).min(end);
@@ -132,10 +143,8 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
             if ce < end {
                 map.insert(ce, (end - ce, locked));
             }
-            DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
             return Some((cs, ce - cs, locked));
         }
-        DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
         Some((s, l, locked))
     } else {
         None
@@ -165,6 +174,11 @@ pub(crate) fn defer_wrap(at: usize, len: usize) {
         DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
         removed
     };
+    // Promotion may wrap only one chunk of it (`take_deferred_covering`):
+    // keep the whole length so `unwrap(at, 0)` still covers every piece.
+    let mut splits = SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+    record_split(&mut splits, at, len, split_chunk_bytes());
+    drop(splits);
     for (s, l) in to_unlock {
         m.munlock_range(s, l);
     }
@@ -1041,7 +1055,8 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         drop(map);
         if let Some((ds, dl, locked)) = take_deferred_covering(va as usize) {
             DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
-            wrap(ds, dl);
+            // `wrap_one`: never split again, and keep `defer_wrap`'s record.
+            wrap_one(ds, dl);
             if locked && let Some(m) = super::metal() {
                 m.munlock_range(ds, dl);
             }
@@ -1061,7 +1076,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                 drop(map);
                 if let Some((ds, dl, locked)) = take_deferred_covering(next_va) {
                     DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
-                    wrap(ds, dl);
+                    wrap_one(ds, dl);
                     if locked && let Some(m) = super::metal() {
                         m.munlock_range(ds, dl);
                     }
@@ -1446,11 +1461,37 @@ static SPLITS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 /// if `at` was split, otherwise the single wrap starting at `at`.
 fn unwrap_len(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> usize {
     let mut splits = SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+    unwrap_len_in(&mut splits, map.get(&at).map(|w| w.len), at, len)
+}
+
+/// Whether a commit of `len` bytes at `at` is wrapped in `chunk`-sized
+/// pieces (`chunk` 0: never).
+fn splits_into_chunks(at: usize, len: usize, chunk: usize) -> bool {
+    chunk > 0 && len > chunk && (at & 0xFFFF) == 0 && (len & 0xFFFF) == 0
+}
+
+/// Records the commit `[at, at + len)` in `splits` if it is wrapped in pieces.
+fn record_split(splits: &mut BTreeMap<usize, usize>, at: usize, len: usize, chunk: usize) {
+    if splits_into_chunks(at, len, chunk) {
+        splits.insert(at, len);
+    } else {
+        splits.remove(&at);
+    }
+}
+
+/// [`unwrap_len`] on `splits`, where `wrap_at` is the length of the wrap
+/// starting at `at`, if any.
+fn unwrap_len_in(
+    splits: &mut BTreeMap<usize, usize>,
+    wrap_at: Option<usize>,
+    at: usize,
+    len: usize,
+) -> usize {
     if len == 0 {
         if let Some(whole) = splits.remove(&at) {
             return whole;
         }
-        return map.get(&at).map_or(1, |w| w.len);
+        return wrap_at.unwrap_or(1);
     }
     // Partial or full explicit-length unwrap: trim or remove any overlapping split record.
     if let Some(whole) = splits.remove(&at)
@@ -1612,7 +1653,7 @@ fn cold_unresident_pass(frame: u64) {
 /// wraps replace them (the memory was released and committed again).
 pub(crate) fn wrap(at: usize, len: usize) {
     let chunk = split_chunk_bytes();
-    if chunk > 0 && len > chunk && (at & 0xFFFF) == 0 && (len & 0xFFFF) == 0 {
+    if splits_into_chunks(at, len, chunk) {
         SPLITS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
         let mut a = at;
         let end = at.saturating_add(len);
@@ -2310,6 +2351,14 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     let Some(m) = super::metal() else {
         return;
     };
+    // `len == 0` frees the whole commit: resolve its length first, so the
+    // deferred pieces after `at` (`take_deferred_covering`) go with it.
+    let len = if len == 0 {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        unwrap_len(&map, at, 0)
+    } else {
+        len
+    };
     if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
         let to_unlock = {
             let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -2653,6 +2702,46 @@ pub(crate) fn debug_stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A CPU-only commit deferred with split wraps on, of which GPU work
+    /// promoted one middle chunk, is freed with `unwrap(at, 0)`: the whole
+    /// commit's length is recorded, so the deferred pieces before and after
+    /// the promoted chunk go too, not only the one starting at `at`.
+    #[test]
+    fn freeing_a_partly_promoted_split_commit_drops_every_deferred_piece() {
+        const MIB: usize = 1 << 20;
+        let (at, len, chunk) = (0x4000_0000, 8 * MIB, MIB);
+        let mut deferred = BTreeMap::new();
+        let mut splits = BTreeMap::new();
+        deferred.insert(at, (len, false));
+        record_split(&mut splits, at, len, chunk);
+
+        let promoted = take_deferred_covering_in(&mut deferred, at + 3 * MIB + 5, chunk);
+        assert_eq!(promoted, Some((at + 3 * MIB, MIB, false)));
+        let pieces: Vec<_> = deferred.iter().map(|(&s, &(l, _))| (s, l)).collect();
+        assert_eq!(pieces, [(at, 3 * MIB), (at + 4 * MIB, 4 * MIB)]);
+
+        // No wrap starts at `at`: only the middle chunk was wrapped.
+        let whole = unwrap_len_in(&mut splits, None, at, 0);
+        assert_eq!(whole, len);
+        remove_deferred_in(&mut deferred, at, whole);
+        assert!(deferred.is_empty(), "left deferred over freed memory: {deferred:?}");
+        assert!(splits.is_empty());
+    }
+
+    /// Commits that are not wrapped in pieces leave no record, and
+    /// `unwrap(at, 0)` covers the wrap starting at `at` as before.
+    #[test]
+    fn unsplit_commits_unwrap_the_wrap_at_their_start() {
+        const MIB: usize = 1 << 20;
+        let mut splits = BTreeMap::new();
+        record_split(&mut splits, 0x4000_0000, MIB, MIB); // one chunk
+        record_split(&mut splits, 0x4000_1000, 8 * MIB, MIB); // not 64 KiB aligned
+        record_split(&mut splits, 0x5000_0000, 8 * MIB, 0); // splitting off
+        assert!(splits.is_empty());
+        assert_eq!(unwrap_len_in(&mut splits, Some(2 * MIB), 0x4000_0000, 0), 2 * MIB);
+        assert_eq!(unwrap_len_in(&mut splits, None, 0x4000_0000, 0), 1);
+    }
 
     #[test]
     fn wrap_ages_split_at_60_300_and_1800_frames() {
