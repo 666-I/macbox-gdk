@@ -20,7 +20,7 @@ use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
-use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
+use super::xasync::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
@@ -433,13 +433,10 @@ fn spawn_workers(
                 let mut pcm = vec![0f32; MAX_FRAMES * 2];
                 while let Ok(job) = rx.recv() {
                     let stream = job.id.stream as usize;
-                    let result = run_job(
-                        job.id,
-                        job.payload,
-                        options,
-                        &mut decoders[stream],
-                        &mut pcm,
-                    );
+                    let decoder = &mut decoders[stream];
+                    let result = run_caught(job.id, || {
+                        run_job(job.id, job.payload, options, decoder, &mut pcm)
+                    });
                     {
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         st.results.push_back(result);
@@ -457,14 +454,9 @@ fn spawn_workers(
     (senders, handles)
 }
 
-fn run_job(
-    id: CommandId,
-    payload: JobPayload,
-    options: u32,
-    decoder: &mut Option<OpusDecoder>,
-    pcm: &mut [f32],
-) -> ApuResult {
-    let mut result = ApuResult {
+/// A result for command `id` with nothing decoded.
+fn new_result(id: CommandId) -> ApuResult {
+    ApuResult {
         id,
         state: 0,
         state_data: 0,
@@ -476,7 +468,32 @@ fn run_job(
         pitch: 1.0,
         input_length: 0,
         input: std::ptr::null(),
-    };
+    }
+}
+
+/// Runs a worker's job for command `id`. A panic fails that one command
+/// (`E_FAIL` in its result) instead of ending the worker: a dead worker
+/// would leave its streams' commands counted as queued with no result ever
+/// made, so their queues would stay full.
+fn run_caught(id: CommandId, job: impl FnOnce() -> ApuResult) -> ApuResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| {
+        let (stream, kind) = (id.stream, id.kind);
+        tracing::warn!(stream, kind, "APU job panicked; its command fails");
+        ApuResult {
+            error: E_FAIL,
+            ..new_result(id)
+        }
+    })
+}
+
+fn run_job(
+    id: CommandId,
+    payload: JobPayload,
+    options: u32,
+    decoder: &mut Option<OpusDecoder>,
+    pcm: &mut [f32],
+) -> ApuResult {
+    let mut result = new_result(id);
     match payload {
         JobPayload::Activate { channels } => {
             let stream = id.stream;
@@ -606,8 +623,17 @@ pub extern "system" fn XApuEnqueueCommand(
 
     if !connection.workers.is_empty() {
         let idx = stream % connection.workers.len();
-        if let Some(tx) = &connection.workers[idx] {
-            let _ = tx.send(WorkerJob { id, payload });
+        let sent = connection.workers[idx]
+            .as_ref()
+            .is_some_and(|tx| tx.send(WorkerJob { id, payload }).is_ok());
+        if !sent {
+            // No worker will make this command's result: take it back off the
+            // stream's queue (or it would stay full) and fail the call.
+            let mut state = lock(connection);
+            state.queued[stream] -= 1;
+            state.commands = state.commands.wrapping_sub(1);
+            tracing::warn!(stream, "APU worker gone; command not queued");
+            return E_FAIL;
         }
     } else {
         let result = {
@@ -1153,5 +1179,63 @@ mod tests {
         }
         assert_eq!((received, decoded_ok), (16, 8));
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn a_command_no_worker_takes_fails_and_leaves_the_queue_free() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 4,
+            commands_per_stream: 2,
+            memory: 0x1000,
+            frames_per_output: 0,
+            options: 1,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        // A worker that is gone (its thread ended): sends to it fail.
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        // SAFETY: the connection made above; nothing else uses it.
+        unsafe { (*handle).workers = vec![Some(tx)] };
+        let activate = Activate {
+            id: id(ACTIVATE, 1),
+            channels: 1,
+            init_length: 0,
+            init: std::ptr::null(),
+            start_pitch: 1.0,
+            processing_length: 0,
+            processing: std::ptr::null_mut(),
+        };
+        let command = (&raw const activate).cast();
+        let mut total = 0;
+        // More commands than the stream's queue holds: each fails, and none
+        // stays counted as queued (before, the first two returned S_OK with
+        // no result ever made, and every later one QUEUE_FULL).
+        for _ in 0..3 {
+            assert_eq!(XApuEnqueueCommand(handle, command, &mut total), E_FAIL);
+        }
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
+        // SAFETY: as above. Back to decoding on the caller's thread.
+        unsafe { (*handle).workers.clear() };
+        assert_eq!(XApuEnqueueCommand(handle, command, &mut total), S_OK);
+        assert_eq!(total, 1);
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 1);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn a_panicking_job_fails_only_its_command() {
+        let done = run_caught(id(NOTIFY, 2), || new_result(id(NOTIFY, 2)));
+        let error = done.error;
+        assert_eq!(error, S_OK);
+        let failed = run_caught(id(PROCESS, 2), || panic!("decoder bug"));
+        let (kind, stream, error, frames) =
+            (failed.id.kind, failed.id.stream, failed.error, failed.frames);
+        assert_eq!((kind, stream, error, frames), (PROCESS, 2, E_FAIL, 0));
     }
 }
