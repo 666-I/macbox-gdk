@@ -7608,8 +7608,7 @@ static void prune_empty_tex_heaps(void)
 {
     u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
     u64 alloc = device ? (u64)device.currentAllocatedSize : 0;
-    u64 margin = (ws >> 4) > (256ull << 20) ? (ws >> 4) : (256ull << 20);
-    NSUInteger keep_tex = (ws > margin && alloc >= ws - margin) ? 0 : 1;
+    NSUInteger keep_tex = (ws > 0 && alloc >= (ws * 3) / 4) ? 0 : 1;
     os_unfair_lock_lock(&tex_heap_lock);
     prune_heap_pool_locked(tex_heaps, keep_tex, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(tex_heaps_small, 0, &res_th_cnt, &res_th_bytes);

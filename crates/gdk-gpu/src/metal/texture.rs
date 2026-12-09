@@ -300,8 +300,7 @@ pub(crate) fn under_memory_pressure() -> bool {
         return true;
     }
     let alloc = super::metal().map_or(0, |m| m.current_allocated_bytes());
-    let margin = (ws >> 4).max(256 << 20);
-    ws > margin && alloc >= ws - margin
+    alloc >= ws.saturating_mul(3) / 4
 }
 
 /// A render target as `evict_unused` sees it in its pass over the textures.
@@ -466,8 +465,7 @@ pub(crate) fn evict_unused(frame: u64) {
         TOTAL_TEX_BYTES.store(lb.saturating_add(ub).saturating_add(tb), Ordering::Relaxed);
         let pressure_pct = if mid_mem { 45 } else { 50 };
         let alloc_b = super::metal().map_or(0, |m| m.current_allocated_bytes());
-        let margin = (ws >> 4).max(256 << 20);
-        let real_pressure = ws > margin && alloc_b >= ws - margin;
+        let real_pressure = ws > 0 && alloc_b >= ws.saturating_mul(3) / 4;
         let pressure = real_pressure
             || (ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(pressure_pct) / 100);
         if low_mem || pressure {
