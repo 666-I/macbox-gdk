@@ -26,6 +26,8 @@ mod crash;
 pub mod masked;
 pub mod wide;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 mod patch;
 pub mod prepare;
 #[cfg(any(windows, test))]

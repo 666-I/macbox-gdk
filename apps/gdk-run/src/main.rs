@@ -8,6 +8,7 @@ mod inspect;
 mod replay;
 mod run;
 mod shader;
+mod title_hooks;
 #[cfg(windows)]
 mod translate;
 
