@@ -253,13 +253,6 @@ impl Lower<'_> {
             self.mirror(inst);
             return Ok(());
         }
-        if matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
-            && self
-                .paired_bvh(b, i, inst)
-                .map_err(|w| unsupported(offset, w))?
-        {
-            return Ok(());
-        }
         // Deduplicate pure VGPR-only VALU instructions and read-only memory/image
         // loads when unguarded (`guards[b][i].is_none()`) and all inputs are
         // identical between lower and upper console lanes. Keeping lo == hi avoids
