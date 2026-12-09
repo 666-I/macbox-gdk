@@ -265,8 +265,16 @@ pub(crate) fn present(
         return;
     }
     {
+        static MAX_PENDING: OnceLock<u64> = OnceLock::new();
+        let cap = *MAX_PENDING.get_or_init(|| {
+            std::env::var("MACBOX_MAX_PENDING_PRESENTS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&n| (1..=3).contains(&n))
+                .unwrap_or(2)
+        });
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        while *pending >= 2 {
+        while *pending >= cap {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         *pending += 1;

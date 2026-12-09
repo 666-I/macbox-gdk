@@ -103,6 +103,9 @@ fn placed_buf_meta_from_shape(shape: super::inline::Shape) -> Option<PlacedBufMe
         return None;
     }
     let desc10: [u32; 10] = rest[..10].try_into().ok()?;
+    if desc10[1] == 11 {
+        return None;
+    }
     let words_at = if unordered { 2 } else { 4 };
     let is_typed = desc10[1] == 1 && desc10[0] != 0 && (desc10[8] & 1) == 0 && desc10[words_at + 3] == 0;
     if is_typed {
@@ -190,7 +193,6 @@ struct CachedMetalView {
     null_view: u64,
     tex_root: u64,
     wrap_id: u64,
-    wrap_epoch: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
@@ -264,11 +266,46 @@ fn placed_tex_shard(key: u64) -> usize {
     ((key ^ (key >> 16) ^ (key >> 33)) as usize) & (VIEW_CACHE_SHARDS - 1)
 }
 
+/// Monotonic `wrap_id` tombstone bitset: bit `wrap_id` is set in [`wrap_gone`]
+/// under `BUILDING.write()` when a wrap or span is removed. Because `wrap_id`s
+/// are strictly monotonic and cached buffer views always fit completely inside
+/// their wrap (`meta.missed_va == 0`), a cached buffer view remains valid
+/// across unrelated wrap additions until its own `wrap_id` is retired.
+static DEAD_WRAP_BITS: RwLock<Vec<AtomicU64>> = RwLock::new(Vec::new());
+
+fn mark_wrap_dead(wrap_id: u64) {
+    if wrap_id == 0 {
+        return;
+    }
+    let word = (wrap_id >> 6) as usize;
+    let mask = 1u64 << (wrap_id & 63);
+    {
+        let bits = DEAD_WRAP_BITS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = bits.get(word) {
+            slot.fetch_or(mask, Ordering::Release);
+            return;
+        }
+    }
+    let mut bits = DEAD_WRAP_BITS.write().unwrap_or_else(|e| e.into_inner());
+    if bits.len() <= word {
+        let target = (word + 1).next_power_of_two().max(1024);
+        bits.resize_with(target, || AtomicU64::new(0));
+    }
+    bits[word].fetch_or(mask, Ordering::Release);
+}
+
+#[inline]
+fn is_wrap_dead(wrap_id: u64) -> bool {
+    let bits = DEAD_WRAP_BITS.read().unwrap_or_else(|e| e.into_inner());
+    bits.get((wrap_id >> 6) as usize)
+        .is_some_and(|w| (w.load(Ordering::Acquire) & (1u64 << (wrap_id & 63))) != 0)
+}
+
 fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
     if cached.sampler != sampler {
         return None;
     }
-    if cached.wrap_id != 0 && cached.wrap_epoch != crate::metal::memory::wrap_epoch() {
+    if cached.wrap_id != 0 && is_wrap_dead(cached.wrap_id) {
         return None;
     }
     if let Some(w) = &cached.owner {
@@ -1477,7 +1514,6 @@ impl MetalHeap {
                 null_view,
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
                 wrap_id,
-                wrap_epoch: epoch_before,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
@@ -2075,14 +2111,17 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         View::Shader(resource, desc) | View::Unordered(resource, _, desc) => {
             let unordered = matches!(view, View::Unordered(..));
             if *resource == 0 {
-                if !unordered
-                    && crate::metal::bvh_builder::hw_rt_shaders_enabled()
+                let is_rtas = !unordered && desc.as_ref().is_some_and(|d| d[1] == 11);
+                if is_rtas
                     && let Some(d) = desc.as_ref()
-                    && d[1] == 11
                 {
                     let va = u64::from(d[4]) | (u64::from(d[5]) << 32);
-                    if let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
-                        .or_else(crate::metal::rt::null_tlas_header_va)
+                    if va != 0 {
+                        pages::name_holding(va, 1);
+                    }
+                    if crate::metal::bvh_builder::hw_rt_shaders_enabled()
+                        && let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
+                            .or_else(crate::metal::rt::null_tlas_header_va)
                     {
                         return Entry {
                             gpu: header_va,
@@ -2091,7 +2130,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                         };
                     }
                 }
-                meta.cache_sampler = true;
+                meta.cache_sampler = !is_rtas;
                 return null_view(desc.as_ref(), unordered);
             }
             match crate::resource::buffer_bytes(*resource as This) {
@@ -2112,6 +2151,24 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         // memory, a buffer's as a view of the memory's range.
         View::Placed(unordered, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if !*unordered && desc[1] == 11 {
+                let loc = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+                let va = if loc != 0 { loc } else { address };
+                if va != 0 {
+                    pages::name_holding(va, 1);
+                }
+                if crate::metal::bvh_builder::hw_rt_shaders_enabled()
+                    && let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
+                        .or_else(crate::metal::rt::null_tlas_header_va)
+                {
+                    return Entry {
+                        gpu: header_va,
+                        view: 0,
+                        metadata: 0,
+                    };
+                }
+                return null_view(desc[..10].try_into().ok(), false);
+            }
             if resource[0] == 1 {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let words: Option<[u32; 10]> = desc[..10].try_into().ok();
@@ -2901,6 +2958,7 @@ fn typed_view(
 /// returned so the caller drops them outside `SPANS`/`WRAPS` locks (their
 /// `Drop` buries the Metal handles once in-flight GPU work finishes).
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Arc<TypedView>> {
+    mark_wrap_dead(wrap_id);
     let mut views = forget_uses(wrap_id);
     if let Some(removed) = typed_shard(wrap_id)
         .write()
@@ -3229,7 +3287,6 @@ mod tests {
             texture: None,
             depth: None,
             tex_root: 0,
-            wrap_epoch: 0,
             wrap_id: 0,
         };
         let mut shard = PlacedTexShard::new();
@@ -3254,6 +3311,32 @@ mod tests {
         shard.trim(true);
         assert!(shard.entries.is_empty());
         assert_eq!(shard.prune_above, PLACED_TEX_CACHE_CAP);
+    }
+
+    #[test]
+    fn cached_buffer_view_survives_unrelated_wraps_and_drops_on_wrap_gone() {
+        let make = |wid: u64| CachedMetalView {
+            generation: 1,
+            sampler: false,
+            entry: Entry { gpu: 0x1000, view: 1, metadata: 64 },
+            words: [0; 4],
+            stride_val: 4,
+            null_view: 1,
+            owner: None,
+            texture: None,
+            depth: None,
+            tex_root: 0,
+            wrap_id: wid,
+        };
+        let target_wid = 777_001;
+        let sibling_wid = 777_002;
+        let a = make(target_wid);
+        let b = make(sibling_wid);
+        assert!(resolve_cached_entry(&a, false, 1).is_some());
+        assert!(resolve_cached_entry(&b, false, 1).is_some());
+        let _ = wrap_gone(target_wid);
+        assert!(resolve_cached_entry(&a, false, 2).is_none());
+        assert!(resolve_cached_entry(&b, false, 2).is_some());
     }
 
     #[cfg(macbox_dxc_metal)]

@@ -3771,6 +3771,9 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, sr
     let (Some((to, _)), Some((from, _))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) else {
         return;
     };
+    if len != 0 {
+        crate::metal::pages::name_holding(to as u64 + dst_offset, len);
+    }
     copy_memory(this, to as u64 + dst_offset, from as u64 + src_offset, len, 0);
 }
 

@@ -2021,11 +2021,34 @@ fn write_address(data: usize, index: usize, view: Option<&View>) {
     unsafe { ((data + 16 * index) as *mut [u32; 4]).write_unaligned(words) };
 }
 
+/// The 64-bit GPU virtual address of a raytracing acceleration structure SRV
+/// (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`, dimension 11).
+pub(super) fn rtas_location(view: &View) -> Option<u64> {
+    const RTAS: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == RTAS => {
+            Some(u64::from(desc[4]) | (u64::from(desc[5]) << 32))
+        }
+        View::Placed(false, _, desc) if desc[1] == RTAS => {
+            let loc = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+            Some(if loc != 0 {
+                loc
+            } else {
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The four dwords [`write_address`] leaves for a slot of `view`; `records`:
 /// a buffer view's dword 2 is its record count (in the macOS port:
 /// for programs that read a descriptor's dwords as data,
 /// `gdk_shader::emit::Options::descriptor_as_data`), else 0 as before.
 pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
+    if let Some(va) = view.and_then(rtas_location) {
+        return [va as u32, (va >> 32) as u32 & 0xFFFF, 0, 0];
+    }
     let address = view.and_then(buffer_range).map_or(0, |(a, _)| a);
     match view.and_then(texture_words) {
         Some(words) => words,
@@ -3750,6 +3773,20 @@ mod tests {
         assert_eq!((u64::from(lo) | u64::from(hi) << 32, two, three), (address, 4, 0));
         assert_eq!(address_words(Some(&view), false), [lo, hi, 0, 0], "as before without it");
         assert_eq!(address_words(None, true), [0; 4]);
+        // A raytracing acceleration structure SRV (`pResource == NULL`, dim 11)
+        // carries its 64-bit GPU VA in words 4-5 (`Location`).
+        let mut rtas = [0u32; 10];
+        rtas[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        (rtas[4], rtas[5]) = (address as u32, (address >> 32) as u32);
+        let rtas_view = View::Shader(0, Some(rtas));
+        assert_eq!(
+            address_words(Some(&rtas_view), true),
+            [address as u32, (address >> 32) as u32 & 0xFFFF, 0, 0]
+        );
+        assert_eq!(
+            address_words(Some(&rtas_view), false),
+            [address as u32, (address >> 32) as u32 & 0xFFFF, 0, 0]
+        );
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.

@@ -15,7 +15,8 @@
 use std::ffi::{CStr, OsString, c_char, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -36,39 +37,64 @@ macro_rules! host {
 }
 pub(crate) use host;
 
+#[derive(Clone)]
 struct Mount {
-    letter: u16,
     root: Vec<u16>,
     overlay: Option<Vec<u16>>,
 }
 
-/// Mounted drives: upper-case letter, host root, and optional read-only
-/// overlay root (UTF-16, no trailing separator, no NUL).
-static DRIVES: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+/// Bitmask of mounted drive letters (`bit (letter - 'A')`), checked lock-free
+/// before acquiring [`DRIVES`] so non-virtual host paths take zero locks.
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<Mount>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+/// Mounted drives indexed by `(letter - 'A')` (`0..26`): host root and optional
+/// read-only overlay root (UTF-16, no trailing separator, no NUL).
+static DRIVES: RwLock<[Option<Mount>; 26]> = RwLock::new([const { None }; 26]);
+
+fn drives_read() -> RwLockReadGuard<'static, [Option<Mount>; 26]> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_write() -> RwLockWriteGuard<'static, [Option<Mount>; 26]> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn drive_index(letter: u8) -> Option<usize> {
+    letter
+        .is_ascii_alphabetic()
+        .then(|| usize::from(letter.to_ascii_uppercase() - b'A'))
+}
+
+#[inline]
+fn is_mounted(index: usize) -> bool {
+    MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << index) != 0
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
-    if let Some(m) = drives.iter().find(|m| m.root == wide && m.overlay.is_none()) {
-        return char::from_u32(m.letter.into());
+    let mut drives = drives_write();
+    if let Some(idx) = drives
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|m| m.root == wide && m.overlay.is_none()))
+    {
+        return Some((b'A' + idx as u8) as char);
     }
     // SAFETY: no arguments.
     let host = unsafe { GetLogicalDrives() };
     let letter = (b'D'..=b'Z').rev().find(|&l| {
-        host >> (l - b'A') & 1 == 0 && !drives.iter().any(|m| m.letter == u16::from(l))
+        let idx = usize::from(l - b'A');
+        host >> idx & 1 == 0 && drives[idx].is_none()
     })?;
+    let idx = usize::from(letter - b'A');
     tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
-    drives.push(Mount {
-        letter: letter.into(),
+    drives[idx] = Some(Mount {
         root: wide,
         overlay: None,
     });
+    MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
     Some(letter.into())
 }
 
@@ -86,13 +112,12 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
-    let mut drives = drives();
-    drives.retain(|m| u32::from(m.letter) != u32::from(letter));
-    drives.push(Mount {
-        letter: letter as u16,
+    let mut drives = drives_write();
+    drives[index as usize] = Some(Mount {
         root: root_wide(root),
         overlay: None,
     });
+    MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
 /// Attaches a read-only overlay folder to an already-mounted virtual drive
@@ -101,9 +126,15 @@ pub fn mount_at(letter: char, root: &Path) {
 /// of the base root; missing paths fall back to the base root unchanged.
 pub fn mount_overlay(letter: char, overlay: &Path) {
     let letter = letter.to_ascii_uppercase();
+    let Some(index) = u32::from(letter)
+        .checked_sub(u32::from('A'))
+        .filter(|i| *i < 26)
+    else {
+        return;
+    };
     let wide = root_wide(overlay);
-    let mut drives = drives();
-    let Some(entry) = drives.iter_mut().find(|m| u32::from(m.letter) == u32::from(letter)) else {
+    let mut drives = drives_write();
+    let Some(entry) = drives[index as usize].as_mut() else {
         tracing::warn!(drive = %letter, overlay = %overlay.display(), "virtual drive overlay ignored: drive not mounted");
         return;
     };
@@ -168,6 +199,9 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
         out.push(backslash);
         out.extend_from_slice(part);
     }
+    if out.last() == Some(&u16::from(b':')) {
+        out.push(backslash);
+    }
     out
 }
 
@@ -213,17 +247,21 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let (root, overlay) = {
-        let drives = drives();
-        let entry = drives.iter().find(|m| m.letter == letter)?;
+    let idx = u8::try_from(letter).ok().and_then(drive_index)?;
+    if !is_mounted(idx) {
+        return None;
+    }
+    let tail = &rest[2..];
+    let overlay_hit = {
+        let drives = drives_read();
+        let entry = drives[idx].as_ref()?;
+        if entry.overlay.is_none() || !has_subpath(tail) {
+            return Some(join_root(prefix, &entry.root, tail));
+        }
         (entry.root.clone(), entry.overlay.clone())
     };
-    let tail = &rest[2..];
-    if let Some(overlay_root) = overlay.as_deref()
-        && has_subpath(tail)
-    {
+    let (root, overlay) = overlay_hit;
+    if let Some(overlay_root) = overlay.as_deref() {
         let candidate = join_root(prefix, overlay_root, tail);
         let os = OsString::from_wide(&candidate[..candidate.len() - 1]);
         if Path::new(&os).try_exists().unwrap_or(false) {
@@ -647,11 +685,60 @@ fn failed_read(buffer: *mut u8, len: u32, error: u32) {
 }
 
 /// The host CRT reads large requests straight into the caller's buffer.
+/// Bounce through a 1 MiB thread-local scratch buffer so `kernel_will_write`
+/// (`watch::GUARDS`) only wraps fast in-memory copies instead of file I/O.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = gdk_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
-    )
+    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let total = size.saturating_mul(count);
+    if buffer.is_null() || total == 0 {
+        return read(buffer, size, count, stream);
+    }
+    const CHUNK: usize = 1 << 20;
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let cap = total.min(CHUNK);
+    let read_into = |beside: &mut Vec<u8>| -> usize {
+        if beside.len() < cap {
+            if beside.capacity() < cap {
+                beside.reserve_exact(cap - beside.len());
+            }
+            beside.resize(cap, 0);
+        }
+        let mut done = 0usize;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read(beside.as_mut_ptr(), 1, want, stream);
+            if n > 0 {
+                let _writing = gdk_gpu::kernel_will_write(buffer as usize + done, n);
+                // SAFETY: `buffer` has room for `size * count` bytes and `done + n <= total`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n);
+                }
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        if beside.capacity() > CHUNK {
+            beside.clear();
+            beside.shrink_to(CHUNK);
+        }
+        done / size
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut beside) => read_into(&mut beside),
+            Err(_) => {
+                let mut beside = Vec::new();
+                read_into(&mut beside)
+            }
+        })
+        .unwrap_or_else(|_| {
+            let mut beside = Vec::new();
+            read_into(&mut beside)
+        })
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {

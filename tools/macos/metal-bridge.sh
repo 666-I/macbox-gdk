@@ -1272,7 +1272,15 @@ static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
-        if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
+        static int vsync_cfg = -1;
+        if (vsync_cfg < 0) {
+            const char *vs = getenv("MACBOX_METAL_VSYNC");
+            vsync_cfg = !(vs && (!strcmp(vs, "0") || !strcmp(vs, "off") || !strcmp(vs, "false")));
+        }
+        if (!vsync_cfg && [layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
+            layer.displaySyncEnabled = NO;
+        }
+        if ((mfx_fg_enabled || !vsync_cfg) && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
@@ -1912,6 +1920,9 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
+static _Atomic int fg_inflight_drawables;
+static _Atomic u64 fg_present_prev_ns;
+static _Atomic u64 fg_present_ema_us;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -2357,6 +2368,19 @@ static void present_fit_rect(
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
+// Tracks in-flight GPU present command buffers so `want_fg` backs off only when
+// GPU execution itself falls behind, without letting late asynchronous post-scanout
+// `addPresentedHandler:` callbacks disable MetalFX 2x Frame Generation.
+static void track_drawable_gpu(id<MTLCommandBuffer> cb)
+{
+    if (!cb) return;
+    atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _done) {
+        (void)_done;
+        atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
+    }];
+}
+
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
@@ -2368,9 +2392,19 @@ static NTSTATUS present(void *p)
         atomic_store(&hud_waiting_pipelines, waiting);
         if (a->refit & 1ull) fit_layer();
         u64 asked = now_ns();
+        u64 prev_p = atomic_exchange_explicit(&fg_present_prev_ns, asked, memory_order_relaxed);
+        u64 ema_us = atomic_load_explicit(&fg_present_ema_us, memory_order_relaxed);
+        if (prev_p > 0 && asked > prev_p) {
+            u64 dt_us = (asked - prev_p) / 1000;
+            if (dt_us > 500000) dt_us = 500000;
+            ema_us = (ema_us == 0) ? dt_us : (ema_us * 3 + dt_us) / 4;
+            atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
+        }
+        int inflight = atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire);
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                       && (inflight <= 1 || (inflight == 2 && ema_us < 85000)));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2476,9 +2510,19 @@ static NTSTATUS present(void *p)
                                 float dt = (fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
                                 if (dt > 0.25f) dt = 0.25f;
-                                double half_dt = fg_ema_dt * 0.35;
+                                static double pace_ratio = -1.0;
+                                if (pace_ratio < 0.0) {
+                                    const char *pr = getenv("MACBOX_FG_PACE_RATIO");
+                                    double v = pr ? atof(pr) : 0.48;
+                                    pace_ratio = (v >= 0.20 && v <= 0.55) ? v : 0.48;
+                                }
+                                // Cap `afterMinimumDuration` to 15.5 ms (< 1 60Hz VSync tick) when base frames
+                                // exceed 36 ms so WindowServer releases the real drawable on the immediate next
+                                // VSync (`present_ms < 1 ms`) while keeping 2x FG active every single frame.
+                                double half_dt = fg_ema_dt * pace_ratio;
+                                double max_hold = (fg_ema_dt >= 0.036) ? 0.0155 : 0.022;
                                 if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > 0.014) half_dt = 0.014;
+                                if (half_dt > max_hold) half_dt = max_hold;
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
@@ -2596,6 +2640,7 @@ static NTSTATUS present(void *p)
                                         atomic_fetch_add(gpu_word, cb_ns);
                                     }
                                 }];
+                                track_drawable_gpu(cb_interp);
                                 [cb_interp presentDrawable:drawable_interp];
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
@@ -2697,6 +2742,7 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
+        track_drawable_gpu(commands);
         if (fg_paced_real) {
             [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         } else {
@@ -3832,6 +3878,11 @@ static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
 static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
 static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
 
+static int dispatch_may_write_buffers(u64 header)
+{
+    return !(header & K_DISPATCH_HAS_WRITE_MASK) || (header & K_DISPATCH_WRITE_BUF);
+}
+
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules but for a mesh
 // record's y and z, which are no counts here): vertex and index counts to
@@ -4957,9 +5008,9 @@ static NTSTATUS submit(void *p)
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        // Batch all kind-2 K_INDIRECTs across barrier-free compute dispatches,
-                        // texture-only barriers (K_BARRIER_NO_IND), and texture-only UAV clears,
-                        // cutting redundant clamp + MTLFence compute encoder splits.
+                        // Batch indirect dispatches only until a command can write
+                        // a later argument or count buffer. A buffer-writing
+                        // indirect dispatch can still have its own records clamped.
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
@@ -4967,7 +5018,8 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if ((skind == K_DISPATCH && sl == 12)
+                                if (dispatch_may_write_buffers(sh)) break;
+                            } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
                                        || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                        || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                 // Cannot modify indirect argument buffers: safe to look past.
@@ -5006,7 +5058,8 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if ((skind == K_DISPATCH && sl == 12)
+                                    if (dispatch_may_write_buffers(sh)) break;
+                                } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
                                            || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                            || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                     // Cannot modify indirect argument buffers: keep scanning.
