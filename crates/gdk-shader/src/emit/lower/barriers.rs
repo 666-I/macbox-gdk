@@ -355,3 +355,122 @@ pub(crate) fn once_per_lane(p: &Program) -> Vec<bool> {
         })
         .collect()
 }
+
+/// Returns the `(block, inst)` sites of `s_barrier` and `s_waitcnt_vscnt`
+/// instructions that genuinely require a device UAV memory fence (`dx.op.barrier`
+/// bit 2). Pure-LDS barriers before a shader's final UAV store (or after all
+/// memory accesses) only need `mem_threadgroup` (`1 | 8`).
+pub(super) fn uav_fence_sites(
+    p: &Program,
+    writes_uavs: bool,
+    device_sync: bool,
+) -> super::Set<(usize, usize)> {
+    let mut sites = super::Set::default();
+    if !writes_uavs {
+        return sites;
+    }
+    let is_sync = |inst: &crate::ir::Inst| {
+        matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier"
+            || matches!(inst.fields, Fields::Sop { .. }) && inst.name() == "s_waitcnt_vscnt"
+    };
+    if device_sync {
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if is_sync(inst) {
+                    sites.insert((b, i));
+                }
+            }
+        }
+        return sites;
+    }
+    let is_uav_write = |inst: &crate::ir::Inst| {
+        matches!(
+            inst.fields,
+            Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+        ) && (inst.name().contains("store") || inst.name().contains("atomic"))
+    };
+    let is_mem_op = |inst: &crate::ir::Inst| {
+        matches!(
+            inst.fields,
+            Fields::Image { .. }
+                | Fields::Buffer { .. }
+                | Fields::Flat { .. }
+                | Fields::Smem { .. }
+        )
+    };
+    let n = p.blocks.len();
+    let block_write: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(is_uav_write))
+        .collect();
+    let block_mem: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(is_mem_op))
+        .collect();
+    let mut write_in = vec![false; n];
+    let mut write_out = block_write.clone();
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let incoming = p.blocks[b].preds.iter().any(|&pred| write_out[pred]);
+            if incoming && !write_in[b] {
+                write_in[b] = true;
+                changed = true;
+            }
+            let outgoing = write_in[b] || block_write[b];
+            if outgoing && !write_out[b] {
+                write_out[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut mem_out = vec![false; n];
+    let mut mem_in = block_mem.clone();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let outgoing = p.blocks[b]
+                .exit
+                .successors()
+                .into_iter()
+                .any(|s| mem_in[s]);
+            if outgoing && !mem_out[b] {
+                mem_out[b] = true;
+                changed = true;
+            }
+            let incoming = mem_out[b] || block_mem[b];
+            if incoming && !mem_in[b] {
+                mem_in[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut seen_write = write_in[b];
+        let mut write_before = Vec::with_capacity(block.insts.len());
+        for inst in &block.insts {
+            write_before.push(seen_write);
+            if is_uav_write(inst) {
+                seen_write = true;
+            }
+        }
+        let mut seen_mem = mem_out[b];
+        for (i, inst) in block.insts.iter().enumerate().rev() {
+            if is_sync(inst) && write_before[i] && seen_mem {
+                sites.insert((b, i));
+            }
+            if is_mem_op(inst) {
+                seen_mem = true;
+            }
+        }
+    }
+    sites
+}

@@ -6674,24 +6674,25 @@ static NTSTATUS submit(void *p)
                 if (mode == 0) {
                     if (!ca.w) break;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
+                    if (compute_dirty & 1) [compute memoryBarrierWithResources:&r count:1];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
-                    [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
+                    [compute setBuffer:(id<MTLBuffer>)r offset:o[2] atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     GPROF_TAG(4);
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    compute_dirty = 0;
+                    [compute memoryBarrierWithResources:&r count:1];
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
+                    if (compute_dirty & 2) [compute memoryBarrierWithResources:&r count:1];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
-                    [compute setTexture:OBJ(o[1]) atIndex:0];
+                    [compute setTexture:(id<MTLTexture>)r atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:0];
                     if (mode <= 3) {
                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, 1)
@@ -6701,8 +6702,7 @@ static NTSTATUS submit(void *p)
                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     }
                     GPROF_TAG(4);
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    compute_dirty = 0;
+                    [compute memoryBarrierWithResources:&r count:1];
                 }
                 break;
             }

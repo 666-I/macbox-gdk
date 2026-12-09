@@ -369,56 +369,90 @@ impl Lower<'_> {
         let mut child = [none; 4];
         let mut key = [zero; 4];
         let fast = self.x.mac.fast_math;
-        let inv_pos = if fast {
-            std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero))
-        } else {
-            [is16; 3]
-        };
         if fast {
-            for i in 0..4 {
-                let mut b = [zero; 6];
-                for (j, x) in b.iter_mut().enumerate() {
-                    let wide = self.as_float(w[4 + 6 * i + j]);
-                    let half = w[4 + 3 * i + j / 2];
-                    let half = if j % 2 == 1 {
-                        let k16 = self.s.m.i32(16);
-                        self.s.m.bin(c, Bin::LShr, half, k16)
-                    } else {
-                        half
-                    };
-                    let half = self.f16_to_f32(c, half);
-                    *x = self.s.m.select(c, is16, half, wide);
+            let inv_pos: [V; 3] =
+                std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero));
+            let b16 = self.s.m.new_block();
+            let b32 = self.s.m.new_block();
+            let merge = self.s.m.new_block();
+            self.s.m.terminate(c, super::Term::CondBr(is16, b16, b32));
+            let eval_branch = |l: &mut Self, blk: usize, is_f16: bool| -> [V; 4] {
+                l.cur = blk;
+                let mut ch = [none; 4];
+                let mut ky = [zero; 4];
+                for i in 0..4 {
+                    let mut b = [zero; 6];
+                    for (j, x) in b.iter_mut().enumerate() {
+                        *x = if is_f16 {
+                            let half = w[4 + 3 * i + j / 2];
+                            let half = if j % 2 == 1 {
+                                let k16 = l.s.m.i32(16);
+                                l.s.m.bin(blk, Bin::LShr, half, k16)
+                            } else {
+                                half
+                            };
+                            l.f16_to_f32(blk, half)
+                        } else {
+                            l.as_float(w[4 + 6 * i + j])
+                        };
+                    }
+                    let (mut near, mut far) = (zero, ray.extent);
+                    for a in 0..3 {
+                        // Use `(b - origin) * inv` rather than `fmad(b, inv, -origin*inv)`:
+                        // for horizontal/axis-aligned rays (`dir == 0`, `inv = ±inf`),
+                        // `fmad` turns every positive box coord into `+inf + -inf = NaN`.
+                        let dlo = l.s.m.bin(blk, Bin::Sub, b[a], ray.origin[a]);
+                        let dhi = l.s.m.bin(blk, Bin::Sub, b[3 + a], ray.origin[a]);
+                        let tlo = l.s.m.bin(blk, Bin::Mul, dlo, ray.inv[a]);
+                        let thi = l.s.m.bin(blk, Bin::Mul, dhi, ray.inv[a]);
+                        let n = l.s.m.select(blk, inv_pos[a], tlo, thi);
+                        let x = l.s.m.select(blk, inv_pos[a], thi, tlo);
+                        // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from
+                        // in-plane `0 * inf` while keeping finite slab bounds.
+                        near = l.binary(35, n, near);
+                        far = l.binary(36, x, far);
+                    }
+                    let hit = l.s.m.cmp(blk, pred::OLE, near, far);
+                    // Ordered box-validity check (`min <= max` per axis): rejects
+                    // NaN/degenerate/empty BVH4 child slots that IEEE FMax/FMin
+                    // would otherwise drop and misreport as `hit = (0 <= extent)`.
+                    let vx = l.s.m.cmp(blk, pred::OLE, b[0], b[3]);
+                    let vy = l.s.m.cmp(blk, pred::OLE, b[1], b[4]);
+                    let vz = l.s.m.cmp(blk, pred::OLE, b[2], b[5]);
+                    let vxy = l.s.m.bin(blk, Bin::And, vx, vy);
+                    let valid = l.s.m.bin(blk, Bin::And, vxy, vz);
+                    let hit = l.s.m.bin(blk, Bin::And, hit, valid);
+                    ch[i] = l.s.m.select(blk, hit, w[i], none);
+                    ky[i] = near;
                 }
-                let (mut near, mut far) = (zero, ray.extent);
-                for a in 0..3 {
-                    // Use `(b - origin) * inv` rather than `fmad(b, inv, -origin*inv)`:
-                    // for horizontal/axis-aligned rays (`dir == 0`, `inv = ±inf`),
-                    // `fmad` turns every positive box coord into `+inf + -inf = NaN`.
-                    let dlo = self.s.m.bin(c, Bin::Sub, b[a], ray.origin[a]);
-                    let dhi = self.s.m.bin(c, Bin::Sub, b[3 + a], ray.origin[a]);
-                    let tlo = self.s.m.bin(c, Bin::Mul, dlo, ray.inv[a]);
-                    let thi = self.s.m.bin(c, Bin::Mul, dhi, ray.inv[a]);
-                    let n = self.s.m.select(c, inv_pos[a], tlo, thi);
-                    let x = self.s.m.select(c, inv_pos[a], thi, tlo);
-                    // Hardware FMax/FMin (IEEE minNum/maxNum) drops NaN from
-                    // in-plane `0 * inf` while keeping finite slab bounds.
-                    near = self.binary(35, n, near);
-                    far = self.binary(36, x, far);
+                // GPURT's network: a valid child moves before a farther or invalid one.
+                for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+                    let valid_b = l.s.m.cmp(blk, pred::NE, ch[b], none);
+                    let closer = l.s.m.cmp(blk, pred::OLT, ky[b], ky[a]);
+                    let move_b = l.s.m.bin(blk, Bin::And, valid_b, closer);
+                    let invalid_a = l.s.m.cmp(blk, pred::EQ, ch[a], none);
+                    let swap = l.s.m.bin(blk, Bin::Or, move_b, invalid_a);
+                    let (ca, cb) = (ch[a], ch[b]);
+                    ch[a] = l.s.m.select(blk, swap, cb, ca);
+                    ch[b] = l.s.m.select(blk, swap, ca, cb);
+                    let (ka, kb) = (ky[a], ky[b]);
+                    ky[a] = l.s.m.select(blk, swap, kb, ka);
+                    ky[b] = l.s.m.select(blk, swap, ka, kb);
                 }
-                let hit = self.s.m.cmp(c, pred::OLE, near, far);
-                // Ordered box-validity check (`min <= max` per axis): rejects
-                // NaN/degenerate/empty BVH4 child slots that IEEE FMax/FMin
-                // would otherwise drop and misreport as `hit = (0 <= extent)`.
-                let vx = self.s.m.cmp(c, pred::OLE, b[0], b[3]);
-                let vy = self.s.m.cmp(c, pred::OLE, b[1], b[4]);
-                let vz = self.s.m.cmp(c, pred::OLE, b[2], b[5]);
-                let vxy = self.s.m.bin(c, Bin::And, vx, vy);
-                let valid = self.s.m.bin(c, Bin::And, vxy, vz);
-                let hit = self.s.m.bin(c, Bin::And, hit, valid);
-                child[i] = self.s.m.select(c, hit, w[i], none);
-                key[i] = near;
-            }
-        } else {
+                l.s.m.terminate(blk, super::Term::Br(merge));
+                ch
+            };
+            let c16 = eval_branch(self, b16, true);
+            let c32 = eval_branch(self, b32, false);
+            self.cur = merge;
+            let i32t = self.s.t.i32;
+            return std::array::from_fn(|i| {
+                let p = self.s.m.phi(merge, i32t);
+                self.s.m.set_phi(p, vec![(c16[i], b16), (c32[i], b32)]);
+                p
+            });
+        }
+        {
         for i in 0..4 {
             // min xyz, max xyz.
             let mut b = [zero; 6];
@@ -553,8 +587,10 @@ impl Lower<'_> {
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
         let fast = self.x.mac.fast_math;
-        let neg_sx = if fast { self.s.m.bin(c, Bin::Sub, zero, sx) } else { zero };
-        let neg_sy = if fast { self.s.m.bin(c, Bin::Sub, zero, sy) } else { zero };
+        // Canonical LLVM 3.7 fneg (`fsub -0.0, x`) folds into hardware FMA source-negate modifiers.
+        let neg_zero = self.s.m.f32((-0.0f32).to_bits());
+        let neg_sx = if fast { self.s.m.bin(c, Bin::Sub, neg_zero, sx) } else { zero };
+        let neg_sy = if fast { self.s.m.bin(c, Bin::Sub, neg_zero, sy) } else { zero };
         let sheared = |l: &mut Self, v: [V; 3]| -> [V; 3] {
             let rel: [V; 3] = std::array::from_fn(|k| l.s.m.bin(c, Bin::Sub, v[k], ray.origin[k]));
             let r = perm(l, rel);
@@ -578,7 +614,7 @@ impl Lower<'_> {
         let edge = |l: &mut Self, p: [V; 3], q: [V; 3]| {
             if fast {
                 let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
-                let nn = l.s.m.bin(c, Bin::Sub, zero, n);
+                let nn = l.s.m.bin(c, Bin::Sub, neg_zero, n);
                 l.fmad(p[0], q[1], nn)
             } else {
                 let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
@@ -600,11 +636,17 @@ impl Lower<'_> {
         let inside = self.s.m.bin(c, Bin::Or, ge, le);
         let vw = self.s.m.bin(c, Bin::Add, v, ww);
         let det = self.s.m.bin(c, Bin::Add, u, vw);
-        let ua = self.s.m.bin(c, Bin::Mul, u, a[2]);
-        let vb = self.s.m.bin(c, Bin::Mul, v, b[2]);
-        let wc = self.s.m.bin(c, Bin::Mul, ww, cc[2]);
-        let uv = self.s.m.bin(c, Bin::Add, ua, vb);
-        let tnum = self.s.m.bin(c, Bin::Add, uv, wc);
+        let tnum = if fast {
+            let wc = self.s.m.bin(c, Bin::Mul, ww, cc[2]);
+            let vbwc = self.fmad(v, b[2], wc);
+            self.fmad(u, a[2], vbwc)
+        } else {
+            let ua = self.s.m.bin(c, Bin::Mul, u, a[2]);
+            let vb = self.s.m.bin(c, Bin::Mul, v, b[2]);
+            let wc = self.s.m.bin(c, Bin::Mul, ww, cc[2]);
+            let uv = self.s.m.bin(c, Bin::Add, ua, vb);
+            self.s.m.bin(c, Bin::Add, uv, wc)
+        };
         // t >= 0: the numerator has the denominator's sign (0 misses).
         let side = |l: &mut Self, p: u8, q: u8| {
             let x = l.s.m.cmp(c, p, det, zero);

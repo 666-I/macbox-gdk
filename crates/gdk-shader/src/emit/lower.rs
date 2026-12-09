@@ -519,6 +519,7 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    uav_barriers: Set<(usize, usize)>,
     /// The program synchronizes across threadgroups through device memory
     /// (globally coherent loads/stores, cache invalidations, or standalone
     /// `s_waitcnt_vscnt 0` with buffer/global atomics): UAV accesses use
@@ -1223,6 +1224,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            uav_barriers: barriers::uav_fence_sites(p, writes_uavs, device_sync),
             device_sync,
             heap: [false; 2],
             heap_domains: 0,
@@ -2091,6 +2093,13 @@ impl<'a> Lower<'a> {
         };
         self.s.m.read_only_buffers =
             !self.writes_uavs && self.s.memory_dirty.is_none() && !self.heap[1];
+        if !self.device_sync && self.s.memory_dirty.is_none() && self.uav_barriers.is_empty() {
+            for &(_, h) in &self.s.root_srvs {
+                if !self.s.m.immutable_handles.contains(&h) {
+                    self.s.m.immutable_handles.push(h);
+                }
+            }
+        }
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,
@@ -4529,8 +4538,8 @@ impl<'a> Lower<'a> {
     /// Thread-group sync with a shared-memory fence, and a UAV fence when
     /// the program writes UAVs (the waits before an s_barrier make those
     /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    fn group_barrier(&mut self, uav_fence: bool) {
+        let mode = if uav_fence { 1 | 2 | 8 } else { 1 | 8 };
         self.barrier_with(self.cur, mode);
     }
 
@@ -4585,7 +4594,7 @@ impl<'a> Lower<'a> {
                     || name.contains("permute"));
         let r = match &inst.fields {
             Fields::Sop { .. } if name == "s_waitcnt_vscnt" => {
-                if self.writes_uavs {
+                if self.uav_barriers.contains(&(b, i)) {
                     self.barrier_with(self.cur, 2);
                 }
                 Ok(())
@@ -4593,7 +4602,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                self.group_barrier(self.uav_barriers.contains(&(b, i)));
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),

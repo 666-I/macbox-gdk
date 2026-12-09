@@ -1867,6 +1867,10 @@ pub(crate) struct Pins {
     /// Unique `wrap_id`s of every wrap/span translated into this segment,
     /// checked against [`REMOVED_RING`] in [`segment_valid`].
     wrap_ids: std::collections::HashSet<u64>,
+    /// 1-entry MRU skipping both `HashSet::insert`s on repeated translations
+    /// hitting the same wrap.
+    last_handle: super::Handle,
+    last_wrap_id: u64,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
@@ -2017,6 +2021,11 @@ fn note_short_root(end: usize) {
 fn collect(handle: super::Handle, wrap_id: u64) {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut() {
+            if pins.last_handle == handle && pins.last_wrap_id == wrap_id {
+                return;
+            }
+            pins.last_handle = handle;
+            pins.last_wrap_id = wrap_id;
             if wrap_id != 0 {
                 pins.wrap_ids.insert(wrap_id);
             }
