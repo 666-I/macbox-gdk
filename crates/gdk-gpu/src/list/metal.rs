@@ -793,6 +793,14 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
+    let trace = crate::metal::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
+    record_with_pins(this, f);
+    if let Some((counts, started)) = trace {
+        counts.list(started.elapsed());
+    }
+}
+
+fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
@@ -2884,6 +2892,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             mv_scale = ?desc.mv_scale,
             pre_exposure = desc.pre_exposure,
             sharpness = desc.sharpness,
+            near_plane = desc.near_plane,
+            far_plane = desc.far_plane,
+            fov_deg = desc.fov_deg,
+            delta_time = desc.delta_time,
             flags = format_args!("{:#x}", desc.flags),
             "MetalFX upscaling first dispatch"
         );
@@ -2920,6 +2932,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.mv_scale,
             desc.pre_exposure,
             desc.sharpness,
+            [desc.near_plane, desc.far_plane, desc.fov_deg, desc.delta_time],
             desc.flags,
         );
         r.current.stream.barrier();

@@ -322,7 +322,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// The Metal pipeline (`MACBOX_GPU=metal`), queued on first use and waited for
 /// within the per-frame budget just like [`ready`].
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
+    let trace = crate::metal::frame_trace::counters().and_then(|counts| {
+        counts.pipeline_request();
+        p.made.get().is_none().then(|| (counts, Instant::now()))
+    });
     let _ = ready(p);
+    if let Some((counts, start)) = trace {
+        counts.pending_pipeline(start.elapsed());
+    }
     p.metal.get()?.as_ref()
 }
 

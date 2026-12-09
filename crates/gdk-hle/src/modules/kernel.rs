@@ -383,6 +383,70 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
+/// The title's own `argc`/`argv`, set by `set_title_argv`: the host CRT's
+/// are those of MacBox's command line (`gdk-run run <exe> ... -- <args>`).
+static TITLE_ARGV: std::sync::OnceLock<(i32, usize)> = std::sync::OnceLock::new();
+
+/// Gives the title `argv` = `[exe, args...]` in place of MacBox's command
+/// line (opt-in, `MACBOX_TITLE_ARGV=1`). A title that tests `argv[1]`
+/// itself otherwise sees `run`.
+pub fn set_title_argv(exe: &str, args: &[String]) {
+    let strings: Vec<*mut i8> = std::iter::once(exe)
+        .chain(args.iter().map(String::as_str))
+        .map(|s| {
+            let c = std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default();
+            c.into_raw()
+        })
+        .chain(std::iter::once(std::ptr::null_mut()))
+        .collect();
+    let argc = (strings.len() - 1) as i32;
+    let argv = Box::leak(strings.into_boxed_slice()).as_mut_ptr() as usize;
+    let _ = TITLE_ARGV.set((argc, argv));
+    tracing::info!(argc, args = ?args, "the title's argv: its exe and the arguments after --");
+}
+
+/// The CRT's `__p___argc`: the title's own count when set, else the host's.
+pub extern "C" fn __p___argc() -> *mut i32 {
+    static ARGC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    match TITLE_ARGV.get() {
+        Some(&(argc, _)) => {
+            ARGC.store(argc, std::sync::atomic::Ordering::Relaxed);
+            ARGC.as_ptr()
+        }
+        None => {
+            #[cfg(windows)]
+            {
+                crate::modules::files::host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)()
+            }
+            #[cfg(not(windows))]
+            {
+                ARGC.as_ptr()
+            }
+        }
+    }
+}
+
+/// The CRT's `__p___argv`: the title's own vector when set, else the host's.
+pub extern "C" fn __p___argv() -> *mut *mut *mut i8 {
+    static ARGV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    match TITLE_ARGV.get() {
+        Some(&(_, argv)) => {
+            ARGV.store(argv, std::sync::atomic::Ordering::Relaxed);
+            ARGV.as_ptr() as *mut *mut *mut i8
+        }
+        None => {
+            #[cfg(windows)]
+            {
+                crate::modules::files::host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut i8)()
+            }
+            #[cfg(not(windows))]
+            {
+                ARGV.as_ptr() as *mut *mut *mut i8
+            }
+        }
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -416,6 +480,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(__p___argc),
+            hle_export!(__p___argv),
         ],
     }
 }

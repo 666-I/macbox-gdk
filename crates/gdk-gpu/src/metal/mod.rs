@@ -7,9 +7,10 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
-mod bridge;
+pub(crate) mod bridge;
 pub mod bvh_builder;
 pub(crate) mod format;
+pub(crate) mod frame_trace;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
@@ -23,7 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, macbox_dxc_metal))]
 use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
@@ -535,7 +535,6 @@ impl Metal {
 
     /// The pipeline archive's counters; with `flush`, after queued
     /// registrations are in and the shard is written.
-    #[cfg(all(test, macbox_dxc_metal))]
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
@@ -659,14 +658,36 @@ impl Metal {
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         let sums = frame_sums();
-        if let Some(last) = p.last.replace(now)
-            && now - last > LONG_FRAME
+        let interval = p.last.replace(now).map(|last| now - last);
+        if let Some(counters) = frame_trace::counters() {
+            let sample = counters.take();
+            if let Some(interval) = interval {
+                let archive = self.archive_stats(false);
+                tracing::info!(
+                    frame,
+                    frame_us = interval.as_micros() as u64,
+                    list_calls = sample.list_calls,
+                    list_us = sample.list_us,
+                    pipeline_requests = sample.pipeline_requests,
+                    pipeline_pending = sample.pipeline_pending,
+                    pipeline_ready_us = sample.pipeline_ready_us,
+                    archive_hits_total = archive.hits,
+                    archive_misses_total = archive.misses,
+                    submit_calls = sample.submit_calls,
+                    submit_us = sample.submit_us,
+                    completed = self.completed(),
+                    "metal frame trace"
+                );
+            }
+        }
+        if let Some(interval) = interval
+            && interval > LONG_FRAME
             && queue::stats_timing_on()
         {
             let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
             tracing::info!(
                 frame,
-                frame_ms = format_args!("{:.0}", (now - last).as_secs_f64() * 1e3),
+                frame_ms = format_args!("{:.0}", interval.as_secs_f64() * 1e3),
                 present_ms = format_args!("{:.1}", args.cpu_ns as f64 / 1e6),
                 report_ms = format_args!("{:.1}", p.report_ns as f64 / 1e6),
                 submit_idle_ms = format_args!("{:.1}", d(0) / 1e6),

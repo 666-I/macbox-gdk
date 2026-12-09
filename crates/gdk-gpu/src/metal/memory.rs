@@ -2308,15 +2308,39 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// Frames since last use that split [`age_buckets`]: up to 60, 300 and
+/// 1800, then older.
+const AGE_EDGES: [u64; 3] = [60, 300, 1800];
+
+/// Bytes of `(age in frames, len)` entries by [`AGE_EDGES`].
+fn age_buckets(entries: &[(u64, u64)]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for &(age, len) in entries {
+        let k = AGE_EDGES.iter().position(|&edge| age <= edge).unwrap_or(AGE_EDGES.len());
+        out[k] += len;
+    }
+    out
+}
+
 /// Diagnostic breakdown of `WRAPS` and `SPANS` (called only when `MACBOX_METAL_STATS` is set).
+///
+/// `wrap_age` splits the resident owned wraps and spans (the residency
+/// set's `w=`) by frames since MacBox last handed them to GPU work, and
+/// `idle300_nouse` is the part idle over 300 frames that no live
+/// descriptor-heap slot points into either: what dropping idle wraps from
+/// the residency set could save.
 pub(crate) fn debug_stats() -> String {
     let (mut wo_c, mut wo_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64);
+    let now = crate::frame::current();
+    // Owned wraps and spans: (age, len, wrap id).
+    let mut owned: Vec<(u64, u64, u64)> = Vec::new();
     {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         for w in map.values() {
             if w.owned {
                 wo_c += 1;
                 wo_b += w.len as u64;
+                owned.push((now.saturating_sub(w.last_used.load(Ordering::Relaxed)), w.len as u64, w.wrap_id));
             } else {
                 ws_c += 1;
                 ws_b += w.len as u64;
@@ -2324,10 +2348,12 @@ pub(crate) fn debug_stats() -> String {
         }
     }
     let (mut sr_c, mut sr_b, mut sr_hot, mut sb_c, mut sb_b, mut sv_c) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    let now = crate::frame::current();
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         for w in spans.values() {
+            if w.owned {
+                owned.push((now.saturating_sub(w.last_used.load(Ordering::Relaxed)), w.len as u64, w.wrap_id));
+            }
             if !w.owned {
                 sv_c += 1;
             } else if w.id.is_some() {
@@ -2347,15 +2373,30 @@ pub(crate) fn debug_stats() -> String {
         state.as_ref().map_or((0, 0), |s| (s.counts.len(), s.buried.len()))
     };
     let grave_cnt = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let ages = age_buckets(&owned.iter().map(|&(age, len, _)| (age, len)).collect::<Vec<_>>());
+    // Outside the wrap locks: `has_live_uses` takes the descriptor locks.
+    let idle_unused: u64 = owned
+        .iter()
+        .filter(|&&(age, _, id)| age > AGE_EDGES[1] && !crate::descriptor::metal::has_live_uses(id))
+        .map(|&(_, len, _)| len)
+        .sum();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt} wrap_age=(<=60:{}M <=300:{}M <=1800:{}M older:{}M idle300_nouse={}M)",
+        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20,
+        ages[0] >> 20, ages[1] >> 20, ages[2] >> 20, ages[3] >> 20, idle_unused >> 20
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_ages_split_at_60_300_and_1800_frames() {
+        let entries = [(0, 1), (60, 2), (61, 4), (300, 8), (301, 16), (1800, 32), (1801, 64), (u64::MAX, 128)];
+        assert_eq!(age_buckets(&entries), [3, 12, 48, 192]);
+        assert_eq!(age_buckets(&[]), [0; 4]);
+    }
 
     #[test]
     fn neighbours_of_an_unwrapped_address_are_the_closest_wraps_either_side() {

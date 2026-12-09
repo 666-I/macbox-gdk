@@ -224,8 +224,14 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
-            title_args: _,
+            title_args,
         } => {
+            // MACBOX_TITLE_ARGV=1: the title's argv is its exe and the
+            // arguments after `--`, not MacBox's whole command line, for a
+            // title that reads a switch from argv[1].
+            if std::env::var("MACBOX_TITLE_ARGV").as_deref() == Ok("1") {
+                gdk_hle::modules::kernel::set_title_argv(&exe.to_string_lossy(), &title_args);
+            }
             let code = run::run(&exe, unimplemented, strict, execute, console)?;
             if code != 0 {
                 // Preserve all 32 bits of the Windows process status.

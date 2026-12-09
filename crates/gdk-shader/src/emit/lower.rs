@@ -254,6 +254,43 @@ thread_local! {
     pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// While [`half_local_reads`] runs: the half-local reads of the
+    /// lowering under way.
+    static LOCAL_READS: std::cell::RefCell<Option<Vec<LocalRead>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A read across the halves answered from the reader's own half
+/// ([`Lower::same_half`] with half-local reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalRead {
+    /// The IR block it is in.
+    pub block: usize,
+    /// It reads another lane's value (a first lane, a lane by number) that
+    /// may differ between the halves: the half's own answer can be wrong in
+    /// every lane of a half. A lane mask's own half holds that half's lanes
+    /// exactly, and a reduction or a value every lane holds alike is not one.
+    pub value: bool,
+}
+
+/// Runs `lowering` (of one program, on this thread) and returns, with what
+/// it returns, each read across the halves it answered from the reader's
+/// own half: what `emit::walk` weighs an opened form by.
+pub(crate) fn half_local_reads<T>(lowering: impl FnOnce() -> T) -> (T, Vec<LocalRead>) {
+    LOCAL_READS.set(Some(Vec::new()));
+    let made = lowering();
+    (made, LOCAL_READS.take().unwrap_or_default())
+}
+
+/// Notes a half-local read for [`half_local_reads`].
+fn note_local_read(read: LocalRead) {
+    LOCAL_READS.with_borrow_mut(|v| {
+        if let Some(v) = v {
+            v.push(read);
+        }
+    });
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with(parts, None, None)
@@ -268,6 +305,12 @@ pub(crate) fn lower_with(
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
     loop {
+        // Only the attempt that is kept counts.
+        LOCAL_READS.with_borrow_mut(|v| {
+            if let Some(v) = v {
+                v.clear();
+            }
+        });
         // Tests: a fresh one for each retry, as before it was kept.
         #[cfg(test)]
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
@@ -7788,9 +7831,7 @@ impl<'a> Lower<'a> {
                             let r = self.read_lane_across(a, lane)?;
                             return int(self, r);
                         }
-                        self.same_half(
-                            "a lane read that may cross 32-lane halves (wave64 on a 32-lane host)",
-                        )?;
+                        self.same_half(halves::LANE_ACROSS)?;
                     }
                 }
                 let lane = self.own_half_lane(lane);
@@ -7907,7 +7948,11 @@ impl<'a> Lower<'a> {
                         let r = self.first_lane_across(a)?;
                         return int(self, r);
                     }
-                    self.same_half(halves::FIRST_ACROSS)?;
+                    // A texel every lane loads alike is the same first lane
+                    // in either half (local fix, `emit::walk`).
+                    let texel = matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| self.alike_texel(x)));
+                    self.same_half_as(halves::FIRST_ACROSS, !texel)?;
                 }
                 let a = s(self, 0)?;
                 // shortcut: without console lanes, the first lane of the host

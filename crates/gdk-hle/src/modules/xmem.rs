@@ -455,6 +455,8 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+mod map_stats;
+
 struct Section {
     /// Pagefile section handle (`0` if creation failed), initialized lazily on
     /// Metal so direct-mapped reservations never allocate unused Wine sections.
@@ -579,6 +581,8 @@ struct Physical {
     /// Metal serial that must complete before an unmapped physical slice
     /// `(section_ptr, page_index)` is remapped or overwritten by DirectStorage.
     unmapped_until: HashMap<(usize, usize), u64>,
+    /// `MACBOX_PHYSICAL_MAP_STATS=1`: how much of each section is mapped.
+    map_stats: Option<map_stats::MapStats>,
 }
 
 /// The first page number given out; 0 stays unused.
@@ -1543,6 +1547,13 @@ fn map_with_batch(
     // mac: stage 2's counts of pages at two or more addresses, if kept.
     let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
     let mut local_aliased: Vec<(usize, Vec<usize>)> = Vec::new();
+    if map_stats::on() {
+        let stats = physical.map_stats.get_or_insert_with(Default::default);
+        let (section, pages) = (Arc::as_ptr(&slice.section) as usize, slice.section.size / PAGE);
+        for k in 0..len / PAGE {
+            stats.mapped(section, pages, slice.index + k);
+        }
+    }
     for k in 0..len / PAGE {
         let shown = physical.shown.entry(slice.key(k)).or_default();
         if !shown.is_empty() {
@@ -1576,6 +1587,11 @@ fn map_with_batch(
         gdk_gpu::alias_physical_mapped(base, len, heap, slice.index as u32);
     }
     physical.views.insert(base, (len, slice));
+    if let Some(stats) = physical.map_stats.as_mut()
+        && stats.due(std::time::Instant::now())
+    {
+        map_stats::log(&stats.report(physical.shown.keys().copied()));
+    }
     true
 }
 

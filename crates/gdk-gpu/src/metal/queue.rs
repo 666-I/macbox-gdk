@@ -825,7 +825,11 @@ fn workers() {
                             }
                             continue;
                         }
+                        let trace = super::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
                         let res = m.submit_words(&words);
+                        if let Some((counts, started)) = trace {
+                            counts.submit(started.elapsed());
+                        }
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {

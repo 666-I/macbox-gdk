@@ -179,6 +179,11 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     gdk_hle::modules::files::mount_at('G', title_dir);
+    if let Some(overlay) = std::env::var_os("MACBOX_PACKAGE_OVERLAY").filter(|v| !v.is_empty()) {
+        let overlay = std::path::Path::new(&overlay);
+        gdk_hle::modules::files::mount_overlay('G', overlay);
+        println!("package overlay {}", overlay.display());
+    }
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     gdk_hle::modules::files::mount_at('T', &temp);
     gdk_hle::runtime::set_title(gdk_hle::runtime::Title { storage, ..title });

@@ -12,8 +12,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{CStr, OsString, c_char, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -36,11 +36,17 @@ macro_rules! host {
 }
 pub(crate) use host;
 
-/// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+struct Mount {
+    letter: u16,
+    root: Vec<u16>,
+    overlay: Option<Vec<u16>>,
+}
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
+/// Mounted drives: upper-case letter, host root, and optional read-only
+/// overlay root (UTF-16, no trailing separator, no NUL).
+static DRIVES: Mutex<Vec<Mount>> = Mutex::new(Vec::new());
+
+fn drives() -> MutexGuard<'static, Vec<Mount>> {
     DRIVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -49,16 +55,20 @@ fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
     let mut drives = drives();
-    if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
-        return char::from_u32(letter.into());
+    if let Some(m) = drives.iter().find(|m| m.root == wide && m.overlay.is_none()) {
+        return char::from_u32(m.letter.into());
     }
     // SAFETY: no arguments.
     let host = unsafe { GetLogicalDrives() };
     let letter = (b'D'..=b'Z').rev().find(|&l| {
-        host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
+        host >> (l - b'A') & 1 == 0 && !drives.iter().any(|m| m.letter == u16::from(l))
     })?;
     tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
-    drives.push((letter.into(), wide));
+    drives.push(Mount {
+        letter: letter.into(),
+        root: wide,
+        overlay: None,
+    });
     Some(letter.into())
 }
 
@@ -77,8 +87,28 @@ pub fn mount_at(letter: char, root: &Path) {
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
     let mut drives = drives();
-    drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
-    drives.push((letter as u16, root_wide(root)));
+    drives.retain(|m| u32::from(m.letter) != u32::from(letter));
+    drives.push(Mount {
+        letter: letter as u16,
+        root: root_wide(root),
+        overlay: None,
+    });
+}
+
+/// Attaches a read-only overlay folder to an already-mounted virtual drive
+/// letter. When translating a non-root path on that drive, if the same
+/// relative path exists inside `overlay`, that host path is returned instead
+/// of the base root; missing paths fall back to the base root unchanged.
+pub fn mount_overlay(letter: char, overlay: &Path) {
+    let letter = letter.to_ascii_uppercase();
+    let wide = root_wide(overlay);
+    let mut drives = drives();
+    let Some(entry) = drives.iter_mut().find(|m| u32::from(m.letter) == u32::from(letter)) else {
+        tracing::warn!(drive = %letter, overlay = %overlay.display(), "virtual drive overlay ignored: drive not mounted");
+        return;
+    };
+    tracing::info!(drive = %letter, overlay = %overlay.display(), "virtual drive overlay");
+    entry.overlay = Some(wide);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -141,28 +171,11 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
-/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
-pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
-    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
-        Some(rest) => (&VERBATIM[..], rest),
-        None => (&[][..], path),
-    };
-    let &[letter, colon, ..] = rest else {
-        return None;
-    };
-    if colon != u16::from(b':') {
-        return None;
-    }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
+fn join_root(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
-        return Some(out);
+        return out;
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
@@ -179,7 +192,45 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         }
     }));
     out.push(0);
-    Some(out)
+    out
+}
+
+/// True when `tail` names a path below the drive root (not bare `X:` or `X:\`).
+fn has_subpath(tail: &[u16]) -> bool {
+    tail.iter().any(|c| !SEPARATORS.contains(c))
+}
+
+/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
+/// a virtual drive.
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
+        Some(rest) => (&VERBATIM[..], rest),
+        None => (&[][..], path),
+    };
+    let &[letter, colon, ..] = rest else {
+        return None;
+    };
+    if colon != u16::from(b':') {
+        return None;
+    }
+    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u16::from(letter.to_ascii_uppercase());
+    let (root, overlay) = {
+        let drives = drives();
+        let entry = drives.iter().find(|m| m.letter == letter)?;
+        (entry.root.clone(), entry.overlay.clone())
+    };
+    let tail = &rest[2..];
+    if let Some(overlay_root) = overlay.as_deref()
+        && has_subpath(tail)
+    {
+        let candidate = join_root(prefix, overlay_root, tail);
+        let os = OsString::from_wide(&candidate[..candidate.len() - 1]);
+        if Path::new(&os).try_exists().unwrap_or(false) {
+            return Some(candidate);
+        }
+    }
+    Some(join_root(prefix, &root, tail))
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -900,6 +951,57 @@ mod tests {
         assert_eq!(
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
+        );
+    }
+
+    #[test]
+    fn overlay_redirects_existing_files_and_falls_back_to_base() {
+        let base = tempfile::tempdir().unwrap();
+        let overlay = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("sub")).unwrap();
+        std::fs::write(base.path().join("replaced.bin"), b"base").unwrap();
+        std::fs::write(base.path().join("sub/untouched.bin"), b"base-sub").unwrap();
+        std::fs::write(overlay.path().join("replaced.bin"), b"override").unwrap();
+        std::fs::write(overlay.path().join("added.bin"), b"new").unwrap();
+
+        let letter = mount(base.path()).unwrap();
+        mount_overlay(letter, overlay.path());
+        let tr = |s: String| translate(&w(&s)[..s.encode_utf16().count()]).map(|v| text(&v));
+
+        assert_eq!(
+            tr(format!(r"{letter}:\replaced.bin")),
+            Some(format!(r"{}\replaced.bin", overlay.path().display()))
+        );
+        assert_eq!(
+            tr(format!("{letter}:/replaced.bin")),
+            Some(format!("{}/replaced.bin", overlay.path().display()))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:\added.bin")),
+            Some(format!(r"{}\added.bin", overlay.path().display()))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:\sub\untouched.bin")),
+            Some(format!(r"{}\sub\untouched.bin", base.path().display()))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:\missing.bin")),
+            Some(format!(r"{}\missing.bin", base.path().display()))
+        );
+        assert_eq!(
+            tr(format!("{letter}:")),
+            Some(format!(r"{}\", base.path().display()))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:\")),
+            Some(format!(r"{}\", base.path().display()))
+        );
+
+        // Re-mounting the same drive clears the overlay.
+        mount_at(letter, base.path());
+        assert_eq!(
+            tr(format!(r"{letter}:\replaced.bin")),
+            Some(format!(r"{}\replaced.bin", base.path().display()))
         );
     }
 
