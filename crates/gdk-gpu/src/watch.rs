@@ -786,6 +786,12 @@ fn drain_unix_faults(held: &mut Guards) {
                 page = slot.load(Ordering::Acquire);
                 spins += 1;
             }
+            let mut yields = 0u32;
+            while page == 0 && yields < 200 {
+                std::thread::yield_now();
+                page = slot.load(Ordering::Acquire);
+                yields += 1;
+            }
             if page == 0 {
                 break;
             }

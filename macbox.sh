@@ -195,57 +195,66 @@ require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
 }
 
+preset_val() {
+    eval "_pv_cur=\${$2-}"
+    if [ -n "$_pv_cur" ]; then
+        eval "$1=\"\$_pv_cur\""
+    else
+        eval "$1=\"\$3\""
+    fi
+}
+
 apply_preset() {
     case "$1" in
         low-ram)
             CONSOLE="series-s"
-            ENV_WINDOW="1280x720"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="128"
-            ENV_FG="0"
-            ENV_PAIRED_WAVES="0"
-            ENV_SPILL_SHADERS="1"
-            ENV_LAZY_CPU_WRAPS="1"
-            ENV_MLOCK_XMEM="0"
-            ENV_TIGHT_HEAPS="1"
-            ENV_TEX_UNUSED_MB="32"
-            ENV_SPLIT_WRAPS_MB="32"
-            ENV_DSTORAGE_WORKERS="3"
-            ENV_PIPELINE_WORKERS="3"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
+            preset_val ENV_FG MACBOX_METALFX_FG "0"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_SPILL_SHADERS MACBOX_SPILL_SHADERS "1"
+            preset_val ENV_LAZY_CPU_WRAPS MACBOX_METAL_LAZY_CPU_WRAPS "1"
+            preset_val ENV_MLOCK_XMEM MACBOX_MLOCK_XMEM "0"
+            preset_val ENV_TIGHT_HEAPS MACBOX_TIGHT_HEAPS "1"
+            preset_val ENV_TEX_UNUSED_MB MACBOX_TEXTURE_UNUSED_MB "32"
+            preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
+            preset_val ENV_DSTORAGE_WORKERS MACBOX_DSTORAGE_WORKERS "3"
+            preset_val ENV_PIPELINE_WORKERS MACBOX_PIPELINE_WORKERS "3"
             ;;
         balanced)
             CONSOLE="series-s"
-            ENV_WINDOW="1280x720"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="256"
-            ENV_FG="1"
-            ENV_PAIRED_WAVES="0"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
+            preset_val ENV_FG MACBOX_METALFX_FG "1"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
             ;;
         quality)
             CONSOLE="series-x"
-            ENV_WINDOW="1920x1080"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="0"
-            ENV_FG="1"
-            ENV_PAIRED_WAVES="0"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
+            preset_val ENV_FG MACBOX_METALFX_FG "1"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
             ;;
         bench)
             CONSOLE="series-s"
-            ENV_WINDOW="1280x720"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="256"
-            ENV_FG="0"
-            ENV_PAIRED_WAVES="0"
-            ENV_STATS="2"
-            ENV_LOG="info"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
+            preset_val ENV_FG MACBOX_METALFX_FG "0"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_STATS MACBOX_METAL_STATS "2"
+            preset_val ENV_LOG MACBOX_LOG "info"
             ;;
         *)
             echo "macbox: unknown preset '$1' (expected: low-ram, balanced, quality, bench)" >&2

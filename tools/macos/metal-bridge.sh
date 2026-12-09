@@ -3024,10 +3024,33 @@ static uint64_t ir_checked(u64 dxil, u64 len)
     return 0;
 }
 
+// Inspects the DXBC container's `SFI0` (Shader Feature Info) chunk and returns
+// 1 if bit 0 (`SHADER_FEATURE_DOUBLES` / FP64) is set, 0 otherwise.
+static int dxil_has_fp64(u64 dxil, u64 len)
+{
+    if (!dxil || len < 36) return 1;
+    const uint8_t *b = (const uint8_t *)(uintptr_t)dxil;
+    if (b[0] != 'D' || b[1] != 'X' || b[2] != 'B' || b[3] != 'C') return 1;
+    uint32_t parts = 0;
+    memcpy(&parts, b + 28, 4);
+    if (parts > 64 || (u64)32 + (u64)parts * 4 > len) return 1;
+    for (uint32_t i = 0; i < parts; i++) {
+        uint32_t off = 0;
+        memcpy(&off, b + 32 + i * 4, 4);
+        if ((u64)off + 16 > len) continue;
+        if (b[off] == 'S' && b[off + 1] == 'F' && b[off + 2] == 'I' && b[off + 3] == '0') {
+            uint64_t sfi0 = 0;
+            memcpy(&sfi0, b + off + 8, 8);
+            return (sfi0 & 1ull) != 0;
+        }
+    }
+    return 0;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
-// globally coherent views, FP64 emulation, and family workarounds for the
-// highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler, uint64_t extra)
+// globally coherent views, per-shader FP64 emulation, and family workarounds
+// for the highest GPU family supported by the device (up to Apple 10).
+static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64)
 {
     int family = gpu_family;
     int fast = fast_ir_mode();
@@ -3037,7 +3060,7 @@ static void configure(IRCompiler *compiler, uint64_t extra)
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
     if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
-    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast == 2 ? 0 : 1);
+    if (ir.FP64Emulation) ir.FP64Emulation(compiler, (fast == 2 || !need_fp64) ? 0 : 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
@@ -3165,7 +3188,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler, ir_checked(dxil, len));
+        configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len));
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
