@@ -4263,6 +4263,11 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLComputePipelineState> pipeline = nil;
         MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
         cd.computeFunction = function;
+        if (a->kind != 0) {
+            cd.buffers[0].mutability = MTLMutabilityImmutable;
+            cd.buffers[1].mutability = MTLMutabilityImmutable;
+            cd.buffers[2].mutability = MTLMutabilityImmutable;
+        }
         u64 cthreads = a->threads_x * (a->threads_y ? a->threads_y : 1) * (a->threads_z ? a->threads_z : 1);
         if (cthreads > 0 && cthreads <= 1024) {
             cd.maxTotalThreadsPerThreadgroup = (NSUInteger)cthreads;

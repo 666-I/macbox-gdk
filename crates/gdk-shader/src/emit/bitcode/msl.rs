@@ -144,8 +144,8 @@ impl MslTy {
             MslTy::U64 => Some("ulong"),
             MslTy::F32 => Some("float"),
             MslTy::U32x4 => Some("uint4"),
-            MslTy::F32x4S => Some("MslResF4"),
-            MslTy::U32x4S => Some("MslResU4"),
+            MslTy::F32x4S => Some("float4"),
+            MslTy::U32x4S => Some("uint4"),
             MslTy::CmpXchg32 => Some("MslCmpXchg"),
             MslTy::Handle | MslTy::Ptr | MslTy::Other => None,
         }
@@ -160,8 +160,8 @@ impl MslTy {
             MslTy::U64 => "0ull",
             MslTy::F32 => "0.0f",
             MslTy::U32x4 => "uint4(0u)",
-            MslTy::F32x4S => "MslResF4{float4(0.0f), 0u}",
-            MslTy::U32x4S => "MslResU4{uint4(0u), 0u}",
+            MslTy::F32x4S => "float4(0.0f)",
+            MslTy::U32x4S => "uint4(0u)",
             MslTy::CmpXchg32 => "MslCmpXchg{0u, false}",
             _ => "0u",
         }
@@ -565,10 +565,14 @@ impl<'a> Emitter<'a> {
     fn emit(&mut self) -> Result<String, &'static str> {
         // Oversized kernels compile slowly through Apple's newLibraryWithSource:
         // Clang frontend and can crash MTLCompilerService (XPC_ERROR_CONNECTION_INTERRUPTED).
-        // Bail out in 0 ms so mega-shaders take the binary AIR/DXIL path instead.
+        // Count only live instructions in reachable blocks (Module::insts is an
+        // append-only arena that retains dead/rewritten instructions from opt.rs).
         let max_insts = msl_max_insts();
-        if max_insts > 0 && self.m.insts.len() > max_insts {
-            return Err("msl_too_large");
+        if max_insts > 0 {
+            let live_insts: usize = self.rpo.iter().map(|&b| self.m.blocks[b].body.len()).sum();
+            if live_insts > max_insts {
+                return Err("msl_too_large");
+            }
         }
         self.emit_header()?;
         self.emit_const_globals()?;
@@ -578,14 +582,14 @@ impl<'a> Emitter<'a> {
 
         if self.rpo.len() == 1 && matches!(self.m.blocks[self.rpo[0]].term, Some(Term::Ret) | None) {
             let b = self.rpo[0];
-            self.emit_block_body(b, "    ")?;
+            self.emit_block_body(b, " ")?;
         } else {
             let cfg = CfgInfo::build(self.m, &self.rpo, &self.block_id)?;
             let body_start = self.out.len();
             let saved_tmp = self.tmp_id;
             let structured_ok = if cfg.ipdom.is_some() && self.rpo.len() > 1 {
                 let mut emitted = vec![false; self.rpo.len()];
-                match self.emit_region(0, None, None, &cfg, &mut emitted, "    ") {
+                match self.emit_region(0, None, None, &cfg, &mut emitted, " ") {
                     Ok(()) => !emitted.iter().any(|&x| !x),
                     Err("unstructured_cfg" | "cfg_guard") => false,
                     Err(e) => return Err(e),
@@ -597,7 +601,7 @@ impl<'a> Emitter<'a> {
                 self.out.truncate(body_start);
                 self.tmp_id = saved_tmp;
                 let all_nodes: HashSet<usize> = (0..self.rpo.len()).collect();
-                self.emit_reducible_region(0, None, None, &all_nodes, &cfg, "    ")?;
+                self.emit_reducible_region(0, None, None, &all_nodes, &cfg, " ")?;
             }
         }
         self.out.push_str("}\n");
@@ -707,7 +711,7 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
-        let inner_ind = if n_var.is_some() { format!("{ind}    ") } else { ind.to_owned() };
+        let inner_ind = if n_var.is_some() { format!("{ind} ") } else { ind.to_owned() };
 
         for it in topo {
             if let Some(nv) = n_var {
@@ -845,7 +849,7 @@ impl<'a> Emitter<'a> {
                 };
                 let single_exit = if exits.len() == 1 { Some(exits[0]) } else { None };
                 let _ = writeln!(self.out, "{ind}while (true) {{");
-                self.emit_region(cur, single_exit, Some((cur, cur, inner_ex_var)), cfg, emitted, &format!("{ind}    "))?;
+                self.emit_region(cur, single_exit, Some((cur, cur, inner_ex_var)), cfg, emitted, &format!("{ind} "))?;
                 let _ = writeln!(self.out, "{ind}}}");
                 if exits.is_empty() {
                     break;
@@ -866,7 +870,7 @@ impl<'a> Emitter<'a> {
                         Some(m) if Some(m) != stop => Some(m),
                         _ => stop,
                     };
-                    let inner_ind = format!("{ind}    ");
+                    let inner_ind = format!("{ind} ");
                     for (k, &ex) in exits.iter().enumerate() {
                         if k == 0 {
                             let _ = writeln!(self.out, "{ind}if (_ex{ex_var} == 0u) {{");
@@ -936,7 +940,7 @@ impl<'a> Emitter<'a> {
                         }
                         _ => stop,
                     };
-                    let inner_ind = format!("{ind}    ");
+                    let inner_ind = format!("{ind} ");
                     let _ = writeln!(self.out, "{ind}if ({ec}) {{");
                     self.emit_edge(cur, orig_b, t, t_orig, merge, loop_ctx, cfg, emitted, &inner_ind)?;
                     let need_else = f != merge.unwrap_or(usize::MAX)
@@ -1065,10 +1069,11 @@ struct MslSampSlot {\n\
     ulong view;\n\
     ulong metadata;\n\
 };\n\
-struct MslResF4 { float4 v; uint s; };\n\
-struct MslResU4 { uint4 v; uint s; };\n\
 struct MslCmpXchg { uint old; bool ok; };\n\
 \n\
+static inline bool msl_isnan(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u; }\n\
+static inline bool msl_isinf(float x) { return (as_type<uint>(x) & 0x7fffffffu) == 0x7f800000u; }\n\
+static inline bool msl_isfinite(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }\n\
 static inline uint msl_firstbit_lo(uint x) { return (x == 0u) ? 0xffffffffu : ctz(x); }\n\
 static inline uint msl_firstbit_hi(uint x) { return (x == 0u) ? 0xffffffffu : clz(x); }\n\
 static inline uint msl_firstbit_shi(int x) {\n\
@@ -1142,9 +1147,9 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
 
     fn emit_kernel_sig(&mut self) {
         self.out.push_str("kernel void main_cs(\n");
-        self.out.push_str("    const device MslHeapEntry *view_heap [[buffer(0)]],\n");
-        self.out.push_str("    const device MslHeapEntry *sampler_heap [[buffer(1)]],\n");
-        self.out.push_str("    constant uchar *root_args [[buffer(2)]]");
+        self.out.push_str("    const device MslHeapEntry *__restrict view_heap [[buffer(0)]],\n");
+        self.out.push_str("    const device MslHeapEntry *__restrict sampler_heap [[buffer(1)]],\n");
+        self.out.push_str("    constant uchar *__restrict root_args [[buffer(2)]]");
         if self.need_tid {
             self.out.push_str(",\n    uint3 _tid [[thread_position_in_grid]]");
         }
@@ -1214,7 +1219,22 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         MslTy::U64 => Ok(format!("{}ull", *x as u64)),
                         _ => Err("int_const_ty"),
                     },
-                    Const::Float(bits) => Ok(format!("as_type<float>(0x{bits:08x}u)")),
+                    Const::Float(bits) => {
+                        let bits = *bits;
+                        let f = f32::from_bits(bits);
+                        if bits == 0 {
+                            Ok("0.0f".into())
+                        } else if f.is_finite() && !f.is_subnormal() {
+                            let s = format!("{f:?}f");
+                            if s.trim_end_matches('f').parse::<f32>().ok().is_some_and(|p| p.to_bits() == bits) {
+                                Ok(s)
+                            } else {
+                                Ok(format!("as_type<float>(0x{bits:08x}u)"))
+                            }
+                        } else {
+                            Ok(format!("as_type<float>(0x{bits:08x}u)"))
+                        }
+                    }
                     Const::Undef => Ok(mty.zero_init().into()),
                     Const::Aggregate(_) => Err("agg_val_expr"),
                 }
@@ -1390,9 +1410,9 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                             pred::OGE => format!("({ea} >= {ec})"),
                             pred::OLT => format!("({ea} < {ec})"),
                             pred::OLE => format!("({ea} <= {ec})"),
-                            pred::ORD => format!("(!isnan({ea}) && !isnan({ec}))"),
-                            pred::UNO => format!("(isnan({ea}) || isnan({ec}))"),
-                            pred::UEQ => format!("(({ea} == {ec}) || isnan({ea}) || isnan({ec}))"),
+                            pred::ORD => format!("(!msl_isnan({ea}) && !msl_isnan({ec}))"),
+                            pred::UNO => format!("(msl_isnan({ea}) || msl_isnan({ec}))"),
+                            pred::UEQ => format!("(({ea} == {ec}) || msl_isnan({ea}) || msl_isnan({ec}))"),
                             pred::UGT => format!("(!({ea} <= {ec}))"),
                             pred::UGE => format!("(!({ea} < {ec}))"),
                             pred::ULT => format!("(!({ea} >= {ec}))"),
@@ -1441,11 +1461,11 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         (MslTy::U32x4, 1) => format!("{ea}.y"),
                         (MslTy::U32x4, 2) => format!("{ea}.z"),
                         (MslTy::U32x4, 3) => format!("{ea}.w"),
-                        (MslTy::F32x4S | MslTy::U32x4S, 0) => format!("{ea}.v.x"),
-                        (MslTy::F32x4S | MslTy::U32x4S, 1) => format!("{ea}.v.y"),
-                        (MslTy::F32x4S | MslTy::U32x4S, 2) => format!("{ea}.v.z"),
-                        (MslTy::F32x4S | MslTy::U32x4S, 3) => format!("{ea}.v.w"),
-                        (MslTy::F32x4S | MslTy::U32x4S, 4) => format!("{ea}.s"),
+                        (MslTy::F32x4S | MslTy::U32x4S, 0) => format!("{ea}.x"),
+                        (MslTy::F32x4S | MslTy::U32x4S, 1) => format!("{ea}.y"),
+                        (MslTy::F32x4S | MslTy::U32x4S, 2) => format!("{ea}.z"),
+                        (MslTy::F32x4S | MslTy::U32x4S, 3) => format!("{ea}.w"),
+                        (MslTy::F32x4S | MslTy::U32x4S, 4) => "0u".into(),
                         (MslTy::CmpXchg32, 0) => format!("{ea}.old"),
                         (MslTy::CmpXchg32, 1) => format!("{ea}.ok"),
                         _ => return Err("extract_shape"),
@@ -1589,10 +1609,18 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
 
     /// Emit code defining `ulong _ptr = ...; uint _sz = ...;` for a raw/structured buffer handle.
     /// Caches per handle within the current basic block to avoid redundant `view_heap` loads.
+    /// When `need_size` is true, always reads `.metadata` even under `msl_nobounds()`.
     /// Returns `(ptr_var, sz_var, is_root)`.
-    fn emit_buf_ptr(&mut self, handle_v: V, h: &HandleInfo, ind: &str) -> Result<(String, String, bool), &'static str> {
+    fn emit_buf_ptr(
+        &mut self,
+        handle_v: V,
+        h: &HandleInfo,
+        ind: &str,
+        need_size: bool,
+    ) -> Result<(String, String, bool), &'static str> {
         if let V::Inst(hid) = handle_v
             && let Some(cached) = self.buf_ptr_cache.get(&hid)
+            && (!need_size || !cached.2 || matches!(h.origin, HandleOrigin::Root { .. }))
         {
             return Ok(cached.clone());
         }
@@ -1615,11 +1643,11 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let eidx = self.val_expr(*idx)?;
                 let _ = writeln!(self.out, "{ind}MslHeapEntry _be{t} = view_heap[{eidx}];");
                 let _ = writeln!(self.out, "{ind}ulong _bp{t} = _be{t}.gpu;");
-                if msl_nobounds() {
+                if msl_nobounds() && !need_size {
                     (format!("_bp{t}"), "0xffffffffu".into(), true)
                 } else {
                     let _ = writeln!(self.out, "{ind}uint _bs{t} = uint(_be{t}.metadata & 0xffffffffull);");
-                    (format!("_bp{t}"), format!("_bs{t}"), false)
+                    (format!("_bp{t}"), format!("_bs{t}"), msl_nobounds())
                 }
             }
         };
@@ -1721,9 +1749,9 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- Unary f32 ---
             6 => self.emit_simple(id, mty, ind, format!("fabs({})", self.val_expr(args[1])?))?,
             7 => self.emit_simple(id, mty, ind, format!("saturate({})", self.val_expr(args[1])?))?,
-            8 => self.emit_simple(id, MslTy::Bool, ind, format!("isnan({})", self.val_expr(args[1])?))?,
-            9 => self.emit_simple(id, MslTy::Bool, ind, format!("isinf({})", self.val_expr(args[1])?))?,
-            10 => self.emit_simple(id, MslTy::Bool, ind, format!("isfinite({})", self.val_expr(args[1])?))?,
+            8 => self.emit_simple(id, MslTy::Bool, ind, format!("msl_isnan({})", self.val_expr(args[1])?))?,
+            9 => self.emit_simple(id, MslTy::Bool, ind, format!("msl_isinf({})", self.val_expr(args[1])?))?,
+            10 => self.emit_simple(id, MslTy::Bool, ind, format!("msl_isfinite({})", self.val_expr(args[1])?))?,
             12 => self.emit_simple(id, mty, ind, format!("cos({})", self.val_expr(args[1])?))?,
             13 => self.emit_simple(id, mty, ind, format!("sin({})", self.val_expr(args[1])?))?,
             14 => self.emit_simple(id, mty, ind, format!("tan({})", self.val_expr(args[1])?))?,
@@ -1769,7 +1797,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 id,
                 mty,
                 ind,
-                format!("uint(int({}) * int({}) + int({}))", self.val_expr(args[1])?, self.val_expr(args[2])?, self.val_expr(args[3])?),
+                format!("({} * {} + {})", self.val_expr(args[1])?, self.val_expr(args[2])?, self.val_expr(args[3])?),
             )?,
             49 => self.emit_simple(
                 id,
@@ -1791,7 +1819,15 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             )?,
 
             // --- Legacy f16 <-> f32 & dot4 ---
-            130 => self.emit_simple(id, mty, ind, format!("msl_f32_to_f16({})", self.val_expr(args[1])?))?,
+            130 => {
+                let ev = self.val_expr(args[1])?;
+                let expr = if msl_nobounds() {
+                    format!("uint(as_type<ushort>(half({ev})))")
+                } else {
+                    format!("msl_f32_to_f16({ev})")
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
             131 => self.emit_simple(id, mty, ind, format!("msl_f16_to_f32({})", self.val_expr(args[1])?))?,
             163 => self.emit_simple(
                 id,
@@ -1916,6 +1952,31 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 };
                 self.emit_simple(id, mty, ind, expr)?;
             }
+            121 => {
+                let ev = self.val_expr(args[1])?;
+                let wop = self.const_u32(args[2]).ok_or("wave_prefix_kind")?;
+                let is_unsigned = self.const_u32(args[3]).unwrap_or(0) != 0;
+                let expr = if mty == MslTy::F32 {
+                    match wop {
+                        0 => format!("simd_prefix_exclusive_sum({ev})"),
+                        1 => format!("simd_prefix_exclusive_product({ev})"),
+                        _ => return Err("wave_prefix_f32_op"),
+                    }
+                } else if is_unsigned {
+                    match wop {
+                        0 => format!("simd_prefix_exclusive_sum({ev})"),
+                        1 => format!("simd_prefix_exclusive_product({ev})"),
+                        _ => return Err("wave_prefix_u32_op"),
+                    }
+                } else {
+                    match wop {
+                        0 => format!("uint(simd_prefix_exclusive_sum(int({ev})))"),
+                        1 => format!("uint(simd_prefix_exclusive_product(int({ev})))"),
+                        _ => return Err("wave_prefix_i32_op"),
+                    }
+                };
+                self.emit_simple(id, mty, ind, expr)?;
+            }
             122 => {
                 let ev = self.val_expr(args[1])?;
                 let el = self.val_expr(args[2])?;
@@ -2000,14 +2061,22 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- RawBufferLoad (139) ---
             139 => {
                 let h = self.handle_of(args[1])?.clone();
-                let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
+                let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind, false)?;
                 let eidx = self.val_expr(args[2])?;
                 let mask = self.const_u32(args[4]).unwrap_or(0xf);
-                let align = args.get(5).and_then(|&v| self.const_u32(v)).unwrap_or(4);
+                let mut align = args.get(5).and_then(|&v| self.const_u32(v)).unwrap_or(4);
                 let is_f32 = fname.ends_with(".f32");
                 let t = self.next_tmp();
                 let boff_expr = if h.kind() == 12 {
                     let stride = h.stride();
+                    let const_off = if self.is_undef(args[3]) { Some(0u32) } else { self.const_u32(args[3]) };
+                    if let Some(co) = const_off {
+                        if stride != 0 && stride % 16 == 0 && co % 16 == 0 {
+                            align = align.max(16);
+                        } else if stride != 0 && stride % 8 == 0 && co % 8 == 0 {
+                            align = align.max(8);
+                        }
+                    }
                     let eoff = if self.is_undef(args[3]) { "0u".into() } else { self.val_expr(args[3])? };
                     format!("(({eidx}) * {stride}u + ({eoff}))")
                 } else {
@@ -2015,7 +2084,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 };
                 let _ = writeln!(self.out, "{ind}uint _bo{t} = {boff_expr};");
                 let lhs = self.bind_lhs(id, mty, ind)?;
-                let (v4_ty, s_ty, p2, p3, p4, z, wrap) = if is_f32 {
+                let (v4_ty, s_ty, p2, p3, p4, z) = if is_f32 {
                     (
                         "float4",
                         "float",
@@ -2023,7 +2092,6 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         "packed_float3",
                         if align >= 16 { "float4" } else { "packed_float4" },
                         "0.0f",
-                        "MslResF4",
                     )
                 } else {
                     (
@@ -2033,7 +2101,6 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         "packed_uint3",
                         if align >= 16 { "uint4" } else { "packed_uint4" },
                         "0u",
-                        "MslResU4",
                     )
                 };
                 let check = |bytes: u32| -> String {
@@ -2048,28 +2115,28 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         let c = check(4);
                         let _ = writeln!(
                             self.out,
-                            "{lhs} = {wrap}{{{c} ? {v4_ty}(*reinterpret_cast<const device {s_ty}*>({ptr} + ulong(_bo{t})), {z}, {z}, {z}) : {v4_ty}({z}), 0u}};"
+                            "{lhs} = {c} ? {v4_ty}(*reinterpret_cast<const device {s_ty}*>({ptr} + ulong(_bo{t})), {z}, {z}, {z}) : {v4_ty}({z});"
                         );
                     }
                     0x3 => {
                         let c = check(8);
                         let _ = writeln!(
                             self.out,
-                            "{lhs} = {wrap}{{{c} ? {v4_ty}({s_ty}2(*reinterpret_cast<const device {p2}*>({ptr} + ulong(_bo{t}))), {z}, {z}) : {v4_ty}({z}), 0u}};"
+                            "{lhs} = {c} ? {v4_ty}({s_ty}2(*reinterpret_cast<const device {p2}*>({ptr} + ulong(_bo{t}))), {z}, {z}) : {v4_ty}({z});"
                         );
                     }
                     0x7 => {
                         let c = check(12);
                         let _ = writeln!(
                             self.out,
-                            "{lhs} = {wrap}{{{c} ? {v4_ty}({s_ty}3(*reinterpret_cast<const device {p3}*>({ptr} + ulong(_bo{t}))), {z}) : {v4_ty}({z}), 0u}};"
+                            "{lhs} = {c} ? {v4_ty}({s_ty}3(*reinterpret_cast<const device {p3}*>({ptr} + ulong(_bo{t}))), {z}) : {v4_ty}({z});"
                         );
                     }
                     0xf => {
                         let c = check(16);
                         let _ = writeln!(
                             self.out,
-                            "{lhs} = {wrap}{{{c} ? {v4_ty}(*reinterpret_cast<const device {p4}*>({ptr} + ulong(_bo{t}))) : {v4_ty}({z}), 0u}};"
+                            "{lhs} = {c} ? {v4_ty}(*reinterpret_cast<const device {p4}*>({ptr} + ulong(_bo{t}))) : {v4_ty}({z});"
                         );
                     }
                     _ => {
@@ -2082,15 +2149,15 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                                 let cond = if is_root {
                                     format!("({ptr} != 0ull)")
                                 } else {
-                                    format!("({ptr} != 0ull && (_bo{t} + {b}u) <= {sz} && ({sz} - (_bo{t} + {b}u)) >= 4u)")
+                                    format!("({ptr} != 0ull && (ulong(_bo{t}) + {b}ull + 4ull) <= ulong({sz}))")
                                 };
-                                let rd = format!("*reinterpret_cast<const device {s_ty}*>({ptr} + ulong(_bo{t} + {b}u))");
+                                let rd = format!("*reinterpret_cast<const device {s_ty}*>({ptr} + ulong(_bo{t}) + {b}ull)");
                                 lanes[k as usize] = format!("({cond} ? {rd} : {z})");
                             }
                         }
                         let _ = writeln!(
                             self.out,
-                            "{lhs} = {wrap}{{{v4_ty}({}, {}, {}, {}), 0u}};",
+                            "{lhs} = {v4_ty}({}, {}, {}, {});",
                             lanes[0], lanes[1], lanes[2], lanes[3]
                         );
                     }
@@ -2100,14 +2167,22 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- RawBufferStore (140) ---
             140 => {
                 let h = self.handle_of(args[1])?.clone();
-                let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
+                let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind, false)?;
                 let eidx = self.val_expr(args[2])?;
                 let mask = self.const_u32(args[8]).unwrap_or(0xf);
-                let align = args.get(9).and_then(|&v| self.const_u32(v)).unwrap_or(4);
+                let mut align = args.get(9).and_then(|&v| self.const_u32(v)).unwrap_or(4);
                 let is_f32 = fname.ends_with(".f32");
                 let t = self.next_tmp();
                 let boff_expr = if h.kind() == 12 {
                     let stride = h.stride();
+                    let const_off = if self.is_undef(args[3]) { Some(0u32) } else { self.const_u32(args[3]) };
+                    if let Some(co) = const_off {
+                        if stride != 0 && stride % 16 == 0 && co % 16 == 0 {
+                            align = align.max(16);
+                        } else if stride != 0 && stride % 8 == 0 && co % 8 == 0 {
+                            align = align.max(8);
+                        }
+                    }
                     let eoff = if self.is_undef(args[3]) { "0u".into() } else { self.val_expr(args[3])? };
                     format!("(({eidx}) * {stride}u + ({eoff}))")
                 } else {
@@ -2172,11 +2247,11 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                             let cond = if is_root {
                                 format!("({ptr} != 0ull)")
                             } else {
-                                format!("({ptr} != 0ull && (_bo{t} + {b}u) <= {sz} && ({sz} - (_bo{t} + {b}u)) >= 4u)")
+                                format!("({ptr} != 0ull && (ulong(_bo{t}) + {b}ull + 4ull) <= ulong({sz}))")
                             };
                             let _ = writeln!(
                                 self.out,
-                                "{ind}if {cond} {{ *reinterpret_cast<device {s_ty}*>({ptr} + ulong(_bo{t} + {b}u)) = {ev}; }}"
+                                "{ind}if {cond} {{ *reinterpret_cast<device {s_ty}*>({ptr} + ulong(_bo{t}) + {b}ull) = {ev}; }}"
                             );
                         }
                     }
@@ -2200,7 +2275,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     } else {
                         format!("_tb{t}")
                     };
-                    let _ = writeln!(self.out, "{lhs} = MslResF4{{{conv}, 0u}};");
+                    let _ = writeln!(self.out, "{lhs} = {conv};");
                 } else {
                     let conv = if comp == 4 {
                         format!("uint4(_tb{t})")
@@ -2209,7 +2284,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     } else {
                         format!("as_type<uint4>(_tb{t})")
                     };
-                    let _ = writeln!(self.out, "{lhs} = MslResU4{{{conv}, 0u}};");
+                    let _ = writeln!(self.out, "{lhs} = {conv};");
                 }
             }
 
@@ -2240,7 +2315,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let aop = self.const_u32(args[2]).ok_or("atomic_op_non_const")?;
                 let ev = self.val_expr(args[6])?;
                 if matches!(h.kind(), 11 | 12) {
-                    let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
+                    let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind, false)?;
                     let c0 = self.val_expr(args[3])?;
                     let boff = if h.kind() == 12 {
                         let stride = h.stride();
@@ -2272,15 +2347,11 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     let lhs = self.bind_lhs(id, mty, ind)?;
                     let _ = writeln!(self.out, "{lhs} = ({cond} ? {call} : 0u);");
                 } else if matches!(h.kind(), 2 | 4 | 7) && matches!(h.comp_type(), 4 | 5) {
-                    let is_signed_op = matches!(aop, 4 | 5);
-                    let mut th = h.clone();
-                    if is_signed_op {
-                        // Force signed `int` texture view for IMin/IMax.
-                        th.props1 = (th.props1 & !0xff) | 4;
-                    } else {
-                        th.props1 = (th.props1 & !0xff) | 5;
+                    let comp = h.comp_type();
+                    if (matches!(aop, 4 | 5) && comp != 4) || (matches!(aop, 6 | 7) && comp != 5) {
+                        return Err("atomic_tex_sign_mismatch");
                     }
-                    let (tex, kind, _) = self.emit_tex_expr(&th, "read_write", false)?;
+                    let (tex, kind, _) = self.emit_tex_expr(&h, "read_write", false)?;
                     let c0 = self.val_expr(args[3])?;
                     let c1 = self.val_expr(args[4])?;
                     let coord_args = match kind {
@@ -2295,17 +2366,19 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         }
                         _ => return Err("atomic_binop_tex"),
                     };
-                    let ev = self.val_expr(args[6])?;
+                    let (varg, wrap_l, wrap_r) = if comp == 4 {
+                        (format!("int4(int({ev}), 0, 0, 0)"), "uint(", ")")
+                    } else {
+                        (format!("uint4({ev}, 0u, 0u, 0u)"), "", "")
+                    };
                     let call = match aop {
-                        0 => format!("{tex}.atomic_fetch_add({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
-                        1 => format!("{tex}.atomic_fetch_and({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
-                        2 => format!("{tex}.atomic_fetch_or({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
-                        3 => format!("{tex}.atomic_fetch_xor({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
-                        4 => format!("uint({tex}.atomic_fetch_min({coord_args}, int4(int({ev}), 0, 0, 0)).x)"),
-                        5 => format!("uint({tex}.atomic_fetch_max({coord_args}, int4(int({ev}), 0, 0, 0)).x)"),
-                        6 => format!("{tex}.atomic_fetch_min({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
-                        7 => format!("{tex}.atomic_fetch_max({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
-                        8 => format!("{tex}.atomic_exchange({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        0 => format!("{wrap_l}{tex}.atomic_fetch_add({coord_args}, {varg}).x{wrap_r}"),
+                        1 => format!("{wrap_l}{tex}.atomic_fetch_and({coord_args}, {varg}).x{wrap_r}"),
+                        2 => format!("{wrap_l}{tex}.atomic_fetch_or({coord_args}, {varg}).x{wrap_r}"),
+                        3 => format!("{wrap_l}{tex}.atomic_fetch_xor({coord_args}, {varg}).x{wrap_r}"),
+                        4 | 6 => format!("{wrap_l}{tex}.atomic_fetch_min({coord_args}, {varg}).x{wrap_r}"),
+                        5 | 7 => format!("{wrap_l}{tex}.atomic_fetch_max({coord_args}, {varg}).x{wrap_r}"),
+                        8 => format!("{wrap_l}{tex}.atomic_exchange({coord_args}, {varg}).x{wrap_r}"),
                         _ => return Err("atomic_binop_kind"),
                     };
                     let lhs = self.bind_lhs(id, mty, ind)?;
@@ -2319,7 +2392,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             79 => {
                 let h = self.handle_of(args[1])?.clone();
                 if matches!(h.kind(), 11 | 12) {
-                    let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
+                    let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind, false)?;
                     let c0 = self.val_expr(args[2])?;
                     let boff = if h.kind() == 12 {
                         let stride = h.stride();
@@ -2339,18 +2412,17 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         format!("({ptr} != 0ull && _ao{t} <= {sz} && ({sz} - _ao{t}) >= 4u)")
                     };
                     let _ = writeln!(self.out, "{ind}if {cond} {{");
-                    let _ = writeln!(self.out, "{ind}    _ae{t} = {ecmp};");
+                    let _ = writeln!(self.out, "{ind} _ae{t} = {ecmp};");
                     let _ = writeln!(
                         self.out,
-                        "{ind}    while (!atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>({ptr} + ulong(_ao{t})), &_ae{t}, {enew}, memory_order_relaxed, memory_order_relaxed) && _ae{t} == {ecmp}) {{}}"
+                        "{ind} while (!atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>({ptr} + ulong(_ao{t})), &_ae{t}, {enew}, memory_order_relaxed, memory_order_relaxed) && _ae{t} == {ecmp}) {{}}"
                     );
                     let _ = writeln!(self.out, "{ind}}}");
                     let lhs = self.bind_lhs(id, mty, ind)?;
                     let _ = writeln!(self.out, "{lhs} = _ae{t};");
                 } else if matches!(h.kind(), 2 | 4 | 7) && matches!(h.comp_type(), 4 | 5) {
-                    let mut th = h.clone();
-                    th.props1 = (th.props1 & !0xff) | 5;
-                    let (tex, kind, _) = self.emit_tex_expr(&th, "read_write", false)?;
+                    let comp = h.comp_type();
+                    let (tex, kind, _) = self.emit_tex_expr(&h, "read_write", false)?;
                     let c0 = self.val_expr(args[2])?;
                     let c1 = self.val_expr(args[3])?;
                     let coord_args = match kind {
@@ -2368,13 +2440,23 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     let ecmp = self.val_expr(args[5])?;
                     let enew = self.val_expr(args[6])?;
                     let t = self.next_tmp();
-                    let _ = writeln!(self.out, "{ind}uint4 _ae{t} = uint4({ecmp}, 0u, 0u, 0u);");
-                    let _ = writeln!(
-                        self.out,
-                        "{ind}while (!{tex}.atomic_compare_exchange_weak({coord_args}, &_ae{t}, uint4({enew}, 0u, 0u, 0u)) && _ae{t}.x == {ecmp}) {{}}"
-                    );
-                    let lhs = self.bind_lhs(id, mty, ind)?;
-                    let _ = writeln!(self.out, "{lhs} = _ae{t}.x;");
+                    if comp == 4 {
+                        let _ = writeln!(self.out, "{ind}int4 _ae{t} = int4(int({ecmp}), 0, 0, 0);");
+                        let _ = writeln!(
+                            self.out,
+                            "{ind}while (!{tex}.atomic_compare_exchange_weak({coord_args}, &_ae{t}, int4(int({enew}), 0, 0, 0)) && _ae{t}.x == int({ecmp})) {{}}"
+                        );
+                        let lhs = self.bind_lhs(id, mty, ind)?;
+                        let _ = writeln!(self.out, "{lhs} = uint(_ae{t}.x);");
+                    } else {
+                        let _ = writeln!(self.out, "{ind}uint4 _ae{t} = uint4({ecmp}, 0u, 0u, 0u);");
+                        let _ = writeln!(
+                            self.out,
+                            "{ind}while (!{tex}.atomic_compare_exchange_weak({coord_args}, &_ae{t}, uint4({enew}, 0u, 0u, 0u)) && _ae{t}.x == {ecmp}) {{}}"
+                        );
+                        let lhs = self.bind_lhs(id, mty, ind)?;
+                        let _ = writeln!(self.out, "{lhs} = _ae{t}.x;");
+                    }
                 } else {
                     return Err("atomic_cas_tex");
                 }
@@ -2387,9 +2469,21 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let access = if h.is_uav() { "read_write" } else { "read" };
                 let (tex, kind, comp) = self.emit_tex_expr(&h, access, false)?;
                 let mip = if self.is_undef(args[2]) { None } else { Some(self.val_expr(args[2])?) };
-                let c0 = self.val_expr(args[3])?;
-                let c1 = if self.is_undef(args[4]) { "0u".into() } else { self.val_expr(args[4])? };
-                let c2 = if self.is_undef(args[5]) { "0u".into() } else { self.val_expr(args[5])? };
+                let mut c0 = self.val_expr(args[3])?;
+                let mut c1 = if self.is_undef(args[4]) { "0u".into() } else { self.val_expr(args[4])? };
+                let mut c2 = if self.is_undef(args[5]) { "0u".into() } else { self.val_expr(args[5])? };
+                if !self.is_undef(args[6]) {
+                    let o0 = self.val_expr(args[6])?;
+                    c0 = format!("uint(int({c0}) + int({o0}))");
+                }
+                if !self.is_undef(args[7]) {
+                    let o1 = self.val_expr(args[7])?;
+                    c1 = format!("uint(int({c1}) + int({o1}))");
+                }
+                if !self.is_undef(args[8]) {
+                    let o2 = self.val_expr(args[8])?;
+                    c2 = format!("uint(int({c2}) + int({o2}))");
+                }
                 let call = match kind {
                     1 => format!("{tex}.read({c0})"),
                     2 => match mip {
@@ -2422,7 +2516,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let _ = writeln!(self.out, "{ind}{elem}4 _tl{t} = {call};");
                 if is_f32 {
                     let conv = if comp == 4 || comp == 5 { format!("as_type<float4>(_tl{t})") } else { format!("_tl{t}") };
-                    let _ = writeln!(self.out, "{lhs} = MslResF4{{{conv}, 0u}};");
+                    let _ = writeln!(self.out, "{lhs} = {conv};");
                 } else {
                     let conv = if comp == 4 {
                         format!("uint4(_tl{t})")
@@ -2431,7 +2525,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     } else {
                         format!("as_type<uint4>(_tl{t})")
                     };
-                    let _ = writeln!(self.out, "{lhs} = MslResU4{{{conv}, 0u}};");
+                    let _ = writeln!(self.out, "{lhs} = {conv};");
                 }
             }
 
@@ -2472,6 +2566,10 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- Sample / SampleBias (in compute, explicit level(0.0f) / bias) ---
             60 | 61 => {
                 // args: [60/61, tex_h, samp_h, c0, c1, c2, c3, off0, off1, off2, (bias if 61), clamp]
+                let clamp_arg = if opcode == 61 { args.get(11) } else { args.get(10) };
+                if clamp_arg.is_some_and(|&v| !self.is_undef(v)) {
+                    return Err("sample_clamp");
+                }
                 let h = self.handle_of(args[1])?.clone();
                 let sh = self.handle_of(args[2])?.clone();
                 let (tex, kind, _) = self.emit_tex_expr(&h, "sample", false)?;
@@ -2503,7 +2601,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     _ => return Err("sample_kind"),
                 };
                 let lhs = self.bind_lhs(id, MslTy::F32x4S, ind)?;
-                let _ = writeln!(self.out, "{lhs} = MslResF4{{{call}, 0u}};");
+                let _ = writeln!(self.out, "{lhs} = {call};");
             }
 
             // --- SampleLevel (62) ---
@@ -2537,7 +2635,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     _ => return Err("sample_level_kind"),
                 };
                 let lhs = self.bind_lhs(id, MslTy::F32x4S, ind)?;
-                let _ = writeln!(self.out, "{lhs} = MslResF4{{{call}, 0u}};");
+                let _ = writeln!(self.out, "{lhs} = {call};");
             }
 
             // --- SampleGrad (63) ---
@@ -2569,7 +2667,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     _ => return Err("sample_grad_kind"),
                 };
                 let lhs = self.bind_lhs(id, MslTy::F32x4S, ind)?;
-                let _ = writeln!(self.out, "{lhs} = MslResF4{{{call}, 0u}};");
+                let _ = writeln!(self.out, "{lhs} = {call};");
             }
 
             // --- SampleCmpLevelZero (65) ---
@@ -2597,7 +2695,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     _ => return Err("sample_cmp_kind"),
                 };
                 let lhs = self.bind_lhs(id, MslTy::F32x4S, ind)?;
-                let _ = writeln!(self.out, "{lhs} = MslResF4{{float4({call}, 0.0f, 0.0f, 0.0f), 0u}};");
+                let _ = writeln!(self.out, "{lhs} = float4({call}, 0.0f, 0.0f, 0.0f);");
             }
 
             // --- TextureGather (73) ---
@@ -2605,7 +2703,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 // args: [73, tex_h, samp_h, c0, c1, c2, c3, off0, off1, channel]
                 let h = self.handle_of(args[1])?.clone();
                 let sh = self.handle_of(args[2])?.clone();
-                let (tex, kind, _) = self.emit_tex_expr(&h, "sample", false)?;
+                let (tex, kind, comp_ty) = self.emit_tex_expr(&h, "sample", false)?;
                 let samp = self.emit_sampler_expr(&sh)?;
                 let c0 = self.val_expr(args[3])?;
                 let c1 = if self.is_undef(args[4]) { "0.0f".into() } else { self.val_expr(args[4])? };
@@ -2625,8 +2723,28 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     (5, false) => format!("{tex}.gather({samp}, float3({c0}, {c1}, {c2}), {comp})"),
                     _ => return Err("gather_kind"),
                 };
-                let lhs = self.bind_lhs(id, MslTy::F32x4S, ind)?;
-                let _ = writeln!(self.out, "{lhs} = MslResF4{{{call}, 0u}};");
+                let is_f32 = fname.ends_with(".f32");
+                let lhs = self.bind_lhs(id, mty, ind)?;
+                let t = self.next_tmp();
+                let elem = Self::tex_elem_type(comp_ty);
+                let _ = writeln!(self.out, "{ind}{elem}4 _tg{t} = {call};");
+                if is_f32 {
+                    let conv = if comp_ty == 4 || comp_ty == 5 {
+                        format!("as_type<float4>(_tg{t})")
+                    } else {
+                        format!("_tg{t}")
+                    };
+                    let _ = writeln!(self.out, "{lhs} = {conv};");
+                } else {
+                    let conv = if comp_ty == 4 {
+                        format!("uint4(_tg{t})")
+                    } else if comp_ty == 5 {
+                        format!("_tg{t}")
+                    } else {
+                        format!("as_type<uint4>(_tg{t})")
+                    };
+                    let _ = writeln!(self.out, "{lhs} = {conv};");
+                }
             }
 
             // --- GetDimensions (72) ---
@@ -2634,7 +2752,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let h = self.handle_of(args[1])?.clone();
                 let lhs = self.bind_lhs(id, MslTy::U32x4, ind)?;
                 if matches!(h.kind(), 11 | 12) {
-                    let (_, sz, _) = self.emit_buf_ptr(args[1], &h, ind)?;
+                    let (_, sz, _) = self.emit_buf_ptr(args[1], &h, ind, true)?;
                     let cnt = if h.kind() == 12 && h.stride() > 0 {
                         format!("({sz} / {}u)", h.stride())
                     } else {
