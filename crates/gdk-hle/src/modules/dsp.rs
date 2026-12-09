@@ -139,12 +139,12 @@ fn run_dsp_job(job: &DspJob) {
         ramp(output, job.frames, job.channels, job.gains);
     }
     fence(Ordering::Release);
-    // SAFETY: `Stream::status` stays allocated until `XDspDeactivate` drains `in_flight`.
-    let status = unsafe { &mut *(job.status as *mut Status) };
-    // SAFETY: volatile writes observed by title polling threads.
+    // SAFETY: `Stream::status` stays allocated until `XDspDeactivate` drains `in_flight`;
+    // raw-pointer volatile writes avoid creating an aliasing `&mut Status`.
+    let status = job.status as *mut Status;
     unsafe {
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, job.ticket);
+        std::ptr::write_volatile(&raw mut (*status).result, S_OK);
+        std::ptr::write_volatile(&raw mut (*status).completed, job.ticket);
     }
 }
 
@@ -152,12 +152,32 @@ pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
-    status: Box<Status>,
+    status: *mut Status,
     /// Set for a stream whose convolution is computed.
     convolver: Arc<Mutex<Option<convolve::Convolver>>>,
     /// Number of queued async DSP commands for this stream; `XDspDeactivate`
     /// waits until this reaches zero before dropping `status`.
     in_flight: Arc<(Mutex<u32>, Condvar)>,
+}
+
+impl Stream {
+    fn drain_in_flight(&self) {
+        let (lock, cv) = &*self.in_flight;
+        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.drain_in_flight();
+        if !self.status.is_null() {
+            // SAFETY: allocated with `Box::into_raw` in `XDspActivate` and drained above.
+            unsafe { drop(Box::from_raw(self.status)) };
+        }
+    }
 }
 
 /// One block of work.
@@ -269,22 +289,23 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let status_ptr = Box::into_raw(Box::new(Status {
+        submitted: 0,
+        completed: 0,
+        reserved: 0,
+        result: S_OK,
+    }));
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
-        }),
+        status: status_ptr,
         convolver: Arc::new(Mutex::new(convolver)),
         in_flight: Arc::new((Mutex::new(0), Condvar::new())),
     });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(&*new.status);
+        status.write(status_ptr);
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -297,12 +318,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
     // Wait for any async DSP commands on this stream before dropping `status`.
-    let (lock, cv) = &*stream.in_flight;
-    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(n);
+    stream.drain_in_flight();
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -336,10 +352,11 @@ pub extern "system" fn XDspSubmitCommand(
     #[cfg(windows)]
     super::apu::promote_audio_thread("dsp-caller");
     // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let (stream, command) = unsafe { (&*stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
-    let status_ptr = (&raw mut *stream.status) as usize;
-    let next = stream.status.submitted.wrapping_add(1);
+    let status_ptr = stream.status as usize;
+    // SAFETY: `stream.status` is live until `XDspDeactivate`; raw pointer avoids `&mut Status` aliasing.
+    let next = unsafe { std::ptr::read_volatile(&raw const (*stream.status).submitted) }.wrapping_add(1);
     let has_convolver = stream
         .convolver
         .lock()
@@ -350,7 +367,7 @@ pub extern "system" fn XDspSubmitCommand(
         let t0 = super::apu::audio_diag_on().then(std::time::Instant::now);
         if async_dsp_on() {
             // SAFETY: volatile write visible to title polling threads.
-            unsafe { std::ptr::write_volatile(&mut stream.status.submitted, next) };
+            unsafe { std::ptr::write_volatile(&raw mut (*stream.status).submitted, next) };
             {
                 let (lock, _) = &*stream.in_flight;
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
@@ -367,20 +384,29 @@ pub extern "system" fn XDspSubmitCommand(
                 gains: command.gains,
                 ticket: next,
             };
-            let _ = dsp_worker().send(job);
-            if !ticket.is_null() {
-                // SAFETY: optional out parameter.
-                unsafe { ticket.write(next) };
+            if dsp_worker().send(job).is_ok() {
+                if !ticket.is_null() {
+                    // SAFETY: optional out parameter.
+                    unsafe { ticket.write(next) };
+                }
+                #[cfg(windows)]
+                if let Some(t0) = t0 {
+                    let us = t0.elapsed().as_micros() as u64;
+                    super::apu::DSP_DIAG_CMDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    super::apu::DSP_DIAG_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                    super::apu::DSP_DIAG_MAX_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
+                }
+                return S_OK;
             }
-            #[cfg(windows)]
-            if let Some(t0) = t0 {
-                let us = t0.elapsed().as_micros() as u64;
-                super::apu::DSP_DIAG_CMDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                super::apu::DSP_DIAG_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-                super::apu::DSP_DIAG_MAX_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
+            let (lock, cv) = &*stream.in_flight;
+            let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *n -= 1;
+            if *n == 0 {
+                cv.notify_all();
             }
-            return S_OK;
         }
+        // Drain any earlier async jobs on this stream so `status.completed` never moves backwards.
+        stream.drain_in_flight();
         // SAFETY: the title's input and output buffers each hold one block of the stream.
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
@@ -398,16 +424,19 @@ pub extern "system" fn XDspSubmitCommand(
             super::apu::DSP_DIAG_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             super::apu::DSP_DIAG_MAX_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
         }
-    } else if !command.output.is_null() {
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+    } else {
+        // Drain any earlier async jobs on this stream before completing synchronously.
+        stream.drain_in_flight();
+        if !command.output.is_null() {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
     }
-    let status = &mut *stream.status;
-    // SAFETY: the status block is read by title code on other threads.
+    // SAFETY: the status block is read by title code on other threads; raw pointer avoids `&mut Status` aliasing.
     unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
+        std::ptr::write_volatile(&raw mut (*stream.status).submitted, next);
+        std::ptr::write_volatile(&raw mut (*stream.status).result, S_OK);
+        std::ptr::write_volatile(&raw mut (*stream.status).completed, next);
     }
     if !ticket.is_null() {
         // SAFETY: optional out parameter.

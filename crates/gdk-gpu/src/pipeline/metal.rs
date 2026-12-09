@@ -534,7 +534,7 @@ impl MetalPipeline {
             // bounds checks, which MACBOX_METAL_FAST_IR drops for speed.
             static BOUNDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let list = BOUNDS.get_or_init(|| std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default());
-            let checked = list.split(|c: char| c == ',' || c.is_whitespace()).any(|h| h == "*" || h == stages[0].0.hash);
+            let checked = list.split(|c: char| c == ',' || c.is_whitespace()).any(|h| h == "*" || h.eq_ignore_ascii_case(&stages[0].0.hash));
             return match m.compute_pipeline(&c, checked) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,

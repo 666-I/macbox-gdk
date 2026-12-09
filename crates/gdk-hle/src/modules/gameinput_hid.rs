@@ -222,7 +222,9 @@ mod host {
             let path = unsafe {
                 let start = std::ptr::addr_of!((*detail).DevicePath).cast::<u16>();
                 let max = (size as usize - 4) / 2;
-                let len = (0..max).find(|&i| *start.add(i) == 0).unwrap_or(max);
+                let Some(len) = (0..max).find(|&i| *start.add(i) == 0) else {
+                    continue;
+                };
                 std::slice::from_raw_parts(start, len + 1).to_vec()
             };
             paths.push(path);
