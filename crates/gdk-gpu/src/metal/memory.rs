@@ -51,8 +51,165 @@ fn next_wrap_id() -> u64 {
     NEXT_WRAP_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Wraps by their start.
-static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
+/// 64 KiB page-indexed 2-level directory paired with `BTreeMap<usize, Box<Wrap>>`
+/// under the same `WRAPS` lock. Gives O(1) lookups for aligned 64 KiB+ wraps
+/// (99%+ of XMem physical-page views) without traversing a 100K-node B-tree,
+/// falling back to `map` only on sub-page multi-wrap collisions (`MULTI_PTR`).
+const DIR_PAGE_SHIFT: usize = 16;
+const DIR_CHUNK_SHIFT: usize = 10; // 1024 * 64 KiB = 64 MiB per chunk
+const DIR_CHUNK_PAGES: usize = 1 << DIR_CHUNK_SHIFT;
+const DIR_CHUNK_MASK: usize = DIR_CHUNK_PAGES - 1;
+const MULTI_PTR: *const Wrap = 1 as *const Wrap;
+
+#[derive(Clone, Copy)]
+struct DirSlot {
+    start: usize,
+    ptr: *const Wrap,
+}
+
+impl DirSlot {
+    const EMPTY: Self = Self { start: 0, ptr: std::ptr::null() };
+}
+
+// SAFETY: `DirSlot::ptr` only ever points to a live `Box<Wrap>` owned by
+// `WrapsTable::map` under the same `WRAPS` `RwLock`, or is null / `MULTI_PTR`.
+unsafe impl Send for DirSlot {}
+unsafe impl Sync for DirSlot {}
+
+struct DirChunk {
+    slots: [DirSlot; DIR_CHUNK_PAGES],
+    live: u16,
+}
+
+impl DirChunk {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self { slots: [DirSlot::EMPTY; DIR_CHUNK_PAGES], live: 0 })
+    }
+}
+
+struct WrapsTable {
+    map: BTreeMap<usize, Box<Wrap>>,
+    dir: Option<crate::fx::FxHashMap<usize, Box<DirChunk>>>,
+}
+
+impl WrapsTable {
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), dir: None }
+    }
+
+    fn insert(&mut self, at: usize, w: Wrap) {
+        let len = w.len;
+        let boxed = Box::new(w);
+        let raw: *const Wrap = &*boxed;
+        if let Some(prev) = self.map.insert(at, boxed) {
+            self.clear_dir(at, prev.len, &*prev as *const Wrap);
+        }
+        if len == 0 {
+            return;
+        }
+        let p0 = at >> DIR_PAGE_SHIFT;
+        let p1 = at.saturating_add(len - 1) >> DIR_PAGE_SHIFT;
+        let dir = self.dir.get_or_insert_with(Default::default);
+        let mut p = p0;
+        while p <= p1 {
+            let cid = p >> DIR_CHUNK_SHIFT;
+            let chunk_end = (((cid + 1) << DIR_CHUNK_SHIFT) - 1).min(p1);
+            let chunk = dir.entry(cid).or_insert_with(DirChunk::new_boxed);
+            for page in p..=chunk_end {
+                let slot = &mut chunk.slots[page & DIR_CHUNK_MASK];
+                if slot.ptr.is_null() {
+                    slot.start = at;
+                    slot.ptr = raw;
+                    chunk.live += 1;
+                } else if slot.ptr != raw {
+                    slot.start = 0;
+                    slot.ptr = MULTI_PTR;
+                }
+            }
+            p = chunk_end.saturating_add(1);
+            if chunk_end == usize::MAX {
+                break;
+            }
+        }
+    }
+
+    fn clear_dir(&mut self, start: usize, len: usize, raw: *const Wrap) {
+        if len == 0 {
+            return;
+        }
+        let Some(dir) = self.dir.as_mut() else { return };
+        let p0 = start >> DIR_PAGE_SHIFT;
+        let p1 = start.saturating_add(len - 1) >> DIR_PAGE_SHIFT;
+        let mut p = p0;
+        while p <= p1 {
+            let cid = p >> DIR_CHUNK_SHIFT;
+            let chunk_end = (((cid + 1) << DIR_CHUNK_SHIFT) - 1).min(p1);
+            let mut empty = false;
+            if let Some(chunk) = dir.get_mut(&cid) {
+                for page in p..=chunk_end {
+                    let slot = &mut chunk.slots[page & DIR_CHUNK_MASK];
+                    if slot.ptr == raw {
+                        *slot = DirSlot::EMPTY;
+                        chunk.live = chunk.live.saturating_sub(1);
+                    }
+                }
+                empty = chunk.live == 0;
+            }
+            if empty {
+                dir.remove(&cid);
+            }
+            p = chunk_end.saturating_add(1);
+            if chunk_end == usize::MAX {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, start: &usize) -> Option<Wrap> {
+        let boxed = self.map.remove(start)?;
+        let raw: *const Wrap = &*boxed;
+        let len = boxed.len;
+        self.clear_dir(*start, len, raw);
+        Some(*boxed)
+    }
+
+    #[inline]
+    fn find_wrap(&self, va: usize) -> Option<(usize, &Wrap)> {
+        let dir = self.dir.as_ref()?;
+        let page = va >> DIR_PAGE_SHIFT;
+        let chunk = dir.get(&(page >> DIR_CHUNK_SHIFT))?;
+        let slot = chunk.slots[page & DIR_CHUNK_MASK];
+        if slot.ptr.is_null() {
+            return None;
+        }
+        if slot.ptr != MULTI_PTR {
+            // SAFETY: `self` holds `WRAPS.read()` (or `&self`), and every non-null,
+            // non-`MULTI_PTR` entry points to a live `Box<Wrap>` stored in `self.map`.
+            let w = unsafe { &*slot.ptr };
+            return (va >= slot.start && va - slot.start < w.len).then_some((slot.start, w));
+        }
+        let (&start, w) = self.map.range(..=va).next_back()?;
+        (va - start < w.len).then_some((start, &**w))
+    }
+
+    #[inline]
+    fn get_start(&self, at: usize) -> Option<&Wrap> {
+        let (s, w) = self.find_wrap(at)?;
+        (s == at).then_some(w)
+    }
+}
+
+impl std::ops::Deref for WrapsTable {
+    type Target = BTreeMap<usize, Box<Wrap>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+/// Wraps by their start, paired with an O(1) 64 KiB page directory.
+static WRAPS: RwLock<WrapsTable> = RwLock::new(WrapsTable::new());
 /// CPU-only committed title ranges (`flags & 3 == 1` or `PAGE_GRAPHICS_NOACCESS`)
 /// held back from eager `newBufferWithBytesNoCopy` wiring until GPU work actually
 /// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on). Each entry stores
@@ -355,9 +512,9 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     }
 }
 
-fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
-    let (&start, w) = map.range(..=va).next_back()?;
-    (va - start < w.len).then(|| place_in(start, w, va))
+fn find(table: &WrapsTable, va: usize) -> Option<Place> {
+    let (start, w) = table.find_wrap(va)?;
+    Some(place_in(start, w, va))
 }
 
 /// Returns the exclusive end address of the live wrap containing `at`, if any.
@@ -365,10 +522,9 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// write-watch page protections split an `XMemVirtualAlloc` region into 64 KiB
 /// fragments.
 pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let (&start, w) = map.range(..=at).next_back()?;
-    let end = start.saturating_add(w.len);
-    (at < end).then_some(end)
+    let table = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let (start, w) = table.find_wrap(at)?;
+    Some(start.saturating_add(w.len))
 }
 
 /// The first address in `[va, va + len)` no wrap holds, found by walking from
@@ -376,13 +532,13 @@ pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
 /// `None` where wraps hold all of it. Where a view of the range is cut short,
 /// this is the page a wrap must arrive on for the view to be made whole.
 pub(crate) fn first_gap(va: u64, len: u64) -> Option<u64> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let table = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let end = va.saturating_add(len);
     let mut at = va;
     while at < end {
-        match map.range(..=at as usize).next_back() {
-            Some((&start, w)) if (at as usize) - start < w.len => at = (start + w.len) as u64,
-            _ => return Some(at),
+        match table.find_wrap(at as usize) {
+            Some((start, w)) => at = (start + w.len) as u64,
+            None => return Some(at),
         }
     }
     None
@@ -403,7 +559,7 @@ pub(crate) fn wrap_neighbours(va: usize) -> (Option<Neighbour>, Option<Neighbour
     neighbours_in(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), va)
 }
 
-fn neighbours_in(map: &BTreeMap<usize, Wrap>, va: usize) -> (Option<Neighbour>, Option<Neighbour>) {
+fn neighbours_in(map: &BTreeMap<usize, Box<Wrap>>, va: usize) -> (Option<Neighbour>, Option<Neighbour>) {
     let below = map.range(..=va).next_back().map(|(&base, w)| Neighbour {
         base,
         len: w.len,
@@ -462,9 +618,9 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     };
     let va_u = va as usize;
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let (&first, w) = match map.range(..=va_u).next_back() {
-        Some((s, w)) if va_u - *s < w.len => (s, w),
-        _ => {
+    let (first, w) = match map.find_wrap(va_u) {
+        Some((s, w)) => (s, w),
+        None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
             note_miss();
             return None;
@@ -473,7 +629,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     let first_end = first + w.len;
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
     // wrap follows it. Use its existing wrap + page-table pair directly.
-    let (found, short_root_end) = if first_end >= hi_limit || !map.contains_key(&first_end) {
+    let (found, short_root_end) = if first_end >= hi_limit || map.get_start(first_end).is_none() {
         (Some(place_in(first, w, va_u)), (first_end < hi_limit).then_some(first_end))
     } else {
         // Fast path for multi-wrap root views: if an existing span with a pair
@@ -487,7 +643,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 .range((lowest, 0)..=(va_u, usize::MAX))
                 .rev()
                 .find(|&(&(s, l), w)| {
-                    s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l)))
+                    s + l > va_u && w.id.is_some() && (s + l >= hi_limit || map.get_start(s + l).is_none())
                 })
                 .map(|(&(s, l), w)| {
                     touch_used(w);
@@ -513,7 +669,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             // cleanly at the first unmapped gap rather than failing.
             let mut run_end = first_end;
             while run_end < hi_limit {
-                let Some(next) = map.get(&run_end) else { break };
+                let Some(next) = map.get_start(run_end) else { break };
                 run_end += next.len;
             }
             let short_end = (run_end < hi_limit).then_some(run_end);
@@ -538,7 +694,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
 /// physical-heap sections (`!same_section` on `!owned` slices), coalesces
 /// across an aligned 8 MiB chunk so adjacent buffers share one `MTLBuffer`.
 /// Under `WRAPS`' read lock (`map`).
-fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
+fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
     const ROOT_COALESCE: usize = 8 << 20;
     let place_of = |start: usize, w: &Wrap| {
         touch_used(w);
@@ -866,8 +1022,8 @@ fn evict_cold_spans(frame: u64) {
             let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
             SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
+        note_removed_wraps(&removed_wrap_ids);
     }
-    note_removed_wraps(&removed_wrap_ids);
     drop(views);
     for w in &retired {
         bury_wrap(w);
@@ -894,7 +1050,7 @@ static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
 
-const WRAP_CACHE_SETS: usize = 32;
+const WRAP_CACHE_SETS: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct CachedWrap {
@@ -947,6 +1103,8 @@ impl CachedWrap {
 struct WrapCache {
     active: u32,
     stamp: u64,
+    epoch: u64,
+    frame: u64,
     mru: CachedWrap,
     sets: [[CachedWrap; 2]; WRAP_CACHE_SETS],
 }
@@ -956,6 +1114,8 @@ impl WrapCache {
         Self {
             active: 0,
             stamp: 0,
+            epoch: 0,
+            frame: u64::MAX,
             mru: CachedWrap::EMPTY,
             sets: [[CachedWrap::EMPTY; 2]; WRAP_CACHE_SETS],
         }
@@ -967,16 +1127,23 @@ thread_local! {
 }
 
 /// Scoped guard activating the thread-local wrap translation cache (1-entry MRU
-/// + 64-entry 2-way set-associative, generation-stamped).
+/// + 512-entry 2-way set-associative, `UNMAP_EPOCH` + frame-validated).
 /// Caller MUST hold `BUILDING.read` for the entire lifetime of this guard
-/// (drop this guard before dropping `BUILDING.read`).
+/// (drop this guard before dropping `BUILDING.read`). Because every touched
+/// wrap or span removal bumps `UNMAP_EPOCH` inside `BUILDING.write`, entries
+/// remain valid across guard entries within the same frame as long as
+/// `UNMAP_EPOCH` is unchanged.
 pub(crate) struct WrapCacheGuard;
 
 impl WrapCacheGuard {
     pub(crate) fn enter() -> Self {
+        let cur_epoch = UNMAP_EPOCH.load(Ordering::Acquire);
+        let cur_frame = crate::frame::current();
         WRAP_CACHE.with(|c| {
             let mut c = c.borrow_mut();
-            if c.active == 0 {
+            if c.active == 0 && (c.stamp == 0 || c.epoch != cur_epoch || c.frame != cur_frame) {
+                c.epoch = cur_epoch;
+                c.frame = cur_frame;
                 c.stamp = c.stamp.wrapping_add(1);
                 if c.stamp == 0 {
                     c.stamp = 1;
@@ -1150,7 +1317,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
 /// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
-fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
+fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place> {
     let end = va.checked_add(len)?;
     let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
@@ -1335,7 +1502,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
 /// Returns true if any existing wrap in `map` overlaps `[at, at + len)`.
 /// Wraps in `map` are disjoint, so only the last wrap starting before `at + len`
 /// can overlap `[at, at + len)`.
-fn has_overlap(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
+fn has_overlap(map: &BTreeMap<usize, Box<Wrap>>, at: usize, len: usize) -> bool {
     let end = at.saturating_add(len);
     map.range(..end).next_back().is_some_and(|(&start, w)| start.saturating_add(w.len) > at)
 }
@@ -1459,9 +1626,9 @@ static SPLITS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
 /// Effective length covered by `unwrap(at, len)`: `len == 0` covers all chunks
 /// if `at` was split, otherwise the single wrap starting at `at`.
-fn unwrap_len(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> usize {
+fn unwrap_len(map: &WrapsTable, at: usize, len: usize) -> usize {
     let mut splits = SPLITS.lock().unwrap_or_else(|e| e.into_inner());
-    unwrap_len_in(&mut splits, map.get(&at).map(|w| w.len), at, len)
+    unwrap_len_in(&mut splits, map.map.get(&at).map(|w| w.len), at, len)
 }
 
 /// Whether a commit of `len` bytes at `at` is wrapped in `chunk`-sized
@@ -2481,12 +2648,12 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     finish_deferred_removed(removed)
 }
 
-fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
+fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
     let end = at.saturating_add(len.max(1));
     remove_intervals_in(map, &[(at, end)])
 }
 
-fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usize)]) -> Removed {
+fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
@@ -2534,7 +2701,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
             removed.any_unmapped = true;
             let mut exposed = false;
             if let Some(id) = w.id {
-                let left = &*map;
+                let left = &map.map;
                 let (live, was_exposed) =
                     super::pages::unmap(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
                 if live {
@@ -2562,7 +2729,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
 
 /// The wrap holding most of `[lo, hi)`: its page-table id and the bytes it
 /// holds there.
-fn most_of(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u32)> {
+fn most_of(map: &BTreeMap<usize, Box<Wrap>>, lo: usize, hi: usize) -> Option<(u32, u32)> {
     map.range(..hi)
         .rev()
         .take_while(|&(&start, w)| start + w.len > lo)
@@ -2595,11 +2762,10 @@ pub(crate) fn range_unwrapped(lo: usize, hi: usize) -> bool {
 /// Returns merged, sorted `[start, end)` intervals of live wraps overlapping
 /// `[lo, hi)` under a single `WRAPS.read()` hold so texture refresh can test
 /// many pages and subresources without repeated lock acquisitions.
-pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+fn wrapped_spans_in_map(map: &WrapsTable, lo: usize, hi: usize) -> Vec<(usize, usize)> {
     if lo >= hi {
         return Vec::new();
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<(usize, usize)> = Vec::new();
     let start_key = map
         .range(..=lo)
@@ -2618,6 +2784,27 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    if lo >= hi {
+        return Vec::new();
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    wrapped_spans_in_map(&map, lo, hi)
+}
+
+/// Snapshots live wrapped spans for a batch of `[lo, hi)` ranges under a single
+/// `WRAPS.read()` hold, avoiding per-texture lock bouncing across detile workers.
+pub(crate) fn wrapped_spans_batch(ranges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    ranges
+        .iter()
+        .map(|&(lo, hi)| wrapped_spans_in_map(&map, lo, hi))
+        .collect()
 }
 
 /// Frames since last use that split [`age_buckets`]: up to 60, 300 and
@@ -2764,26 +2951,25 @@ mod tests {
         assert_eq!(neighbours_in(&BTreeMap::new(), 0x1000), (None, None));
     }
 
-    fn map(wraps: &[(usize, usize, u64)]) -> BTreeMap<usize, Wrap> {
-        wraps
-            .iter()
-            .map(|&(at, len, gpu)| {
-                (
-                    at,
-                    Wrap {
-                        len,
-                        handle: at as u64,
-                        base_offset: 0,
-                        gpu,
-                        id: Some(at as u32 >> 16),
-                        wrap_id: at as u64,
-                        owned: true,
-                        touched: AtomicBool::new(false),
-                        last_used: AtomicU64::new(0),
-                    },
-                )
-            })
-            .collect()
+    fn map(wraps: &[(usize, usize, u64)]) -> WrapsTable {
+        let mut table = WrapsTable::new();
+        for &(at, len, gpu) in wraps {
+            table.insert(
+                at,
+                Wrap {
+                    len,
+                    handle: at as u64,
+                    base_offset: 0,
+                    gpu,
+                    id: Some(at as u32 >> 16),
+                    wrap_id: at as u64,
+                    owned: true,
+                    touched: AtomicBool::new(false),
+                    last_used: AtomicU64::new(0),
+                },
+            );
+        }
+        table
     }
 
     #[test]
@@ -2936,32 +3122,67 @@ mod tests {
     }
 
     #[test]
-    fn wrap_cache_guard_tracks_2way_sets_and_resets_stamp() {
+    fn wrap_cache_guard_tracks_2way_sets_and_persists_until_unmap() {
         let g1 = WrapCacheGuard::enter();
+        let stride = (WRAP_CACHE_SETS as u64) << 16;
         let stamp1 = WRAP_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             let s = c.stamp;
-            // Two distinct wraps hashing to the same 64 KiB set (2 MiB apart).
+            // Two distinct wraps hashing to the same 64 KiB set.
             let a = CachedWrap { stamp: s, start: 0x1000_0000, end: 0x1001_0000, base_offset: 0, base_gpu: 0x1000, handle: 1, id: Some(1), wrap_id: 1, is_single: true };
-            let b = CachedWrap { stamp: s, start: 0x1020_0000, end: 0x1021_0000, base_offset: 0, base_gpu: 0x2000, handle: 2, id: Some(2), wrap_id: 2, is_single: false };
+            let b = CachedWrap { stamp: s, start: 0x1000_0000 + stride, end: 0x1001_0000 + stride, base_offset: 0, base_gpu: 0x2000, handle: 2, id: Some(2), wrap_id: 2, is_single: false };
             let set_idx = ((a.start >> 16) as usize) & (WRAP_CACHE_SETS - 1);
             assert_eq!(set_idx, ((b.start >> 16) as usize) & (WRAP_CACHE_SETS - 1));
             c.sets[set_idx][0] = a;
             c.sets[set_idx][1] = b;
             assert_eq!(c.sets[set_idx][0].lookup(s, 0x1000_0400, 0x1000_0500).map(|(p, single)| (p.gpu, single)), Some((0x1400, true)));
-            assert_eq!(c.sets[set_idx][1].lookup(s, 0x1020_0800, 0x1020_0900).map(|(p, single)| (p.gpu, single)), Some((0x2800, false)));
+            assert_eq!(c.sets[set_idx][1].lookup(s, 0x1000_0800 + stride, 0x1000_0900 + stride).map(|(p, single)| (p.gpu, single)), Some((0x2800, false)));
             s
         });
         drop(g1);
+        // Same UNMAP_EPOCH + frame keeps the TLS wrap cache warm across guard re-entries.
         let g2 = WrapCacheGuard::enter();
         WRAP_CACHE.with(|c| {
             let c = c.borrow();
-            assert_ne!(c.stamp, stamp1, "re-entering guard bumps generation stamp");
+            assert_eq!(c.stamp, stamp1, "unchanged UNMAP_EPOCH keeps cache warm");
             let set_idx = ((0x1000_0000u64 >> 16) as usize) & (WRAP_CACHE_SETS - 1);
-            assert!(c.sets[set_idx][0].lookup(c.stamp, 0x1000_0400, 0x1000_0500).is_none());
-            assert!(c.sets[set_idx][1].lookup(c.stamp, 0x1020_0800, 0x1020_0900).is_none());
+            assert_eq!(c.sets[set_idx][0].lookup(c.stamp, 0x1000_0400, 0x1000_0500).map(|(p, _)| p.gpu), Some(0x1400));
         });
         drop(g2);
+        // Bumping UNMAP_EPOCH invalidates stale cache entries on next guard entry.
+        note_removed_wraps(&[999_999]);
+        let g3 = WrapCacheGuard::enter();
+        WRAP_CACHE.with(|c| {
+            let c = c.borrow();
+            assert_ne!(c.stamp, stamp1, "UNMAP_EPOCH advance bumps generation stamp");
+            let set_idx = ((0x1000_0000u64 >> 16) as usize) & (WRAP_CACHE_SETS - 1);
+            assert!(c.sets[set_idx][0].lookup(c.stamp, 0x1000_0400, 0x1000_0500).is_none());
+            assert!(c.sets[set_idx][1].lookup(c.stamp, 0x1000_0800 + stride, 0x1000_0900 + stride).is_none());
+        });
+        drop(g3);
+    }
+
+    #[test]
+    fn wraps_table_dir_handles_aligned_multipage_subpage_and_remove() {
+        let mut t = map(&[
+            (0x1_0000, 0x2_0000, 0x9000_0000),
+            (0x5_0000, 0x4000, 0x7000_0000),
+            (0x5_8000, 0x4000, 0x7100_0000),
+        ]);
+        assert_eq!(find(&t, 0x1_8000).map(|p| p.gpu), Some(0x9000_8000));
+        assert_eq!(find(&t, 0x2_ffff).map(|p| p.gpu), Some(0x9001_ffff));
+        assert_eq!(find(&t, 0x3_0000), None);
+        // Sub-page collision on page 5 falls back cleanly to BTreeMap.
+        assert_eq!(find(&t, 0x5_1000).map(|p| p.gpu), Some(0x7000_1000));
+        assert_eq!(find(&t, 0x5_5000), None);
+        assert_eq!(find(&t, 0x5_9000).map(|p| p.gpu), Some(0x7100_1000));
+        // Removal clears directory entries and exposes miss immediately.
+        assert!(t.remove(&0x1_0000).is_some());
+        assert_eq!(find(&t, 0x1_8000), None);
+        assert_eq!(find(&t, 0x2_8000), None);
+        assert!(t.remove(&0x5_0000).is_some());
+        assert_eq!(find(&t, 0x5_1000), None);
+        assert_eq!(find(&t, 0x5_9000).map(|p| p.gpu), Some(0x7100_1000));
     }
 
     #[test]

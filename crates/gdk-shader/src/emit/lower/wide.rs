@@ -60,4 +60,32 @@ impl Lower<'_> {
         }
         out
     }
+
+    /// Title-memory variant of [`Self::wide_dwords`]: `addr` is `lo - start`
+    /// inside a host copy of title memory (64 KiB aligned, `< 4 GiB`), so
+    /// `count` dwords of a single console load (`global_load_dwordx2..x4` or
+    /// `s_load_dwordx2..x16`) can be fetched four dwords per `rawBufferLoad`
+    /// even when `addr` is dynamic (just as `bvh::raw_dwords` does).
+    pub(super) fn wide_memory_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let a = match first {
+                0 => addr,
+                _ => {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                }
+            };
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.raw_buffer_load(c, &[h, a, u, mask, al]);
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
+    }
 }

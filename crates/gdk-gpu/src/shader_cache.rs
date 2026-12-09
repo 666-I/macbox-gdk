@@ -684,6 +684,14 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    let key = if options.coalesce_read_misses {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"coalesce read misses");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -774,6 +782,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
         paired_waves: crate::mac_switches::paired_waves(),
+        coalesce_read_misses: crate::mac_switches::coalesce_read_misses(),
     }
 }
 
@@ -1419,6 +1428,17 @@ mod tests {
         let on = gdk_shader::emit::Options { thread_counts: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { thread_counts: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_coalesce_read_misses() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { coalesce_read_misses: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { coalesce_read_misses: false, ..off })
+        );
     }
 
     /// Buffer loads of the code's table (`Options::code_table_loads`) change

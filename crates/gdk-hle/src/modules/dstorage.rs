@@ -129,9 +129,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
-    let name = unsafe {
+    let (name, wide_path) = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+        let slice = std::slice::from_raw_parts(path, len);
+        let mut wide = Vec::with_capacity(len + 1);
+        wide.extend_from_slice(slice);
+        wide.push(0);
+        (String::from_utf16_lossy(slice), wide)
     };
     if handle as isize == -1 {
         let error = std::io::Error::last_os_error();
@@ -141,7 +145,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, name, wide_path),
+    );
     put(out, file)
 }
 
@@ -271,8 +278,78 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
-    /// As the title named it (diagnostics).
+    ///As the title named it (diagnostics).
     path: String,
+    /// NUL-terminated UTF-16 path used to open independent read-only handles
+    /// per concurrent DirectStorage worker so synchronous NT file locks never
+    /// serialize multi-worker archive reads.
+    wide_path: Vec<u16>,
+    readers: Mutex<Vec<std::fs::File>>,
+    no_readers: AtomicBool,
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a Mutex<Vec<std::fs::File>>,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+        }
+    }
+}
+
+impl File {
+    fn new(file: std::fs::File, path: String, wide_path: Vec<u16>) -> Self {
+        let disabled = std::env::var("MACBOX_DSTORAGE_MULTI_HANDLE")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        Self {
+            file,
+            path,
+            wide_path,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(disabled),
+        }
+    }
+
+    fn reader(&self) -> Option<ReaderGuard<'_>> {
+        {
+            let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = pool.pop() {
+                return Some(ReaderGuard {
+                    pool: &self.readers,
+                    file: Some(f),
+                });
+            }
+        }
+        if self.no_readers.load(Ordering::Relaxed) || self.wide_path.len() <= 1 {
+            return None;
+        }
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
+        const OPEN_EXISTING: u32 = 3;
+        let handle = super::files::CreateFileW(
+            self.wide_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle as isize == -1 {
+            self.no_readers.store(true, Ordering::Relaxed);
+            return None;
+        }
+        // SAFETY: freshly opened read-only file handle owned solely by this pool.
+        let reopened = unsafe { std::fs::File::from_raw_handle(handle) };
+        Some(ReaderGuard {
+            pool: &self.readers,
+            file: Some(reopened),
+        })
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -548,6 +625,19 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    if !std::env::var("MACBOX_DSTORAGE_NORMAL_PRIO")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // Keep background zlib/BCPack decompression below the title's render
+        // thread and Metal submit worker so 6 workers do not starve P-cores.
+        // SAFETY: adjusts the calling worker thread's own priority.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -771,9 +861,9 @@ impl Lanes {
                 *overtaken += reads as u64;
                 *statuses += (lane.held.len() - reads) as u64;
             }
-            commands = std::mem::take(&mut lane.held);
+            commands.extend(lane.held.drain(..));
         }
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = ordered.then(|| {
                 self.next_seq += 1;
                 self.next_seq - 1
@@ -1313,9 +1403,12 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let guard = state.reader();
+    let file = guard
+        .as_ref()
+        .and_then(|g| g.file.as_ref())
+        .unwrap_or(&state.file);
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
@@ -1343,13 +1436,24 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first.
-        let _writing = gdk_gpu::kernel_will_write(request.destination as usize, len);
-        // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        // Perform disk I/O and zlib/BCPack decompression into a pooled user-mode
+        // scratch buffer first so `kernel_will_write` (`watch::GUARDS` busy lock)
+        // is only held across a microsecond RAM copy rather than slow I/O.
+        let mut bounce = Scratch::new(len);
+        let n = fill(&mut bounce)?;
+        if n > 0 {
+            let _writing = gdk_gpu::kernel_will_write(request.destination as usize, n);
+            // SAFETY: the title's destination holds `destination_size` bytes (>= `n`),
+            // and nothing else writes it until request completion.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bounce.as_ptr(),
+                    request.destination.cast::<u8>(),
+                    n,
+                );
+            }
+        }
+        return Ok(());
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);

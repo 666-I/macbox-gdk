@@ -262,6 +262,10 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// Coalesce title-memory read-miss marks into a single per-thread
+    /// first-miss-wins slot flushed once before shader return
+    /// (`emit::Options::coalesce_read_misses`, `lower::mem_cache`).
+    pub coalesce_read_misses: bool,
 }
 
 thread_local! {

@@ -2300,3 +2300,335 @@ fn wave64_halves_hoist_exec_ballots_out_of_divergent_branches() {
         );
     }
 }
+
+/// Wave 3: consecutive title-memory loads from a 256-byte-aligned base
+/// (`s0 & -256`) at offsets `| 48`, `| 52`, `| 56` and from a 64-byte-aligned
+/// base at `+64, +76, +80, +108` across a dominating branch reuse the single
+/// dominating page-table lookup, heap handle, and miss mark instead of
+/// re-walking L1/L2 for every field.
+#[test]
+fn aligned_same_page_title_memory_reads_reuse_page_table_lookup() {
+    // s[0:1] is a title-memory pointer; align low dword to 64 bytes:
+    //   s_and_b32 s6, s0, -64 (0xFFFF_FFC0)
+    //   s_mov_b32 s7, s1
+    //   v_mov_b32 v2, s6; v_mov_b32 v3, s7
+    //   v_or_b32 v4, 48, v2; v_mov_b32 v5, v3  -> global_load_dword v10, v[4:5], off
+    //   v_or_b32 v6, 52, v2; v_mov_b32 v7, v3  -> global_load_dword v11, v[6:7], off
+    //   global_load_dword v12, v[2:3], off offset:64
+    //   global_load_dword v13, v[2:3], off offset:76
+    //   global_load_dword v14, v[2:3], off offset:108
+    // Notice: (v2|48) and (v2|52) share page 0 of v2 -> 1 lookup;
+    //         (v2+64), (v2+76), (v2+108) share page of (v2+64) -> 1 lookup.
+    // Total lookups = 2 (not 5!).
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E06_0207,              // v_mov_b32 v3, s7
+        0x3808_04B0,              // v_or_b32 v4, 48, v2  (inline const 48 = 128+48 = 0xB0)
+        0x7E0A_0207,              // v_mov_b32 v5, s7
+        0x380C_04B4,              // v_or_b32 v6, 52, v2  (inline const 52 = 128+52 = 0xB4)
+        0x7E0E_0207,              // v_mov_b32 v7, s7
+    ];
+    // global_load_dword vdst, v[vaddr:vaddr+1], off offset:k (saddr=0x7D = NULL)
+    w.extend(global(0x0C, 0, 4, 0x7D, 0));
+    w.extend(global(0x0C, 1, 6, 0x7D, 0));
+    w.push(0xBF8C_0000);
+    w.extend([0xE070_0000, 0x8002_0000]);
+    w.extend([0xE070_0004, 0x8002_0100]);
+    // Behind a branch dominated by the first loads (13 dwords follow:
+    // 3x global_load (6) + s_waitcnt (1) + 3x buffer_store (6) -> S_ENDPGM):
+    w.extend([
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0
+        0xBF85_000D, // s_cbranch_scc1 -> s_endpgm
+    ]);
+    w.extend(global(0x0C, 4, 2, 0x7D, 64));
+    w.extend(global(0x0C, 5, 2, 0x7D, 76));
+    w.extend(global(0x0C, 6, 2, 0x7D, 108));
+    w.push(0xBF8C_0000); // s_waitcnt
+    for (k, v) in [4u8, 5, 6].into_iter().enumerate() {
+        w.extend([0xE070_0008 + (4 * k as u32), 0x8002_0000 | (u32::from(v) << 8)]);
+    }
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    // 1 null-pair read in entry + 2 page-table walks (each 2 reads: L1 + L2) = 5,
+    // instead of 1 + 5*2 = 11 without the dominating page cache.
+    assert_eq!(table.len(), 1 + 2 * 2, "expected 2 walks (5 table reads), got {table:?}");
+    // 1 heap handle for the output UAV + 2 for the 2 distinct title-memory pages (not 1 + 5).
+    assert_eq!(l.heap_handles, 1 + 2, "expected 1 UAV + 2 page heap handles");
+}
+
+/// Wave 3: exact replica of the SW BVH instance-node address arithmetic
+/// (`v_lshlrev_b64` by 6 + `(base & -256)` via `v_add_co_u32`/`v_add_co_ci_u32`,
+/// followed by consecutive `global_load_dword` at offsets `+64, +76, +80, +108`).
+/// Verifies `known_low_zeros` sees through `v_lshlrev_b64`'s `zext(and(6, 63))`
+/// before `bitcode::opt` runs so all four loads share ONE page-table walk!
+#[test]
+fn bvh_instance_shifted_64bit_address_reuses_single_page_walk() {
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FF00, // s_and_b32 s6, s0, -256
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E00_0202,              // v_mov_b32 v0, s2  (instance index)
+        0x7E02_0280,              // v_mov_b32 v1, 0
+        // v_lshlrev_b64 v[2:3], 6, v[0:1] (VOP3 op=0x2FF: 0xD6FF_0002, src0=0x86 (6), src1=0x100 (v0))
+        0xD6FF_0002, 0x0002_0086,
+        // v_add_co_u32 v2, vcc_lo, v2, s6 (VOP3 op=0x30F: dst=v2, sdst=vcc_lo=0x6A, src0=v2=0x102, src1=s6=0x06)
+        0xD70F_6A02, 0x0000_0D02,
+        // v_add_co_ci_u32_e32 v3, vcc_lo, s7, v3, vcc_lo (VOP2 op=0x28: vdst=3, vsrc1=3, src0=s7)
+        0x5006_0607,
+    ];
+    // Four consecutive instance-node reads at +64, +76, +80, +108:
+    w.extend(global(0x0C, 4, 2, 0x7D, 64));
+    w.extend(global(0x0C, 5, 2, 0x7D, 76));
+    w.extend(global(0x0C, 6, 2, 0x7D, 80));
+    w.extend(global(0x0C, 7, 2, 0x7D, 108));
+    w.push(0xBF8C_0000);
+    for (k, v) in [4u8, 5, 6, 7].into_iter().enumerate() {
+        w.extend([0xE070_0000 | (4 * k as u32), 0x8002_0000 | (u32::from(v) << 8)]);
+    }
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    // 1 null-pair read + 1 single page-table walk (2 reads) = 3 (instead of 1 + 4*2 = 9)!
+    assert_eq!(table.len(), 1 + 2, "expected 1 walk (3 table reads), got {table:?}");
+    assert_eq!(l.heap_handles, 1 + 1, "expected 1 UAV + 1 page heap handle");
+}
+
+/// Wave 3: non-dominating sibling branches accessing the same title-memory page
+/// must each perform their own lookup so no SSA value crosses sibling paths.
+#[test]
+fn sibling_branches_do_not_cross_reuse_page_table_lookups() {
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E06_0207,              // v_mov_b32 v3, s7
+        0xBF06_8002,              // s_cmp_eq_u32 s2, 0
+        0xBF85_0006,              // s_cbranch_scc1 -> else (skip 6 dwords)
+    ];
+    // then branch:
+    w.extend(global(0x0C, 4, 2, 0x7D, 0));
+    w.push(0xBF8C_0000);
+    w.extend([0xE070_0000, 0x8002_0400]);
+    w.push(0xBF82_0005); // s_branch -> s_endpgm (skip else: load(2)+wait(1)+store(2) = 5)
+    // else branch (same aligned page, sibling of then):
+    w.extend(global(0x0C, 5, 2, 0x7D, 4));
+    w.push(0xBF8C_0000);
+    w.extend([0xE070_0004, 0x8002_0500]);
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    // 1 null-pair in entry + 2 separate walks (one per sibling branch) = 5.
+    assert_eq!(table.len(), 1 + 2 * 2, "sibling branches must not share lookups: {table:?}");
+    assert_eq!(l.heap_handles, 1 + 2);
+}
+
+/// Wave 3: `wide_loads` batches multi-dword title-memory loads
+/// (`global_load_dwordx4` and `s_load_dwordx4`) into one 4-dword `rawBufferLoad`
+/// (`mask = 0xF`) even though their title-memory offset `lo - start` is dynamic.
+#[test]
+fn wide_loads_batches_dynamic_title_memory_dwordx4_reads() {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0: UAV
+        0xF408_0300,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[0:1], 0: title memory scalar x4
+        0x7E02_0280, // v_mov_b32 v1, 0
+    ];
+    // global_load_dwordx4 v[2:5], v1, s[0:1] offset:0 (op 0x0E)
+    words.extend(global(0x0E, 2, 1, 0, 0));
+    words.push(0xBF8C_0000);
+    for k in 0..4u32 {
+        words.extend([
+            0x7E10_020C + k, // v_mov_b32 v8, s<12+k>
+            0xE070_0000 | (4 * k),
+            0x8002_0800,
+            0xE070_0000 | (16 + 4 * k),
+            0x8002_0000 | ((2 + k) << 8),
+        ]);
+    }
+    words.push(S_ENDPGM);
+    let layout = || {
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ]
+    };
+    let used = || {
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }]
+    };
+    let wide = lower_mac(
+        &words,
+        layout(),
+        used(),
+        false,
+        super::Mac {
+            wide_loads: true,
+            ..Default::default()
+        },
+    )
+    .expect("wide");
+    let narrow = lower_mac(&words, layout(), used(), false, super::Mac::default()).expect("narrow");
+    // Both s_load_dwordx4 and global_load_dwordx4 access (s0, s1) at offset 0 ->
+    // 1 cached page-table walk! And with wide_loads, both data reads are mask=0xF.
+    let mask15 = |l: &Lowered| l.raw_load_args.iter().filter(|a| a.1 == Some(0xF)).count();
+    assert_eq!(mask15(&wide), 2, "wide: {:?}", wide.raw_load_args);
+    assert_eq!(mask15(&narrow), 0, "narrow: {:?}", narrow.raw_load_args);
+    assert_eq!(
+        wide.raw_load_args.len() + 6,
+        narrow.raw_load_args.len(),
+        "two dwordx4 loads: 2 wide calls vs 8 scalar calls"
+    );
+}
+
+fn lower_memory_mac(body: &[u32], mac: super::Mac) -> Lowered {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xFA00_0000,
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let l = lower_mac(
+        &words,
+        vec![constants, root(RootType::Table, 4, 1)],
+        vec![buffer],
+        false,
+        mac,
+    )
+    .expect("lower");
+    assert!(l.memory);
+    l
+}
+
+/// Wave 4A: `coalesce_read_misses` collapses per-read title-memory miss
+/// `if (miss) { atomicBinOp }` diamonds across distinct pages into a single
+/// exit-time flush before `Term::Ret`, cutting branches and blocks while
+/// preserving `memory_writes`.
+#[test]
+fn coalesce_read_misses_collapses_multiple_reads_to_single_exit_atomic() {
+    let mut w = vec![
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        // Three distinct 64 KiB pages: base, base + 0x1_0000, base + 0x2_0000.
+        0x800C_FF00, 0x0001_0000, // s_add_u32 s12, s0, 0x10000
+        0x820D_8001,              // s_addc_u32 s13, s1, 0
+        0x7E08_020C,              // v_mov_b32 v4, s12
+        0x7E0A_020D,              // v_mov_b32 v5, s13
+        0x800E_FF00, 0x0002_0000, // s_add_u32 s14, s0, 0x20000
+        0x820F_8001,              // s_addc_u32 s15, s1, 0
+        0x7E0C_020E,              // v_mov_b32 v6, s14
+        0x7E0E_020F,              // v_mov_b32 v7, s15
+    ];
+    w.extend(global(0x0C, 10, 2, 0x7D, 0));
+    w.extend(global(0x0C, 11, 4, 0x7D, 0));
+    w.extend(global(0x0C, 12, 6, 0x7D, 0));
+    w.push(0xBF8C_0000);
+    for (k, v) in [10u32, 11, 12].into_iter().enumerate() {
+        w.extend([0xE070_0000 | (4 * k as u32), 0x8002_0000 | (v << 8)]);
+    }
+    let plain = lower_memory_mac(&w, super::Mac::default());
+    let coalesced = lower_memory_mac(
+        &w,
+        super::Mac {
+            coalesce_read_misses: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(plain.shape.atomics.len(), 3, "plain: {:?}", plain.shape.atomics);
+    assert_eq!(
+        coalesced.shape.atomics.len(),
+        1,
+        "coalesced: {:?}",
+        coalesced.shape.atomics
+    );
+    assert!(coalesced.memory_writes);
+    assert!(
+        coalesced.shape.branches + 2 <= plain.shape.branches,
+        "expected fewer branches: coalesced={} plain={}",
+        coalesced.shape.branches,
+        plain.shape.branches
+    );
+}
+
+/// Wave 4A: consecutive aligned 4-byte writes to the same 64 KiB page reuse
+/// the single dominating page-table lookup, skip redundant write-mark atomics
+/// for already-marked pages, and omit impossible cross-page tail checks.
+#[test]
+fn aligned_same_page_writes_skip_duplicate_marks_and_cross_page_tail() {
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0xBE87_0301,              // s_mov_b32 s7, s1
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E06_0207,              // v_mov_b32 v3, s7
+        0x7E00_0202,              // v_mov_b32 v0, s2
+    ];
+    // global_store_dword v[2:3], v0, off offset:0/4/8 (op 0x1C)
+    let store = |off: u32| -> [u32; 2] {
+        [0xDC70_8000 | (off & 0x1FFF), 0x007D_0002]
+    };
+    w.extend(store(0));
+    w.extend(store(4));
+    w.extend(store(8));
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    // 1 null-pair read + 1 page-table walk (2 reads) = 3 (no cross-page tail walks!).
+    assert_eq!(table.len(), 1 + 2, "expected 1 walk (3 table reads), got {table:?}");
+    // Only 1 write-mark atomic for the whole aligned 64 KiB page (not 3 + 3 cross-page tails).
+    assert_eq!(
+        l.shape.atomics.len(),
+        1,
+        "expected 1 write-mark atomic, got {:?}",
+        l.shape.atomics
+    );
+}
+
+/// Wave 4A: `known_low_zeros` propagates alignment through `waveReadLaneFirst`,
+/// allowing consecutive scalar reads off a broadcast aligned pointer to share
+/// one page-table walk.
+#[test]
+fn wave_read_first_lane_preserves_alignment_for_page_cache() {
+    let mut w = vec![
+        0x8706_FF00, 0xFFFF_FFC0, // s_and_b32 s6, s0, -64
+        0x7E04_0206,              // v_mov_b32 v2, s6
+        0x7E18_0502,              // v_readfirstlane_b32 s12, v2 (VOP1 op=2, vdst=12, src0=v2=0x102)
+        0xBE8D_0301,              // s_mov_b32 s13, s1
+        // s_load_dword s14, s[12:13], 0; s_load_dword s15, s[12:13], 16
+        0xF400_0386, 0xFA00_0000,
+        0xF400_03C6, 0xFA00_0010,
+        0xBF8C_0000,
+        0x7E00_020E,              // v_mov_b32 v0, s14
+        0x7E02_020F,              // v_mov_b32 v1, s15
+        0xE070_0000, 0x8002_0000,
+        0xE070_0004, 0x8002_0100,
+    ];
+    let _ = &mut w;
+    let l = lower_memory(&w);
+    let [_, table] = &l.raw_loads;
+    assert_eq!(table.len(), 1 + 2, "expected 1 walk (3 table reads), got {table:?}");
+}

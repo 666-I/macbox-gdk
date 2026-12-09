@@ -236,8 +236,30 @@ impl Stream {
     /// Header flag on `Kind::Barrier`: non-render transition (no render sync
     /// involvement); skip render-pass memoryBarrierWithScope.
     pub(crate) const BARRIER_NO_RENDER_BIT: u64 = 1u64 << 36;
+    /// Header flag on `Kind::Barrier`: render-to-render transition whose consumer
+    /// only reads in the Fragment / attachment stage (`PIXEL_SHADER_RESOURCE`,
+    /// `DEPTH_READ`, `RENDER_TARGET`, `DEPTH_WRITE`), allowing Apple Silicon TBDR
+    /// to overlap the next pass's Vertex/Mesh tiling with the prior pass's Fragment
+    /// stage (`waitForFence:beforeStages:MTLRenderStageFragment`).
+    pub(crate) const BARRIER_RENDER_FRAG_ONLY_BIT: u64 = 1u64 << 37;
     #[cfg(test)]
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
+
+    /// Combines the render-barrier hint bits of two coalesced barriers, keeping
+    /// only hints valid for the union of both.
+    #[inline]
+    pub(crate) fn merge_render_barrier_flags(old: u64, new: u64) -> u64 {
+        let no_rend = (old & new) & Self::BARRIER_NO_RENDER_BIT;
+        if no_rend != 0 {
+            return no_rend;
+        }
+        let frag_ok = Self::BARRIER_NO_RENDER_BIT | Self::BARRIER_RENDER_FRAG_ONLY_BIT;
+        if (old & frag_ok) != 0 && (new & frag_ok) != 0 {
+            Self::BARRIER_RENDER_FRAG_ONLY_BIT
+        } else {
+            0
+        }
+    }
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -345,12 +367,12 @@ impl Stream {
             let old = *last;
             let no_ind = (old & flags) & Self::BARRIER_NO_INDIRECT_BIT;
             let no_comp = (old & flags) & Self::BARRIER_NO_COMPUTE_BIT;
-            let no_rend = (old & flags) & Self::BARRIER_NO_RENDER_BIT;
+            let rend_hints = Self::merge_render_barrier_flags(old, flags);
             let scope_mask = Self::BARRIER_SCOPE_TEX_ONLY_BIT | Self::BARRIER_SCOPE_BUF_ONLY_BIT;
             let old_scope = old & scope_mask;
             let new_scope = flags & scope_mask;
             let scope = if old_scope == new_scope { old_scope } else { 0 };
-            *last = Self::BARRIER_WORD | no_ind | no_comp | no_rend | scope;
+            *last = Self::BARRIER_WORD | no_ind | no_comp | rend_hints | scope;
         }
     }
 
@@ -1105,6 +1127,16 @@ mod tests {
         s.fill(7, 0, 16, 0);
         s.barrier_no_indirect();
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+        // Coalescing render barrier hints preserves FRAG_ONLY when paired with NO_RENDER or FRAG_ONLY,
+        // and upgrades to full render (0) when paired with an unconstrained barrier.
+        s.fill(7, 0, 16, 0);
+        s.barrier_scoped(Stream::BARRIER_NO_RENDER_BIT);
+        s.barrier_scoped(Stream::BARRIER_RENDER_FRAG_ONLY_BIT);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | Stream::BARRIER_RENDER_FRAG_ONLY_BIT));
+        s.barrier_scoped(Stream::BARRIER_NO_RENDER_BIT);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | Stream::BARRIER_RENDER_FRAG_ONLY_BIT));
+        s.barrier_scoped(0);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
     }
 
     #[test]
