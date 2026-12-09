@@ -2581,14 +2581,16 @@ impl MetalTexture {
         }
         let span = |sub: usize| self.spans.get(sub).copied().unwrap_or((0, len));
         let page = crate::watch::PAGE;
-        let first_page = memory / page;
-        let num_pages = (memory + len).div_ceil(page).saturating_sub(first_page);
+        let (track_start, track_len) = self.tracked_span();
+        let track_end = track_start + track_len;
+        let first_page = track_start / page;
+        let num_pages = track_end.div_ceil(page).saturating_sub(first_page);
         if is_tracked && st.page_hashes.len() != num_pages {
             st.page_hashes.resize(num_pages, 0);
         }
         let page_range = |pi: usize| -> (usize, usize) {
             let p = first_page + pi;
-            ((p * page).max(memory) - memory, ((p + 1) * page).min(memory + len) - memory)
+            ((p * page).max(track_start) - memory, ((p + 1) * page).min(track_end) - memory)
         };
         let min_mip = {
             let v = self.min_viewed_mip.load(Ordering::Acquire);
@@ -2666,14 +2668,11 @@ impl MetalTexture {
         };
         let fast_verify = VERIFY_FAST.load(Ordering::Relaxed);
         let mut zero_hits = 0u64;
-        let (track_start, track_len) = self.tracked_span();
-        let wrap_lo = (track_start / page * page).max(memory);
-        let wrap_hi = (track_start + track_len).div_ceil(page).saturating_mul(page).min(memory + len);
         let mut run_with_phys = |in_direct_res: bool| {
         // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
         // taking `WRAPS.read()` per dirty page and per subresource.
         let wrapped_spans: Vec<(usize, usize)> = if in_direct_res {
-            super::memory::wrapped_spans_in(wrap_lo, wrap_hi)
+            super::memory::wrapped_spans_in(track_start, track_end)
         } else {
             Vec::new()
         };

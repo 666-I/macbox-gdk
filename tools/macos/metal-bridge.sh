@@ -4007,6 +4007,7 @@ static const u64 K_BARRIER_SCOPE_TEX_ONLY = 1ull << 33;
 static const u64 K_BARRIER_SCOPE_BUF_ONLY = 1ull << 34;
 static const u64 K_BARRIER_NO_COMPUTE = 1ull << 35;
 static const u64 K_BARRIER_NO_RENDER = 1ull << 36;
+static const u64 K_BARRIER_RENDER_FRAG_ONLY = 1ull << 37;
 static const u64 K_DISPATCH_NO_IMP_BARRIER = 1ull << 32;
 static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
 static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
@@ -5439,19 +5440,22 @@ static NTSTATUS submit(void *p)
                 }
                 if (compute && (header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 if (render && render_dirty && (header & K_BARRIER_NO_RENDER) == 0) {
+                    MTLRenderStages before = (header & K_BARRIER_RENDER_FRAG_ONLY) ? MTLRenderStageFragment : ALL_RENDER;
                     if (n_res) {
-                        fn_r_rbar(render, sel_r_rbar, bres, (NSUInteger)n_res, ALL_RENDER, ALL_RENDER);
+                        fn_r_rbar(render, sel_r_rbar, bres, (NSUInteger)n_res, ALL_RENDER, before);
                         st_br++;
                     } else {
                         MTLBarrierScope rscope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
                         if (header & K_BARRIER_SCOPE_TEX_ONLY) rscope = MTLBarrierScopeTextures;
                         else if (header & K_BARRIER_SCOPE_BUF_ONLY) rscope = MTLBarrierScopeBuffers;
-                        fn_r_bar(render, sel_r_bar, rscope, ALL_RENDER, ALL_RENDER);
+                        fn_r_bar(render, sel_r_bar, rscope, ALL_RENDER, before);
                         st_br++;
-                        render_dirty = 0;
+                        if (before == ALL_RENDER) render_dirty = 0;
                     }
                 }
-                if (rfence_armed) render_barrier_pending = 1;
+                if (rfence_armed && (header & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)) == 0) {
+                    render_barrier_pending = 1;
+                }
                 END_BLIT
                 break;
             }

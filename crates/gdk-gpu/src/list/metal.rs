@@ -3022,12 +3022,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     let mut all_buffers = !global_barrier;
     let mut needs_compute_barrier = global_barrier;
     let mut needs_render_barrier = global_barrier;
+    let mut needs_render_vertex_barrier = global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
         // States touched by graphics/render stages (VB/CBV/IB, RTV, UAV, DSV,
-        // PSR, stream-out, indirect, resolve).
-        const RENDER_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80 | 0x100 | 0x200 | 0x1000 | 0x2000;
+        // NON_PIXEL_SR, PSR, stream-out, indirect, resolve).
+        const RENDER_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x1000 | 0x2000;
+        // Render consumer states that can read in pre-Fragment (Vertex/Object/Mesh/
+        // Indirect/Resolve) stages and therefore require waiting before ALL_RENDER.
+        const RENDER_PRE_FRAG_STATES: u32 = 0x1 | 0x2 | 0x8 | 0x40 | 0x100 | 0x200 | 0x1000 | 0x2000;
         // Pure read-only resource states (excluding COMMON=0, write states
         // RENDER_TARGET=0x4, UAV=0x8, DEPTH_WRITE=0x10, STREAM_OUT=0x100,
         // COPY_DEST=0x400, RESOLVE_DEST=0x1000, and raytracing AS).
@@ -3044,6 +3048,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 need_barrier = true;
                 needs_compute_barrier = true;
                 needs_render_barrier = true;
+                needs_render_vertex_barrier = true;
                 if b.kind == 1 || b.first.is_null() {
                     global_barrier = true;
                     if b.kind == 1 {
@@ -3077,6 +3082,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             if before == 0 || after == 0 || ((before & RENDER_STATES) != 0 && (after & RENDER_STATES) != 0) {
                 needs_render_barrier = true;
+                if before == 0 || after == 0 || (after & RENDER_PRE_FRAG_STATES) != 0 {
+                    needs_render_vertex_barrier = true;
+                }
             }
             if b.first.is_null() {
                 global_barrier = true;
@@ -3084,6 +3092,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 all_textures = false;
                 all_buffers = false;
                 needs_compute_barrier = true;
+                needs_render_vertex_barrier = true;
                 continue;
             }
             touched.push(b.first);
@@ -3171,6 +3180,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+            } else if !global_barrier && !needs_render_vertex_barrier {
+                flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
@@ -3241,10 +3252,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     } else {
                         3u8
                     };
-                    r.wave.pending_barrier_scope |= scope;
-                    if !global_barrier && !needs_render_barrier {
-                        r.wave.pending_barrier_flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+                    let rflags = flags
+                        & (crate::metal::Stream::BARRIER_NO_RENDER_BIT
+                            | crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT);
+                    if r.wave.pending_barrier_scope == 0 {
+                        r.wave.pending_barrier_flags = rflags;
+                    } else {
+                        r.wave.pending_barrier_flags =
+                            crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
+                    r.wave.pending_barrier_scope |= scope;
                     r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
@@ -3324,7 +3341,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
     const SYNC_COMPUTE: u32 =
         0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
-    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
+    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x800 | 0x2000;
+    // Sync scopes that can consume in pre-Fragment stages (ALL, DRAW, IA, VS/MS,
+    // RESOLVE, EXECUTE_INDIRECT, ALL_SHADING).
+    const SYNC_RENDER_PRE_FRAG: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x400 | 0x800 | 0x2000;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
     let mut need_barrier = false;
@@ -3333,6 +3353,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     let mut all_buffers = true;
     let mut needs_compute_barrier = false;
     let mut needs_render_barrier = false;
+    let mut needs_render_vertex_barrier = false;
     let mut touched: Vec<This> = Vec::new();
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
 
@@ -3364,6 +3385,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     if (gb.sync_before & SYNC_RENDER) != 0 && (gb.sync_after & SYNC_RENDER) != 0 {
                         needs_render_barrier = true;
+                        needs_render_vertex_barrier = true;
                     }
                 }
             }
@@ -3388,11 +3410,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     if (tb.sync_before & SYNC_RENDER) != 0 && (tb.sync_after & SYNC_RENDER) != 0 {
                         needs_render_barrier = true;
+                        if (tb.sync_after & SYNC_RENDER_PRE_FRAG) != 0
+                            || tb.access_after == 0
+                            || (tb.access_after & ACCESS_UAV) != 0
+                        {
+                            needs_render_vertex_barrier = true;
+                        }
                     }
                     if tb.resource.is_null() {
                         global_barrier = true;
                         all_textures = false;
                         needs_compute_barrier = true;
+                        needs_render_vertex_barrier = true;
                         continue;
                     }
                     touched.push(tb.resource);
@@ -3408,6 +3437,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         global_barrier = true;
                         all_textures = false;
                         needs_compute_barrier = true;
+                        needs_render_vertex_barrier = true;
                     }
                 }
             }
@@ -3432,6 +3462,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     if (bb.sync_before & SYNC_RENDER) != 0 && (bb.sync_after & SYNC_RENDER) != 0 {
                         needs_render_barrier = true;
+                        if (bb.sync_after & SYNC_RENDER_PRE_FRAG) != 0
+                            || bb.access_after == 0
+                            || (bb.access_after & ACCESS_UAV) != 0
+                        {
+                            needs_render_vertex_barrier = true;
+                        }
                     }
                     if !bb.resource.is_null() {
                         touched.push(bb.resource);
@@ -3444,6 +3480,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 all_textures = false;
                 all_buffers = false;
                 needs_compute_barrier = true;
+                needs_render_vertex_barrier = true;
             }
         }
     }
@@ -3494,6 +3531,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+            } else if !global_barrier && !needs_render_vertex_barrier {
+                flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
@@ -3558,10 +3597,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if all_textures { 2u8 } else if all_buffers { 1u8 } else { 3u8 };
-                    r.wave.pending_barrier_scope |= scope;
-                    if !needs_render_barrier {
-                        r.wave.pending_barrier_flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+                    let rflags = flags
+                        & (crate::metal::Stream::BARRIER_NO_RENDER_BIT
+                            | crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT);
+                    if r.wave.pending_barrier_scope == 0 {
+                        r.wave.pending_barrier_flags = rflags;
+                    } else {
+                        r.wave.pending_barrier_flags =
+                            crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
+                    r.wave.pending_barrier_scope |= scope;
                     r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
