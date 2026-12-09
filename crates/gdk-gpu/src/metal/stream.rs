@@ -377,71 +377,12 @@ impl Stream {
     }
 
     /// Resource-scoped memory barrier for 1..=8 concrete Metal resource handles
-    /// (`memoryBarrierWithResources:count:`). Coalesces adjacent resource
-    /// barriers up to 8 unique handles, falling back to [`Self::barrier_scoped`]
-    /// if `handles` is empty or the merged set exceeds 8 resources.
+    /// (`memoryBarrierWithResources:count:`). Falls back to [`Self::barrier_scoped`]
+    /// if `handles` is empty or exceeds 8 resources.
     pub(crate) fn barrier_resources(&mut self, flags: u64, handles: &[Handle]) {
         if handles.is_empty() || handles.len() > 8 {
             self.barrier_scoped(flags);
             return;
-        }
-        if self.last_barrier {
-            // A preceding full/scoped barrier already covers all resources; merge flags.
-            self.barrier_scoped(flags);
-            return;
-        }
-        if self.last_op > 0 {
-            let start = self.last_op - 1;
-            if let Some(&old) = self.words.get(start)
-                && (old & 0xffff) == Kind::Barrier as u64
-            {
-                let old_len = ((old >> 16) & 0xffff) as usize;
-                if old_len > 1 && start + old_len == self.words.len() {
-                    let mut merged: [Handle; 8] = [0; 8];
-                    let mut n = 0usize;
-                    let mut overflow = false;
-                    for &h in &self.words[start + 1..] {
-                        if n < 8 {
-                            merged[n] = h;
-                            n += 1;
-                        } else {
-                            overflow = true;
-                            break;
-                        }
-                    }
-                    if !overflow {
-                        for &h in handles {
-                            if !merged[..n].contains(&h) {
-                                if n < 8 {
-                                    merged[n] = h;
-                                    n += 1;
-                                } else {
-                                    overflow = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    let no_ind = (old & flags) & Self::BARRIER_NO_INDIRECT_BIT;
-                    let no_comp = (old & flags) & Self::BARRIER_NO_COMPUTE_BIT;
-                    let rend_hints = Self::merge_render_barrier_flags(old, flags);
-                    let scope_mask = Self::BARRIER_SCOPE_TEX_ONLY_BIT | Self::BARRIER_SCOPE_BUF_ONLY_BIT;
-                    let old_scope = old & scope_mask;
-                    let new_scope = flags & scope_mask;
-                    let scope = if old_scope == new_scope { old_scope } else { 0 };
-                    let mflags = no_ind | no_comp | rend_hints | scope;
-                    if overflow {
-                        self.words.truncate(start + 1);
-                        self.words[start] = Self::BARRIER_WORD | mflags;
-                        self.last_barrier = true;
-                    } else {
-                        self.words.truncate(start + 1);
-                        self.words[start] = Kind::Barrier as u64 | (((n as u64) + 1) << 16) | mflags;
-                        self.words.extend_from_slice(&merged[..n]);
-                    }
-                    return;
-                }
-            }
         }
         self.last_barrier = false;
         self.last_op = self.words.len() + 1;

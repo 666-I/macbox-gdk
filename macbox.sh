@@ -236,8 +236,6 @@ apply_preset() {
             preset_val ENV_FG MACBOX_METALFX_FG "1"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
             preset_val ENV_SPILL_SHADERS MACBOX_SPILL_SHADERS "1"
-            preset_val ENV_LAZY_CPU_WRAPS MACBOX_METAL_LAZY_CPU_WRAPS "1"
-            preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
             ;;
         quality)
             CONSOLE="series-x"
