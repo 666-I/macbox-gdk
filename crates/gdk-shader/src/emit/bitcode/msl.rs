@@ -543,25 +543,242 @@ impl<'a> Emitter<'a> {
         self.emit_lds_globals()?;
         self.emit_hoisted_decls()?;
 
-        if self.rpo.len() == 1 {
+        if self.rpo.len() == 1 && matches!(self.m.blocks[self.rpo[0]].term, Some(Term::Ret) | None) {
             let b = self.rpo[0];
             self.emit_block_body(b, "    ")?;
-            match self.m.blocks[b].term {
-                Some(Term::Ret) | None => {}
-                Some(Term::Br(_)) | Some(Term::CondBr(_, _, _)) => {
-                    return Err("single_block_branch");
-                }
-            }
         } else {
             let cfg = CfgInfo::build(self.m, &self.rpo, &self.block_id)?;
-            let mut emitted = vec![false; self.rpo.len()];
-            self.emit_region(0, None, None, &cfg, &mut emitted, "    ")?;
-            if emitted.iter().any(|&x| !x) {
-                return Err("unstructured_cfg");
+            let body_start = self.out.len();
+            let saved_tmp = self.tmp_id;
+            let structured_ok = if cfg.ipdom.is_some() && self.rpo.len() > 1 {
+                let mut emitted = vec![false; self.rpo.len()];
+                match self.emit_region(0, None, None, &cfg, &mut emitted, "    ") {
+                    Ok(()) => !emitted.iter().any(|&x| !x),
+                    Err("unstructured_cfg" | "cfg_guard") => false,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                false
+            };
+            if !structured_ok {
+                self.out.truncate(body_start);
+                self.tmp_id = saved_tmp;
+                let all_nodes: HashSet<usize> = (0..self.rpo.len()).collect();
+                self.emit_reducible_region(0, None, None, &all_nodes, &cfg, "    ")?;
             }
         }
         self.out.push_str("}\n");
         Ok(std::mem::take(&mut self.out))
+    }
+
+    /// Structured loop-tree + topological DAG emitter for any reducible CFG.
+    /// Collapses every natural loop into a native `while (true)` and emits each
+    /// loop body / top-level region as a strictly-forward topological `if (_n == k)`
+    /// chain (zero block duplication, zero state-machine loops, native SIMT
+    /// reconvergence for barriers, wave ops, and spinlocks).
+    fn emit_reducible_region(
+        &mut self,
+        entry: usize,
+        cur_loop: Option<usize>,
+        cur_ex_var: Option<u32>,
+        region_set: &HashSet<usize>,
+        cfg: &CfgInfo,
+        ind: &str,
+    ) -> Result<(), &'static str> {
+        // 1. Identify immediate child loops strictly inside `region_set`.
+        let mut child_loops: Vec<usize> = cfg
+            .loop_bodies
+            .keys()
+            .copied()
+            .filter(|&h| Some(h) != cur_loop && region_set.contains(&h))
+            .collect();
+        child_loops.sort_unstable();
+        let immediate_loops: HashSet<usize> = child_loops
+            .iter()
+            .copied()
+            .filter(|&h| {
+                !child_loops.iter().any(|&other| {
+                    other != h
+                        && cfg.loop_bodies[&other].contains(&h)
+                        && cfg.loop_bodies[&other].len() > cfg.loop_bodies[&h].len()
+                })
+            })
+            .collect();
+
+        // 2. Map every block in `region_set` to its top-level item (either its
+        //    enclosing immediate child loop header or itself).
+        let mut owner: HashMap<usize, usize> = HashMap::with_capacity(region_set.len());
+        let mut items: Vec<usize> = Vec::new();
+        for &h in &immediate_loops {
+            items.push(h);
+            for &v in &cfg.loop_bodies[&h] {
+                if region_set.contains(&v) {
+                    owner.insert(v, h);
+                }
+            }
+        }
+        for &v in region_set {
+            if let std::collections::hash_map::Entry::Vacant(e) = owner.entry(v) {
+                e.insert(v);
+                items.push(v);
+            }
+        }
+        items.sort_unstable();
+
+        // 3. Build collapsed item DAG and topological-sort via Kahn's algorithm.
+        let mut dag_succs: HashMap<usize, Vec<usize>> = items.iter().map(|&it| (it, Vec::new())).collect();
+        let mut indeg: HashMap<usize, usize> = items.iter().map(|&it| (it, 0usize)).collect();
+        for &u in region_set {
+            let src_it = owner[&u];
+            for &v in &cfg.succs[u] {
+                if Some(v) == cur_loop || !region_set.contains(&v) {
+                    continue;
+                }
+                let dst_it = owner[&v];
+                if dst_it != src_it {
+                    let list = dag_succs.get_mut(&src_it).unwrap();
+                    if !list.contains(&dst_it) {
+                        list.push(dst_it);
+                        *indeg.get_mut(&dst_it).unwrap() += 1;
+                    }
+                }
+            }
+        }
+        let mut ready: std::collections::BTreeSet<usize> =
+            indeg.iter().filter(|&(_, &d)| d == 0).map(|(&it, _)| it).collect();
+        let mut topo: Vec<usize> = Vec::with_capacity(items.len());
+        while let Some(it) = ready.pop_first() {
+            topo.push(it);
+            for &nxt in &dag_succs[&it] {
+                let d = indeg.get_mut(&nxt).unwrap();
+                *d -= 1;
+                if *d == 0 {
+                    ready.insert(nxt);
+                }
+            }
+        }
+        if topo.len() != items.len() {
+            return Err("irreducible_cfg");
+        }
+
+        // 4. Emit topological DAG; only allocate `_n{t}` when >1 item exists.
+        let n_var = if topo.len() > 1 {
+            let t = self.next_tmp();
+            let entry_it = owner[&entry];
+            let _ = writeln!(self.out, "{ind}uint _n{t} = {entry_it}u;");
+            Some(t)
+        } else {
+            None
+        };
+        let inner_ind = if n_var.is_some() { format!("{ind}    ") } else { ind.to_owned() };
+
+        for it in topo {
+            if let Some(nv) = n_var {
+                let _ = writeln!(self.out, "{ind}if (_n{nv} == {it}u) {{");
+            }
+            if immediate_loops.contains(&it) {
+                let exits = &cfg.loop_exits[&it];
+                let child_ex = if exits.len() > 1 {
+                    let t = self.next_tmp();
+                    let _ = writeln!(self.out, "{inner_ind}uint _ex{t} = 0xffffffffu;");
+                    Some(t)
+                } else {
+                    None
+                };
+                let _ = writeln!(self.out, "{inner_ind}while (true) {{");
+                let loop_ind = format!("{inner_ind}    ");
+                self.emit_reducible_region(it, Some(it), child_ex, &cfg.loop_bodies[&it], cfg, &loop_ind)?;
+                let _ = writeln!(self.out, "{loop_ind}break;");
+                let _ = writeln!(self.out, "{inner_ind}}}");
+                if exits.len() == 1 {
+                    let ex = exits[0];
+                    self.emit_reducible_target(ex, cur_loop, cur_ex_var, n_var, region_set, &inner_ind);
+                } else if exits.len() > 1 {
+                    let ev = child_ex.unwrap();
+                    if let Some(h) = cur_loop {
+                        if exits.contains(&h) {
+                            let _ = writeln!(self.out, "{inner_ind}if (_ex{ev} == {h}u) {{ continue; }}");
+                        }
+                    }
+                    let outer_exits: Vec<usize> = exits
+                        .iter()
+                        .copied()
+                        .filter(|&ex| Some(ex) != cur_loop && !region_set.contains(&ex))
+                        .collect();
+                    if !outer_exits.is_empty() {
+                        let cond = outer_exits
+                            .iter()
+                            .map(|&ex| format!("_ex{ev} == {ex}u"))
+                            .collect::<Vec<_>>()
+                            .join(" || ");
+                        let _ = writeln!(self.out, "{inner_ind}if ({cond}) {{");
+                        if let Some(pv) = cur_ex_var {
+                            let _ = writeln!(self.out, "{inner_ind}    _ex{pv} = _ex{ev};");
+                        }
+                        let _ = writeln!(self.out, "{inner_ind}    break;");
+                        let _ = writeln!(self.out, "{inner_ind}}}");
+                    }
+                    if let Some(nv) = n_var {
+                        if exits.iter().any(|&ex| Some(ex) != cur_loop && region_set.contains(&ex)) {
+                            let _ = writeln!(self.out, "{inner_ind}_n{nv} = _ex{ev};");
+                        }
+                    }
+                }
+            } else {
+                let orig_b = self.rpo[it];
+                self.emit_block_body(orig_b, &inner_ind)?;
+                match self.m.blocks[orig_b].term {
+                    Some(Term::Ret) | None => {
+                        let _ = writeln!(self.out, "{inner_ind}return;");
+                    }
+                    Some(Term::Br(dst_orig)) => {
+                        self.emit_phi_copies(orig_b, dst_orig, &inner_ind)?;
+                        let dst = self.block_id[&dst_orig];
+                        self.emit_reducible_target(dst, cur_loop, cur_ex_var, n_var, region_set, &inner_ind);
+                    }
+                    Some(Term::CondBr(cond, t_orig, f_orig)) => {
+                        let ec = self.val_expr(cond)?;
+                        let t = self.block_id[&t_orig];
+                        let f = self.block_id[&f_orig];
+                        let b_ind = format!("{inner_ind}    ");
+                        let _ = writeln!(self.out, "{inner_ind}if ({ec}) {{");
+                        self.emit_phi_copies(orig_b, t_orig, &b_ind)?;
+                        self.emit_reducible_target(t, cur_loop, cur_ex_var, n_var, region_set, &b_ind);
+                        let _ = writeln!(self.out, "{inner_ind}}} else {{");
+                        self.emit_phi_copies(orig_b, f_orig, &b_ind)?;
+                        self.emit_reducible_target(f, cur_loop, cur_ex_var, n_var, region_set, &b_ind);
+                        let _ = writeln!(self.out, "{inner_ind}}}");
+                    }
+                }
+            }
+            if n_var.is_some() {
+                let _ = writeln!(self.out, "{ind}}}");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_reducible_target(
+        &mut self,
+        dst: usize,
+        cur_loop: Option<usize>,
+        cur_ex_var: Option<u32>,
+        n_var: Option<u32>,
+        region_set: &HashSet<usize>,
+        ind: &str,
+    ) {
+        if Some(dst) == cur_loop {
+            let _ = writeln!(self.out, "{ind}continue;");
+        } else if region_set.contains(&dst) {
+            if let Some(nv) = n_var {
+                let _ = writeln!(self.out, "{ind}_n{nv} = {dst}u;");
+            }
+        } else {
+            if let Some(ev) = cur_ex_var {
+                let _ = writeln!(self.out, "{ind}_ex{ev} = {dst}u;");
+            }
+            let _ = writeln!(self.out, "{ind}break;");
+        }
     }
 
     fn emit_region(
@@ -607,7 +824,7 @@ impl<'a> Emitter<'a> {
                     continue;
                 } else {
                     let ex_var = inner_ex_var.unwrap();
-                    let ipdom = cfg.ipdom[cur];
+                    let ipdom = cfg.ipdom.as_ref().and_then(|v| v[cur]);
                     let after_merge = match ipdom {
                         Some(m) if Some(m) != stop => Some(m),
                         _ => stop,
@@ -671,7 +888,7 @@ impl<'a> Emitter<'a> {
                             None => true,
                         }
                     };
-                    let ipdom = cfg.ipdom[cur];
+                    let ipdom = cfg.ipdom.as_ref().and_then(|v| v[cur]);
                     let merge = match ipdom {
                         Some(m) if Some(m) != stop && (in_loop_body(m) || self.is_loop_target(m, loop_ctx, cfg)) => {
                             Some(m)
@@ -2296,7 +2513,10 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
 /// Dominator, post-dominator, and natural-loop analysis for structured MSL CFG emission.
 struct CfgInfo {
     /// Immediate post-dominator of each RPO block (`None` = virtual exit).
-    ipdom: Vec<Option<usize>>,
+    /// `None` if some block cannot reach a return (handled by `emit_reducible_region`).
+    ipdom: Option<Vec<Option<usize>>>,
+    /// Forward/back successors of each RPO block.
+    succs: Vec<Vec<usize>>,
     /// Natural loop body (set of RPO indices) keyed by loop header RPO index.
     loop_bodies: HashMap<usize, HashSet<usize>>,
     /// Distinct exit blocks (RPO indices) of each natural loop.
@@ -2474,16 +2694,23 @@ impl CfgInfo {
                 }
             }
         }
-        let mut ipdom = vec![None; n];
+        let mut ipdom_vec = vec![None; n];
+        let mut ipdom_ok = true;
         for i in 0..n {
             let ri = rpos[i];
             if ri == undef || ridom[ri] == undef {
-                return Err("unreachable_exit");
+                ipdom_ok = false;
+                break;
             }
             let pd = rpost[ridom[ri]];
-            ipdom[i] = (pd < n).then_some(pd);
+            ipdom_vec[i] = (pd < n).then_some(pd);
         }
 
-        Ok(Self { ipdom, loop_bodies, loop_exits })
+        Ok(Self {
+            ipdom: ipdom_ok.then_some(ipdom_vec),
+            succs,
+            loop_bodies,
+            loop_exits,
+        })
     }
 }
