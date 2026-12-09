@@ -98,6 +98,9 @@ static int residency_wraps_added;
 static u64 residency_wraps_removed;
 static int residency_rt_added;
 static u64 residency_rt_removed;
+static int residency_detach = 1;
+static u64 residency_keep_ns = 250000000ull; // 250 ms (`MACBOX_METAL_RESIDENCY_KEEP`)
+static u64 residency_last_keep_ns = 0;
 static int residency_recent_added;
 static u64 residency_recent_removed;
 static int residency_flush_removals;
@@ -1027,6 +1030,7 @@ static void commit_residency_rt(void)
     os_unfair_lock_lock(&residency_lock);
     if (residency_rt && (residency_rt_added || residency_rt_removed >= 64)) {
         [residency_rt commit];
+        if (residency_detach) [residency_rt requestResidency];
         residency_rt_added = 0;
         residency_rt_removed = 0;
     }
@@ -1084,6 +1088,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency commit];
+            if (residency_detach) [residency requestResidency];
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1096,6 +1101,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_wraps_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency_wraps commit];
+            if (residency_detach) [residency_wraps requestResidency];
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1108,6 +1114,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_recent_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency_recent commit];
+            if (residency_detach) [residency_recent requestResidency];
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1130,6 +1137,7 @@ static void maintain_residency_on_present(u64 frame)
     u64 n = 0;
     if (residency_removed >= 32 || (residency_removed > 0 && (frame & 255) == 0)) {
         [residency commit];
+        if (residency_detach) [residency requestResidency];
         residency_added = 0;
         residency_removed = 0;
         n++;
@@ -1139,27 +1147,41 @@ static void maintain_residency_on_present(u64 frame)
         if (all.count > 0) {
             for (id<MTLAllocation> al in all) [residency_wraps addAllocation:al];
             [residency_wraps commit];
+            if (residency_detach) [residency_wraps requestResidency];
             residency_wraps_added = 0;
             residency_wraps_removed = 0;
             for (id<MTLAllocation> al in all) [residency_recent removeAllocation:al];
             [residency_recent commit];
+            if (residency_detach) [residency_recent requestResidency];
             residency_recent_added = 0;
             residency_recent_removed = 0;
             n += 2;
         }
     } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && ((frame & 63) == 0 || residency_flush_removals))) {
         [residency_recent commit];
+        if (residency_detach) [residency_recent requestResidency];
         residency_recent_added = 0;
         residency_recent_removed = 0;
         n++;
     }
     if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && ((frame & 255) == 0 || residency_flush_removals))) {
         [residency_wraps commit];
+        if (residency_detach) [residency_wraps requestResidency];
         residency_wraps_added = 0;
         residency_wraps_removed = 0;
         n++;
     }
     residency_flush_removals = 0;
+    if (residency_detach && residency_keep_ns > 0) {
+        u64 now = now_ns();
+        if (now - residency_last_keep_ns >= residency_keep_ns) {
+            residency_last_keep_ns = now;
+            if (residency) [residency requestResidency];
+            if (residency_wraps) [residency_wraps requestResidency];
+            if (residency_recent) [residency_recent requestResidency];
+            if (residency_rt) [residency_rt requestResidency];
+        }
+    }
     if (n > 0 && stats_enabled()) {
         gstats.res_commits += n;
         gstats.res_commit_ns += now_ns() - r0;
@@ -1211,6 +1233,17 @@ static NTSTATUS init(void *p)
             NSError *e = nil;
             const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
             if (pcbr && pcbr[0] == '1' && pcbr[1] == '\0') per_cb_residency = 1;
+            // Detached residency (`MACBOX_METAL_RESIDENCY_DETACH=1`, default on):
+            // keep sets resident via `requestResidency` instead of attaching to `queue`,
+            // avoiding macOS IOGPU's `wired + set_size` double-count unwire/rewire stalls
+            // once the working set crosses half the wired limit.
+            const char *rdet = getenv("MACBOX_METAL_RESIDENCY_DETACH");
+            residency_detach = (!per_cb_residency) && (!rdet || strcmp(rdet, "0") != 0);
+            const char *rkeep = getenv("MACBOX_METAL_RESIDENCY_KEEP");
+            if (rkeep && rkeep[0]) {
+                long ms = strtol(rkeep, NULL, 10);
+                residency_keep_ns = ms > 0 ? (u64)ms * 1000000ull : 0;
+            }
             residency = [device newResidencySetWithDescriptor:rd error:&e];
             MTLResidencySetDescriptor *rdw = [MTLResidencySetDescriptor new];
             rdw.label = @"macbox_wraps";
@@ -1229,7 +1262,8 @@ static NTSTATUS init(void *p)
                 [residency_wraps requestResidency];
                 [residency_recent requestResidency];
                 if (residency_rt) [residency_rt requestResidency];
-                if (!per_cb_residency) {
+                residency_last_keep_ns = now_ns();
+                if (!per_cb_residency && !residency_detach) {
                     [queue addResidencySet:residency];
                     [queue addResidencySet:residency_wraps];
                     [queue addResidencySet:residency_recent];
@@ -3513,7 +3547,7 @@ static int lift_readonly(u64 va, u64 len)
 
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
-struct wrap_args { u64 va, len, ok, handle, gpu; };
+struct wrap_args { u64 va, len, ok, handle, gpu, flags; };
 enum { WRAP_RETRIES = 2 };
 static NTSTATUS wrap(void *p)
 {
@@ -3547,7 +3581,11 @@ static NTSTATUS wrap(void *p)
             return 0;
         }
         b.label = WRAP_LABEL;
-        make_resident_wrap(b);
+        // `flags & 1`: lazy residency (`MACBOX_METAL_LAZY_RESIDENCY`) — defer
+        // `make_resident_wrap` until GPU work first touches this slice.
+        if (!(a->flags & 1)) {
+            make_resident_wrap(b);
+        }
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
         a->handle = hand_out(b);
@@ -8039,15 +8077,21 @@ static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
 {
-    if (!pool || pool.count <= keep) return;
-    for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
+    if (!pool) return;
+    for (NSInteger k = (NSInteger)pool.count - 1; k >= 0; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
-            u64 sz = (u64)eh.allocatedSize;
-            atomic_fetch_sub(cnt_p, 1);
-            atomic_fetch_sub(bytes_p, sz);
-            unmake_resident(eh);
-            [pool removeObjectAtIndex:(NSUInteger)k];
+            if (pool.count > keep) {
+                u64 sz = (u64)eh.allocatedSize;
+                atomic_fetch_sub(cnt_p, 1);
+                atomic_fetch_sub(bytes_p, sz);
+                unmake_resident(eh);
+                [pool removeObjectAtIndex:(NSUInteger)k];
+            } else {
+                // Mark kept spare empty heaps volatile so macOS can reclaim their
+                // backing pages immediately under memory pressure on 16 GiB Macs.
+                [eh setPurgeableState:MTLPurgeableStateVolatile];
+            }
         }
     }
 }
@@ -8132,15 +8176,26 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         : (compact_heaps ? (4ull << 20) : TEX_HEAP_BYTES);
     NSUInteger heap_bytes = is_rt ? rt_sz : tex_sz;
     id<MTLTexture> t = nil;
-    NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
     // and newer heaps empty out cleanly after loading bursts.
-    for (NSUInteger k = 0; k < count; k++) {
+    for (NSUInteger k = 0; k < pool.count; ) {
         id<MTLHeap> h = pool[k];
+        if (h.usedSize == 0) {
+            if ([h setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
+                // OS reclaimed this spare volatile heap under memory pressure; drop it.
+                u64 sz = (u64)h.allocatedSize;
+                atomic_fetch_sub(is_rt ? &res_rh_cnt : &res_th_cnt, 1);
+                atomic_fetch_sub(is_rt ? &res_rh_bytes : &res_th_bytes, sz);
+                unmake_resident(h);
+                [pool removeObjectAtIndex:k];
+                continue;
+            }
+        }
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
             t = [h newTextureWithDescriptor:d];
             if (t) break;
         }
+        k++;
     }
     if (!t) {
         prune_heap_pool_locked(pool, is_rt ? 1 : (is_small ? 1 : 2), is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
@@ -8359,9 +8414,18 @@ static NTSTATUS make_buffer(void *p)
             if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
-                NSUInteger count = buf_heaps.count;
-                for (NSUInteger k = 0; k < count; k++) {
+                for (NSUInteger k = 0; k < buf_heaps.count; ) {
                     id<MTLHeap> h = buf_heaps[k];
+                    if (h.usedSize == 0) {
+                        if ([h setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
+                            u64 sz = (u64)h.allocatedSize;
+                            atomic_fetch_sub(&res_bh_cnt, 1);
+                            atomic_fetch_sub(&res_bh_bytes, sz);
+                            unmake_resident(h);
+                            [buf_heaps removeObjectAtIndex:k];
+                            continue;
+                        }
+                    }
                     if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
@@ -8370,6 +8434,7 @@ static NTSTATUS make_buffer(void *p)
                             break;
                         }
                     }
+                    k++;
                 }
                 if (!b) {
                     prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
@@ -8734,7 +8799,7 @@ static NTSTATUS rt_build(void *p)
             pthread_mutex_lock(&submit_lock);
             if (!rt_queue) {
                 rt_queue = [device newCommandQueue];
-                if (rt_queue && residency_rt) [rt_queue addResidencySet:residency_rt];
+                if (rt_queue && residency_rt && !residency_detach) [rt_queue addResidencySet:residency_rt];
                 if (rt_queue && residency) [rt_queue addResidencySet:residency];
                 if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
                 if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];

@@ -285,7 +285,19 @@ impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
-        let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
+        self.wrap_opts(va, len, false)
+    }
+
+    /// Wraps `[va, va + len)` as a shared Metal buffer; when `no_resident` is
+    /// true (`MACBOX_METAL_LAZY_RESIDENCY`), skips adding it to the residency
+    /// set until `set_resident(handle, true)` is called on first GPU use.
+    pub(crate) fn wrap_opts(&self, va: *const u8, len: usize, no_resident: bool) -> Option<Wrapped> {
+        let mut a = WrapArgs {
+            va: va as u64,
+            len: len as u64,
+            flags: u64::from(no_resident),
+            ..Default::default()
+        };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })

@@ -237,6 +237,7 @@ apply_preset() {
             preset_val ENV_FG MACBOX_METALFX_FG "1"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
+            preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
             ;;
         quality)
             CONSOLE="series-x"

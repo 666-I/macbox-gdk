@@ -155,12 +155,34 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// `MACBOX_VIEW_SHAPE_PADDING=0` leaves the padding words of a shape as the title had them.
+fn padding_cleared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MACBOX_VIEW_SHAPE_PADDING").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// A placed view's shape and its address.
+///
+/// The padding words between D3D12 resource/view description fields are zeroed
+/// in the shape key so uninitialized stack bytes in those padding slots do not
+/// mint a fresh shape entry on every placed buffer view (which otherwise grows
+/// `SHAPE_TABLE` unboundedly and overflows into the view table).
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    ((unordered, *resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+    let mut resource = *resource;
+    if padding_cleared() {
+        (resource[1], resource[13]) = (0, 0);
+        if !unordered {
+            rest[3] = 0;
+        }
+        // ViewDimension == 1 (Buffer) for both SRV and UAV: word 9 is padding after Buffer.Flags.
+        if rest[1] == 1 {
+            rest[9] = 0;
+        }
+    }
+    ((unordered, resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
@@ -343,8 +365,10 @@ mod tests {
     /// another; memory past 1 TiB is a table entry.
     #[test]
     fn placed_views_share_a_shape() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
+        desc[3] = 0;
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         assert_eq!(words(&view(false, desc), false), None, "not without =all");
         let mut seen = None;
@@ -374,5 +398,36 @@ mod tests {
         assert_eq!(kind(GENERATIONS), 0);
         assert!(!current(5, 1));
         assert_eq!(view_of(5, 1), None);
+    }
+
+    /// Padding words in D3D12 resource/view descriptions are zeroed out of the
+    /// shape key so stack noise never mints duplicate shapes, while live fields
+    /// (UAV word 3, texture view word 9) are preserved.
+    #[test]
+    fn padding_is_no_part_of_a_shape() {
+        let shape = |unordered: bool, resource: [u32; 14], desc: [u32; 16]| {
+            let [i, generation] = words(&View::Placed(unordered, resource, desc), true).expect("fits");
+            (payload(i, generation) >> PLACED_ADDRESS_BITS, view_of(i, generation))
+        };
+        let mut resource: [u32; 14] = [1, 0, 0, 0, 0x5ee3_0044, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut desc: [u32; 16] = [0x27, 1, 0x1688, 0, 0, 0, 0x11, 0, 1, 0, 0x4950_0000, 0xd, 0x16, 0, 0, 0];
+        let (clean, back) = shape(false, resource, desc);
+        assert_eq!(back, Some(View::Placed(false, resource, desc)));
+        let (plain_resource, plain_desc) = (resource, desc);
+        (resource[1], resource[13], desc[3], desc[9]) = (0x3d77_27ff, 0x0af0_6950, 0x3b80_0000, 0x3d5c_9fff);
+        let (dirty, back) = shape(false, resource, desc);
+        assert_eq!(dirty, clean, "one shape whatever the padding holds");
+        assert_eq!(back, Some(View::Placed(false, plain_resource, plain_desc)));
+        // An unordered view's word 3 is the high half of FirstElement.
+        let (first, _) = shape(true, plain_resource, plain_desc);
+        let mut other = plain_desc;
+        other[3] = 1;
+        assert_ne!(shape(true, plain_resource, other).0, first);
+        // A texture view (dimension 4): word 9 is a union field and stays.
+        let mut texture = plain_desc;
+        texture[1] = 4;
+        let (a, _) = shape(false, plain_resource, texture);
+        texture[9] = 7;
+        assert_ne!(shape(false, plain_resource, texture).0, a);
     }
 }

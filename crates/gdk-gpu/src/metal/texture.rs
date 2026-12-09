@@ -480,10 +480,19 @@ pub(crate) fn evict_unused(frame: u64) {
             };
             drop(drained);
         }
+        // `MACBOX_METAL_TARGET_EVICT` (default on): periodically sweep unreferenced
+        // render targets untouched for >=300 frames even when total RT bytes are
+        // below `target_high`, so targets abandoned after resets/transitions don't
+        // linger in `rt_heaps`.
+        static TARGET_EVICT: OnceLock<bool> = OnceLock::new();
+        let target_evict_always = *TARGET_EVICT.get_or_init(|| {
+            !std::env::var("MACBOX_METAL_TARGET_EVICT").is_ok_and(|v| v.trim() == "0")
+        });
+        let periodic_target_sweep = target_evict_always && tb > 0 && frame % 60 == 0;
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
-        let want_target = tb > target_high;
+        let want_target = tb > target_high || periodic_target_sweep;
         if !want_non_target && !want_target {
             return;
         }
@@ -500,8 +509,8 @@ pub(crate) fn evict_unused(frame: u64) {
         let target_heavy = tb > target_high.saturating_add(512 << 20);
         let min_target_age: u64 = if (low_mem || target_heavy) && pressure {
             240
-        } else if pressure {
-            360
+        } else if pressure || target_evict_always {
+            300
         } else {
             600
         };
@@ -643,12 +652,12 @@ pub(crate) fn evict_unused(frame: u64) {
     if !target_cands.is_empty() {
         target_cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_target = target_b;
-        let target_floor = target_high / 2;
+        let target_floor = if target_b > target_high { target_high / 2 } else { 0 };
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
         for (_, k, mem, sz) in target_cands {
-            if to_evict.len() >= 32 || (!pressure && rem_target <= target_floor) {
+            if to_evict.len() >= 32 || (!pressure && target_floor > 0 && rem_target <= target_floor) {
                 break;
             }
             rem_target = rem_target.saturating_sub(sz);

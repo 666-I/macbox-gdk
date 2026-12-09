@@ -2876,6 +2876,58 @@ fn stand_in(dxgi: u32) -> Option<u64> {
         .map(|(_, id)| *id)
 }
 
+/// Shared 4 MiB Metal buffer slab for small (`<= 64 KiB`) typed-view shadows
+/// (`MACBOX_METAL_SHADOW_SLABS=1`, default on). Packing shadows into slabs
+/// prevents 64 KiB-per-shadow buffer heap fragmentation and growth.
+struct ShadowSlab {
+    handle: Handle,
+    cpu: usize,
+    len: usize,
+}
+
+impl Drop for ShadowSlab {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            crate::metal::memory::bury(self.handle);
+        }
+    }
+}
+
+const SHADOW_SLAB_BYTES: usize = 4 << 20;
+const SHADOW_SLAB_MAX_ITEM: usize = 64 << 10;
+const SHADOW_SLAB_ALIGN: usize = 256;
+
+static SHADOW_SLAB_CUR: Mutex<Option<(Arc<ShadowSlab>, usize)>> = Mutex::new(None);
+
+fn shadow_slabs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("MACBOX_METAL_SHADOW_SLABS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+fn alloc_shadow_slab_slice(m: &crate::metal::Metal, bytes: usize) -> Option<(Arc<ShadowSlab>, usize, usize)> {
+    let aligned = bytes.next_multiple_of(SHADOW_SLAB_ALIGN);
+    let mut cur = SHADOW_SLAB_CUR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((slab, off)) = cur.as_mut()
+        && *off + aligned <= slab.len
+    {
+        let start = *off;
+        *off += aligned;
+        return Some((Arc::clone(slab), start, slab.cpu + start));
+    }
+    let buf = m.new_buffer(SHADOW_SLAB_BYTES)?;
+    let slab = Arc::new(ShadowSlab {
+        handle: buf.handle,
+        cpu: buf.cpu,
+        len: SHADOW_SLAB_BYTES,
+    });
+    let cpu = slab.cpu;
+    *cur = Some((Arc::clone(&slab), aligned));
+    Some((slab, 0, cpu))
+}
+
 /// Refcounted Metal typed buffer view (`MTLTexture` over a `MTLBuffer`, or a
 /// widened/unaligned shadow buffer + its view). Held in [`TYPED`] /
 /// [`SHADOW_TYPED`] and by every live descriptor-heap slot referencing its
@@ -2887,6 +2939,7 @@ pub(crate) struct TypedView {
     buf_handle: Handle,
     resource_id: u64,
     last_used: AtomicU64,
+    _slab: Option<Arc<ShadowSlab>>,
 }
 
 impl Drop for TypedView {
@@ -2980,20 +3033,30 @@ fn shadow_typed_view(
         return Ok(id);
     }
     let m = crate::metal::metal().ok_or(4usize)?;
-    // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
-    let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
-    let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+    let (buf_handle, view_offset, dst_cpu, owned_buf, slab) =
+        if shadow_slabs_enabled() && (dst_bytes as usize) <= SHADOW_SLAB_MAX_ITEM {
+            let (slab, off, cpu) = alloc_shadow_slab_slice(m, dst_bytes as usize).ok_or(4usize)?;
+            (slab.handle, off as u64, cpu, 0u64, Some(slab))
+        } else {
+            // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
+            let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
+            let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+            (buf.handle, 0u64, buf.cpu, buf.handle, None)
+        };
     let mut tmp = Vec::new();
-    let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
-    let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
-        crate::metal::memory::bury(buf.handle);
+    let _ = fill_shadow_typed(address, src_bytes as usize, dst_cpu, widen_w, &mut tmp);
+    let Some(v) = m.buffer_view(buf_handle, view_offset, texels, mtl_format, dst_elem_bytes) else {
+        if owned_buf != 0 {
+            crate::metal::memory::bury(owned_buf);
+        }
         return Err(4);
     };
     let tv = Arc::new(TypedView {
         view_handle: v.handle,
-        buf_handle: buf.handle,
+        buf_handle: owned_buf,
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
+        _slab: slab,
     });
     let existing = {
         let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
@@ -3168,6 +3231,7 @@ fn typed_view(
         buf_handle: 0,
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
+        _slab: None,
     });
     by_wrap.insert(key, Arc::clone(&tv));
     TYPED_COUNT.fetch_add(1, Ordering::Relaxed);

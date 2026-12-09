@@ -299,6 +299,7 @@ pub(crate) struct WrapArgs {
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) gpu: u64,
+    pub(crate) flags: u64,
 }
 
 #[repr(C)]

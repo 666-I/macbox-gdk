@@ -21,6 +21,31 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use super::Handle;
 
 /// One wrapped range.
+const NO_PAGE_ID: u32 = u32::MAX;
+
+/// Whether large commits (`>= 64 MiB`) are split into `32 MiB` steps wrapped
+/// without residency until GPU work first touches each step
+/// (`MACBOX_METAL_LAZY_RESIDENCY=1`, default on). Keeps untouched pages of
+/// large title commits out of Metal's wired residency set.
+pub(crate) fn lazy_residency() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("MACBOX_METAL_LAZY_RESIDENCY")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if on {
+            tracing::info!(
+                min_mib = LAZY_MIN >> 20,
+                step_mib = LAZY_STEP >> 20,
+                "MACBOX_METAL_LAZY_RESIDENCY=1: wrapping large commits in 32 MiB lazy-resident steps"
+            );
+        }
+        on
+    })
+}
+
+const LAZY_MIN: usize = 64 << 20;
+const LAZY_STEP: usize = 32 << 20;
+
 #[derive(Debug)]
 pub(crate) struct Wrap {
     pub(crate) len: usize,
@@ -29,8 +54,8 @@ pub(crate) struct Wrap {
     /// wraps, non-zero for mapped views backed by a physical-section buffer).
     pub(crate) base_offset: usize,
     pub(crate) gpu: u64,
-    /// Its id in the page tables (none: they had no room).
-    pub(crate) id: Option<u32>,
+    /// Its id in the page tables (`NO_PAGE_ID`: none / not yet registered).
+    pub(crate) id: AtomicU32,
     /// Unique wrap instance id (used by `descriptor::metal::USES` and `TYPED`
     /// so unmapping one mapped view of a shared section invalidates only that
     /// view's heap slots and typed views).
@@ -40,8 +65,29 @@ pub(crate) struct Wrap {
     pub(crate) owned: bool,
     /// True once `translate` or `span` handed out this wrap to GPU work.
     pub(crate) touched: AtomicBool,
+    /// True while this wrap's buffer has not yet been added to Metal's residency
+    /// set (`MACBOX_METAL_LAZY_RESIDENCY=1`).
+    pub(crate) lazy: AtomicBool,
     /// Frame when this wrap or span was last returned to GPU work (for cold span eviction).
     pub(crate) last_used: AtomicU64,
+}
+
+impl Wrap {
+    #[inline]
+    fn new_page_id(id: Option<u32>) -> AtomicU32 {
+        AtomicU32::new(id.unwrap_or(NO_PAGE_ID))
+    }
+
+    #[inline]
+    pub(crate) fn page_id(&self) -> Option<u32> {
+        let v = self.id.load(Ordering::Acquire);
+        (v != NO_PAGE_ID).then_some(v)
+    }
+
+    #[inline]
+    fn set_page_id(&self, id: Option<u32>) {
+        self.id.store(id.unwrap_or(NO_PAGE_ID), Ordering::Release);
+    }
 }
 
 /// Monotonic unique id for every wrap and span instance.
@@ -500,6 +546,16 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
     }
+    if w.lazy.load(Ordering::Acquire) && w.lazy.swap(false, Ordering::AcqRel) {
+        if let Some(m) = super::metal() {
+            m.set_resident(w.handle, true);
+        }
+        if w.page_id().is_none()
+            && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
+        {
+            w.set_page_id(Some(id));
+        }
+    }
     touch_used(w);
     Place {
         handle: w.handle,
@@ -507,7 +563,7 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
         wrap_offset: offset as u64,
         gpu: w.gpu + offset as u64,
         left: w.len - offset,
-        id: w.id,
+        id: w.page_id(),
         wrap_id: w.wrap_id,
     }
 }
@@ -643,7 +699,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 .range((lowest, 0)..=(va_u, usize::MAX))
                 .rev()
                 .find(|&(&(s, l), w)| {
-                    s + l > va_u && w.id.is_some() && (s + l >= hi_limit || map.get_start(s + l).is_none())
+                    s + l > va_u && w.page_id().is_some() && (s + l >= hi_limit || map.get_start(s + l).is_none())
                 })
                 .map(|(&(s, l), w)| {
                     touch_used(w);
@@ -655,7 +711,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                             wrap_offset: offset as u64,
                             gpu: w.gpu + offset as u64,
                             left: w.len - offset,
-                            id: w.id,
+                            id: w.page_id(),
                             wrap_id: w.wrap_id,
                         },
                         (s + l < hi_limit).then_some(s + l),
@@ -705,7 +761,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
             wrap_offset: offset as u64,
             gpu: w.gpu + offset as u64,
             left: w.len - offset,
-            id: w.id,
+            id: w.page_id(),
             wrap_id: w.wrap_id,
         }
     };
@@ -722,7 +778,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = find_key(&spans, run_end) {
             let w = &spans[&key];
-            if w.id.is_some() {
+            if w.page_id().is_some() {
                 return Some(place_of(key.0, w));
             }
             true
@@ -734,8 +790,8 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = find_key(&spans, run_end) {
             let w = spans.get_mut(&key).unwrap();
-            if w.id.is_none() {
-                w.id = super::pages::add_pair(w.gpu, w.len as u64);
+            if w.page_id().is_none() {
+                w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
             }
             return Some(place_of(key.0, w));
         }
@@ -807,17 +863,18 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         return None;
     }
     let now = crate::frame::current();
-    let (mut wrap, new_handle) = if same_section {
+    let (wrap, new_handle) = if same_section {
         (
             Wrap {
                 len: run_len,
                 handle: first_handle,
                 base_offset: first_base,
                 gpu: first_gpu,
-                id: None,
+                id: Wrap::new_page_id(None),
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
+                lazy: AtomicBool::new(false),
                 last_used: AtomicU64::new(now),
             },
             None,
@@ -842,10 +899,11 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 handle: made.handle,
                 base_offset: 0,
                 gpu: made.gpu,
-                id: None,
+                id: Wrap::new_page_id(None),
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
+                lazy: AtomicBool::new(false),
                 last_used: AtomicU64::new(now),
             },
             Some((m, made.handle)),
@@ -855,17 +913,17 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = find_key(&spans, cur) {
             let w = spans.get_mut(&key).unwrap();
-            if w.id.is_none() {
-                w.id = super::pages::add_pair(w.gpu, w.len as u64);
+            if w.page_id().is_none() {
+                w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
             }
             Some(place_of(key.0, w))
         } else if let Some(w) = spans.get_mut(&(run_start, run_len)) {
-            if w.id.is_none() {
-                w.id = super::pages::add_pair(w.gpu, w.len as u64);
+            if w.page_id().is_none() {
+                w.set_page_id(super::pages::add_pair(w.gpu, w.len as u64));
             }
             Some(place_of(run_start, w))
         } else {
-            wrap.id = super::pages::add_pair(wrap.gpu, run_len as u64);
+            wrap.set_page_id(super::pages::add_pair(wrap.gpu, run_len as u64));
             SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
             let p = place_of(run_start, &wrap);
             spans.insert((run_start, run_len), wrap);
@@ -1009,7 +1067,7 @@ fn evict_cold_spans(frame: u64) {
             }
             if let Some(w) = spans.remove(&key) {
                 views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
-                if let Some(id) = w.id {
+                if let Some(id) = w.page_id() {
                     ids.push(id);
                 }
                 removed_wrap_ids.push(w.wrap_id);
@@ -1334,7 +1392,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
             wrap_offset: offset as u64,
             gpu: w.gpu + offset as u64,
             left: w.len - offset,
-            id: w.id,
+            id: w.page_id(),
             wrap_id: w.wrap_id,
         })
     };
@@ -1419,10 +1477,11 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 handle: first_handle,
                 base_offset: first_base,
                 gpu: first_gpu,
-                id: None,
+                id: Wrap::new_page_id(None),
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
+                lazy: AtomicBool::new(false),
                 last_used: AtomicU64::new(now),
             },
             None,
@@ -1447,10 +1506,11 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 handle: made.handle,
                 base_offset: 0,
                 gpu: made.gpu,
-                id: None,
+                id: Wrap::new_page_id(None),
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
+                lazy: AtomicBool::new(false),
                 last_used: AtomicU64::new(now),
             },
             Some((m, made.handle)),
@@ -1537,10 +1597,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     handle,
                     base_offset,
                     gpu,
-                    id,
+                    id: Wrap::new_page_id(id),
                     wrap_id: next_wrap_id(),
                     owned: false,
                     touched: AtomicBool::new(false),
+                    lazy: AtomicBool::new(false),
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
@@ -1580,10 +1641,11 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 handle,
                 base_offset,
                 gpu,
-                id,
+                id: Wrap::new_page_id(id),
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(false),
+                lazy: AtomicBool::new(false),
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
@@ -1820,6 +1882,18 @@ fn cold_unresident_pass(frame: u64) {
 /// wraps replace them (the memory was released and committed again).
 pub(crate) fn wrap(at: usize, len: usize) {
     let chunk = split_chunk_bytes();
+    if lazy_residency() && len >= LAZY_MIN && (at & 0xFFFF) == 0 && (len & 0xFFFF) == 0 {
+        let step = if chunk > 0 { chunk.min(LAZY_STEP) } else { LAZY_STEP };
+        SPLITS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+        let mut a = at;
+        let end = at.saturating_add(len);
+        while a < end {
+            let l = step.min(end - a);
+            wrap_one_opts(a, l, true);
+            a += l;
+        }
+        return;
+    }
     if splits_into_chunks(at, len, chunk) {
         SPLITS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
         let mut a = at;
@@ -1836,6 +1910,10 @@ pub(crate) fn wrap(at: usize, len: usize) {
 }
 
 fn wrap_one(at: usize, len: usize) {
+    wrap_one_opts(at, len, false);
+}
+
+fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
         return;
@@ -1848,11 +1926,11 @@ fn wrap_one(at: usize, len: usize) {
             return;
         }
         if !has_overlap(&map, at, len) {
-            let wrapped = match wrap_writable(m, at, len) {
+            let wrapped = match wrap_writable_opts(m, at, len, lazy) {
                 Some(w) => {
                     let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
                         || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                    let id = super::pages::added(at as u64, len as u64, w.gpu);
+                    let id = if lazy { None } else { super::pages::added(at as u64, len as u64, w.gpu) };
                     map.insert(
                         at,
                         Wrap {
@@ -1860,10 +1938,11 @@ fn wrap_one(at: usize, len: usize) {
                             handle: w.handle,
                             base_offset: 0,
                             gpu: w.gpu,
-                            id,
+                            id: Wrap::new_page_id(id),
                             wrap_id: next_wrap_id(),
                             owned: true,
                             touched: AtomicBool::new(false),
+                            lazy: AtomicBool::new(lazy),
                             last_used: AtomicU64::new(crate::frame::current()),
                         },
                     );
@@ -1903,11 +1982,11 @@ fn wrap_one(at: usize, len: usize) {
             finish_removed(removed);
             continue;
         }
-        let wrapped = match wrap_writable(m, at, len) {
+        let wrapped = match wrap_writable_opts(m, at, len, lazy) {
             Some(w) => {
                 let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
                     || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                let id = super::pages::added(at as u64, len as u64, w.gpu);
+                let id = if lazy { None } else { super::pages::added(at as u64, len as u64, w.gpu) };
                 map.insert(
                     at,
                     Wrap {
@@ -1915,10 +1994,11 @@ fn wrap_one(at: usize, len: usize) {
                         handle: w.handle,
                         base_offset: 0,
                         gpu: w.gpu,
-                        id,
+                        id: Wrap::new_page_id(id),
                         wrap_id: next_wrap_id(),
                         owned: true,
                         touched: AtomicBool::new(false),
+                        lazy: AtomicBool::new(lazy),
                         last_used: AtomicU64::new(crate::frame::current()),
                     },
                 );
@@ -1957,6 +2037,10 @@ fn wrap_one(at: usize, len: usize) {
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapped> {
+    wrap_writable_opts(m, at, len, false)
+}
+
+fn wrap_writable_opts(m: &super::Metal, at: usize, len: usize, no_resident: bool) -> Option<super::Wrapped> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -1979,7 +2063,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapp
         }
         here = region_end.max(here + 1);
     }
-    let made = m.wrap(at as *const u8, len);
+    let made = m.wrap_opts(at as *const u8, len, no_resident);
     for (from, bytes, old) in changed {
         let mut was = 0;
         // SAFETY: as above.
@@ -2672,7 +2756,7 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
                 removed_wrap_ids.push(w.wrap_id);
-                if let Some(id) = w.id
+                if let Some(id) = w.page_id()
                     && super::pages::unmap_pair(id)
                 {
                     removed.ids.push(id);
@@ -2700,7 +2784,7 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
         if let Some(w) = map.remove(&start) {
             removed.any_unmapped = true;
             let mut exposed = false;
-            if let Some(id) = w.id {
+            if let Some(id) = w.page_id() {
                 let left = &map.map;
                 let (live, was_exposed) =
                     super::pages::unmap(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
@@ -2733,7 +2817,7 @@ fn most_of(map: &BTreeMap<usize, Box<Wrap>>, lo: usize, hi: usize) -> Option<(u3
     map.range(..hi)
         .rev()
         .take_while(|&(&start, w)| start + w.len > lo)
-        .filter_map(|(&start, w)| Some((w.id?, ((start + w.len).min(hi) - start.max(lo)) as u32)))
+        .filter_map(|(&start, w)| Some((w.page_id()?, ((start + w.len).min(hi) - start.max(lo)) as u32)))
         .max_by_key(|&(_, bytes)| bytes)
 }
 
@@ -2855,7 +2939,7 @@ pub(crate) fn debug_stats() -> String {
             }
             if !w.owned {
                 sv_c += 1;
-            } else if w.id.is_some() {
+            } else if w.page_id().is_some() {
                 sr_c += 1;
                 sr_b += w.len as u64;
                 if now.saturating_sub(w.last_used.load(Ordering::Relaxed)) <= 10 {
@@ -2961,10 +3045,11 @@ mod tests {
                     handle: at as u64,
                     base_offset: 0,
                     gpu,
-                    id: Some(at as u32 >> 16),
+                    id: Wrap::new_page_id(Some(at as u32 >> 16)),
                     wrap_id: at as u64,
                     owned: true,
                     touched: AtomicBool::new(false),
+                    lazy: AtomicBool::new(false),
                     last_used: AtomicU64::new(0),
                 },
             );
