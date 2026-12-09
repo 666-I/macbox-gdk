@@ -56,6 +56,9 @@ def parse_run_log(path):
                 kv = parse_kv_floats(line)
                 if "fps" in kv:
                     data["frame_summaries"].append((kv, line))
+                # gpu_errors= is only ever on the frame summary line.
+                if kv.get("gpu_errors", 0) > 0:
+                    data["errors"].append(line)
             elif "macbox_metal: gpu_ms/frame" in line:
                 rec = {}
                 for key, pat in [
@@ -137,11 +140,8 @@ def parse_run_log(path):
                 data["cpu_breakdowns"].append(line)
             elif "metal memory breakdown" in line:
                 data["mem_breakdowns"].append(line)
-            elif "long frame" in line or "gpu_errors=" in line and "gpu_errors=0" not in line:
-                if "long frame" in line:
-                    data["long_frames"].append(line)
-                else:
-                    data["errors"].append(line)
+            elif "long frame" in line:
+                data["long_frames"].append(line)
             elif "command buffer failed" in line or "Insufficient Memory" in line:
                 data["errors"].append(line)
     return data
@@ -379,7 +379,7 @@ while [ $# -gt 0 ]; do
         --)
             shift; break ;;
         -h|--help)
-            sed -n '2,9p' "$0"
+            sed -n '2,8p' "$0"
             exit 0 ;;
         *)
             break ;;
