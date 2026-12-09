@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +147,9 @@ pub(crate) struct RtBuildArgs {
     pub(crate) instance_offset: u64,
     pub(crate) blas_handles_ptr: u64,
     pub(crate) blas_count: u64,
+    /// Optional `const u32*` of length `count` holding per-instance 24-bit
+    /// `InstanceContributionToHitGroupIndex` values for `IRRaytracingAccelerationStructureGPUHeader`.
+    pub(crate) contrib_ptr: u64,
     /// Bit 0: wait for completion; bit 1: allow refit.
     pub(crate) flags: u64,
     pub(crate) handle: u64,

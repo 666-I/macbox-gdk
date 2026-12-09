@@ -67,6 +67,7 @@
 *.zip
 *.7z
 *.rar
+*.dmg
 
 # Editor / OS noise
 .vs/
@@ -77,3 +78,6 @@ Thumbs.db
 
 # Private notes, kept out of the repository
 HANDOFF.md
+
+# Claude Code agent worktrees (whole checkouts of their own)
+/.claude/worktrees/

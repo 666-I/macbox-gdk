@@ -812,30 +812,30 @@ impl Module {
             if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
                 continue;
             }
-            // Hoist from every loop block in dominator order: `must_exec` blocks
-            // may hoist any `Effect::Pure` op, while conditionally-executed blocks
-            // inside the loop may safely speculate non-trapping pure ops (all
-            // `Effect::Pure` ops except integer div/rem and calls).
-            let loop_blocks: Vec<(usize, bool)> = tree
+            // Only the header is guaranteed to run after entering the loop.
+            // A block that dominates every back edge can still be bypassed by
+            // an early exit. Loads from constant tables can rely on a guard
+            // even though their values are immutable.
+            let loop_blocks: Vec<usize> = tree
                 .order
                 .iter()
                 .copied()
-                .filter(|&b| in_loop[b])
-                .map(|b| (b, back.iter().all(|&u| dominates(b, u))))
+                .filter(|&b| in_loop[b] && dominates(h, b))
                 .collect();
             let mut again = true;
             while again {
                 again = false;
-                for &(b, guaranteed) in &loop_blocks {
+                for &b in &loop_blocks {
                     let mut keep = Vec::with_capacity(self.blocks[b].body.len());
                     let body = std::mem::take(&mut self.blocks[b].body);
                     for i in body {
                         let safe_to_hoist = self.class(&effects, i) == Effect::Pure
-                            && (guaranteed
+                            && (b == h
                                 || !matches!(
                                     self.insts[i as usize].op,
                                     Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..)
                                         | Op::Call(..)
+                                        | Op::Load(..)
                                 ));
                         if safe_to_hoist {
                             let mut invariant = true;
@@ -1238,6 +1238,41 @@ mod tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn loop_hoisting_keeps_a_table_load_behind_its_bounds_check() {
+        for exits_on_invalid_index in [false, true] {
+            let Kit { mut m, b: entry, reads, writes, .. } = kit();
+            let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let i32t = m.int(32);
+            let table_ty = m.array(2, i32t);
+            let init = m.aggregate(table_ty, &[one, two]);
+            let table = m.constant_global("table", init);
+            let index = m.call(entry, reads, vec![zero, one]);
+            let (head, in_bounds, latch, exit) =
+                (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            m.terminate(entry, Term::Br(head));
+            let valid = m.cmp(head, pred::IULT, index, two);
+            let invalid = if exits_on_invalid_index { exit } else { latch };
+            m.terminate(head, Term::CondBr(valid, in_bounds, invalid));
+            let address = m.element(in_bounds, table, index);
+            let value = m.load(in_bounds, address);
+            m.call(in_bounds, writes, vec![value, zero]);
+            m.terminate(in_bounds, Term::Br(latch));
+            let count = m.call(latch, reads, vec![one, one]);
+            let repeat = m.cmp(latch, pred::NE, count, zero);
+            m.terminate(latch, Term::CondBr(repeat, head, exit));
+            m.terminate(exit, Term::Ret);
+
+            m.optimise(ALL);
+            let V::Inst(load) = value else { unreachable!() };
+            assert!(
+                m.blocks[in_bounds].body.contains(&load),
+                "a load must only run for an in-range index (early exit: {exits_on_invalid_index})"
+            );
+            let _ = m.write();
+        }
     }
 
     #[test]

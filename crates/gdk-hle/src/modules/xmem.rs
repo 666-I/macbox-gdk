@@ -166,7 +166,13 @@ pub extern "system" fn XMemVirtualAlloc(
         // watched (their physical-page views are copied whole). Nor is
         // anything under Rosetta, where Wine's watch faults on first writes
         // Rosetta cannot resume (`gdk_gpu::fault_tracking`).
-        if !placeholder && kind & MEM_RESERVE_PLACEHOLDER == 0 && gdk_gpu::fault_tracking() {
+        // `MACBOX_XMEM_WRITE_WATCH=0` leaves the watch out while tracking
+        // stays on for the rest (a measurement switch).
+        if !placeholder
+            && kind & MEM_RESERVE_PLACEHOLDER == 0
+            && gdk_gpu::fault_tracking()
+            && std::env::var("MACBOX_XMEM_WRITE_WATCH").as_deref() != Ok("0")
+        {
             kind |= MEM_WRITE_WATCH;
         }
     }

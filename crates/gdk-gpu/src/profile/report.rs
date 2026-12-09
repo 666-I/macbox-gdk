@@ -217,7 +217,14 @@ pub(crate) struct Totals {
     pub(crate) chains: Option<HashMap<[u64; CALLERS + 1], Count>>,
     /// Running samples left out of `chains` for want of room.
     pub(crate) chains_dropped: u64,
+    /// Waiting samples by their first [`WAIT_FRAMES`] frames: where a
+    /// thread waits, and what called the wait.
+    pub(crate) waits: HashMap<[u64; WAIT_FRAMES], Count>,
 }
+
+/// Frames kept for a waiting sample (the wait, the runtime or system code
+/// that waits, and the title code that asked).
+pub(crate) const WAIT_FRAMES: usize = 8;
 
 impl Totals {
     /// Sums that also keep caller chains.
@@ -243,6 +250,13 @@ impl Totals {
             bucket(rip) | 1
         };
         self.functions.entry(function).or_default().add(s);
+        if !s.running && !s.io && !s.unseen && self.waits.len() < MAX_CHAINS {
+            let mut key = [0; WAIT_FRAMES];
+            for (k, &f) in key.iter_mut().zip(s.frames) {
+                *k = f;
+            }
+            self.waits.entry(key).or_default().add(s.us);
+        }
         if s.running
             && let Some(chains) = &mut self.chains
         {
@@ -817,6 +831,15 @@ pub(crate) fn render(
             5,
             name,
         );
+        let mut waits: Vec<(&[u64; WAIT_FRAMES], &Count)> = t.totals.waits.iter().collect();
+        waits.sort_unstable_by(|a, b| b.1.us.cmp(&a.1.us).then(a.0.cmp(b.0)));
+        if !waits.is_empty() {
+            let _ = writeln!(out, "  where it waits (up to {WAIT_FRAMES} frames, the wait first)");
+            for (frames, c) in waits.into_iter().take(3) {
+                let chain: Vec<String> = frames.iter().take_while(|&&f| f != 0).map(|&f| name(f)).collect();
+                let _ = writeln!(out, "  {:8.2} {:8}  {}", scale.per(c.us), c.samples, chain.join(" < "));
+            }
+        }
     }
     if !quiet.is_empty() {
         let _ = writeln!(out, "waiting in every sample: {}", quiet.join(", "));

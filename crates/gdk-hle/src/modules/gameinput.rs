@@ -748,6 +748,7 @@ impl State {
     /// macOS port: [`State::poll`] with `MACBOX_ONE_PAD` (gameinput_mac.rs):
     /// the host slots stay empty and the keyboard's stand-in, always there,
     /// takes the keys, scripted keys and every host pad.
+    #[allow(clippy::too_many_arguments)]
     fn poll_one_pad(
         &mut self,
         devices: &[Device; DEVICES],

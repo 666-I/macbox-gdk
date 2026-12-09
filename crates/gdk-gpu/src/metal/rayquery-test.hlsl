@@ -16,5 +16,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     uint hit = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1u : 0u;
     float t = (hit != 0u) ? q.CommittedRayT() : -1.0;
-    outb.Store2(id.x * 8u, uint2(hit, asuint(t)));
+    uint contrib = (hit != 0u) ? q.CommittedInstanceContributionToHitGroupIndex() : 0u;
+    outb.Store4(id.x * 16u, uint4(hit, asuint(t), contrib, 0u));
 }

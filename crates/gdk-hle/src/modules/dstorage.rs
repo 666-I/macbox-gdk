@@ -1718,6 +1718,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            blocked: None,
             idle: 0,
             finish_waiters: 0,
             clock: [0; 3],

@@ -103,6 +103,9 @@ fn placed_buf_meta_from_shape(shape: super::inline::Shape) -> Option<PlacedBufMe
         return None;
     }
     let desc10: [u32; 10] = rest[..10].try_into().ok()?;
+    if desc10[1] == 11 {
+        return None;
+    }
     let words_at = if unordered { 2 } else { 4 };
     let is_typed = desc10[1] == 1 && desc10[0] != 0 && (desc10[8] & 1) == 0 && desc10[words_at + 3] == 0;
     if is_typed {
@@ -2076,13 +2079,16 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
             let unordered = matches!(view, View::Unordered(..));
             if *resource == 0 {
                 if !unordered
-                    && crate::metal::bvh_builder::hw_rt_shaders_enabled()
                     && let Some(d) = desc.as_ref()
                     && d[1] == 11
                 {
                     let va = u64::from(d[4]) | (u64::from(d[5]) << 32);
-                    if let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
-                        .or_else(crate::metal::rt::null_tlas_header_va)
+                    if va != 0 {
+                        pages::name_holding(va, 1);
+                    }
+                    if crate::metal::bvh_builder::hw_rt_shaders_enabled()
+                        && let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
+                            .or_else(crate::metal::rt::null_tlas_header_va)
                     {
                         return Entry {
                             gpu: header_va,
@@ -2112,6 +2118,25 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         // memory, a buffer's as a view of the memory's range.
         View::Placed(unordered, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if !*unordered && desc[1] == 11 {
+                let loc = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+                let va = if loc != 0 { loc } else { address };
+                if va != 0 {
+                    pages::name_holding(va, 1);
+                }
+                if crate::metal::bvh_builder::hw_rt_shaders_enabled()
+                    && let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
+                        .or_else(crate::metal::rt::null_tlas_header_va)
+                {
+                    return Entry {
+                        gpu: header_va,
+                        view: 0,
+                        metadata: 0,
+                    };
+                }
+                meta.cache_sampler = true;
+                return null_view(desc[..10].try_into().ok(), false);
+            }
             if resource[0] == 1 {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let words: Option<[u32; 10]> = desc[..10].try_into().ok();

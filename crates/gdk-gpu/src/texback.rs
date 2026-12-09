@@ -387,11 +387,15 @@ fn first_time(kind: Kind, what: u8) -> bool {
     first
 }
 
-/// Whether title texture `resource` is of a kind copied back (while the
-/// switch is off: one stored value looked at).
+/// Whether title texture `resource` is copied back: of a kind named, or
+/// mapped by the title to be read (`crate::resource::read_mapped`: the
+/// CPU reads what the GPU wrote, such as small metering targets). While
+/// the switch is off: one stored value looked at.
 #[cfg(windows)]
 pub(crate) fn wanted(resource: This) -> bool {
-    on() && crate::resource::texture_kind(resource).is_some_and(copied_back)
+    on()
+        && crate::resource::texture_kind(resource)
+            .is_some_and(|kind| copied_back(kind) || crate::resource::read_mapped(resource))
 }
 
 /// A texture a list's shaders write, noted when the draw or dispatch is

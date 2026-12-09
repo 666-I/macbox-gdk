@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1912,6 +1912,9 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
+static _Atomic int fg_inflight_drawables;
+static _Atomic u64 fg_present_prev_ns;
+static _Atomic u64 fg_present_ema_us;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -2368,9 +2371,19 @@ static NTSTATUS present(void *p)
         atomic_store(&hud_waiting_pipelines, waiting);
         if (a->refit & 1ull) fit_layer();
         u64 asked = now_ns();
+        u64 prev_p = atomic_exchange_explicit(&fg_present_prev_ns, asked, memory_order_relaxed);
+        u64 ema_us = atomic_load_explicit(&fg_present_ema_us, memory_order_relaxed);
+        if (prev_p > 0 && asked > prev_p) {
+            u64 dt_us = (asked - prev_p) / 1000;
+            if (dt_us > 500000) dt_us = 500000;
+            ema_us = (ema_us == 0) ? dt_us : (ema_us * 3 + dt_us) / 4;
+            atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
+        }
+        int inflight = atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire);
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                       && (inflight <= 1 || (inflight == 2 && ema_us < 45000)));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2582,7 +2595,9 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
@@ -2687,7 +2702,9 @@ static NTSTATUS present(void *p)
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
+        atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
@@ -3832,6 +3849,11 @@ static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
 static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
 static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
 
+static int dispatch_may_write_buffers(u64 header)
+{
+    return !(header & K_DISPATCH_HAS_WRITE_MASK) || (header & K_DISPATCH_WRITE_BUF);
+}
+
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules but for a mesh
 // record's y and z, which are no counts here): vertex and index counts to
@@ -4957,9 +4979,9 @@ static NTSTATUS submit(void *p)
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        // Batch all kind-2 K_INDIRECTs across barrier-free compute dispatches,
-                        // texture-only barriers (K_BARRIER_NO_IND), and texture-only UAV clears,
-                        // cutting redundant clamp + MTLFence compute encoder splits.
+                        // Batch indirect dispatches only until a command can write
+                        // a later argument or count buffer. A buffer-writing
+                        // indirect dispatch can still have its own records clamped.
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
@@ -4967,7 +4989,8 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if ((skind == K_DISPATCH && sl == 12)
+                                if (dispatch_may_write_buffers(sh)) break;
+                            } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
                                        || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                        || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                 // Cannot modify indirect argument buffers: safe to look past.
@@ -5006,7 +5029,8 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if ((skind == K_DISPATCH && sl == 12)
+                                    if (dispatch_may_write_buffers(sh)) break;
+                                } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
                                            || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                            || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                     // Cannot modify indirect argument buffers: keep scanning.
@@ -7573,6 +7597,7 @@ struct rt_build_args {
     u64 instance_offset;
     u64 blas_handles_ptr; // const u64* of BLAS handles for TLAS
     u64 blas_count;
+    u64 contrib_ptr; // const uint32_t* of length count for addressOfInstanceContributions
     u64 flags; // bit 0: sync wait, bit 1: refit existing `handle`
     u64 handle; // out (or in/out for refit): MTLAccelerationStructure handle
     u64 header_handle; // out (TLAS): 64-byte IRRaytracingAccelerationStructureGPUHeader MTLBuffer handle
@@ -7655,7 +7680,7 @@ static NTSTATUS rt_prebuild(void *p)
         } else {
             MTLInstanceAccelerationStructureDescriptor *inst_desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
             inst_desc.instanceCount = (NSUInteger)a->count;
-            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
+            inst_desc.usage = (a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -7695,7 +7720,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
+            inst_desc.usage = (a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -7723,13 +7748,21 @@ static NTSTATUS rt_build(void *p)
         }
 
         if (a->kind == 1 && !do_refit) {
-            // Allocate 64-byte IRRaytracingAccelerationStructureGPUHeader for metal-shaderconverter.
-            id<MTLBuffer> hdr = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            // Allocate 64-byte IRRaytracingAccelerationStructureGPUHeader + trailing
+            // uint32_t[count] instance contribution array in one resident MTLBuffer.
+            u64 n_contrib = (a->contrib_ptr && a->count > 0) ? a->count : 0;
+            u64 hdr_size = 64 + ((n_contrib * 4 + 15) & ~15ULL);
+            id<MTLBuffer> hdr = [device newBufferWithLength:(NSUInteger)hdr_size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
             if (!hdr) return 0;
-            memset(hdr.contents, 0, 64);
+            memset(hdr.contents, 0, (size_t)hdr_size);
             u64 *words = (u64 *)hdr.contents;
             words[0] = as.gpuResourceID._impl;
-            words[1] = 0; // addressOfInstanceContributions
+            if (n_contrib > 0) {
+                memcpy((uint8_t *)hdr.contents + 64, (const void *)(uintptr_t)a->contrib_ptr, (size_t)(n_contrib * 4));
+                words[1] = hdr.gpuAddress + 64; // addressOfInstanceContributions
+            } else {
+                words[1] = 0;
+            }
             make_resident_rt(hdr);
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);

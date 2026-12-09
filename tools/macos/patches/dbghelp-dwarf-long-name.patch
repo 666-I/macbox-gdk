@@ -1,0 +1,65 @@
+dbghelp: bound-check symbol length in dwarf2_get_cpp_name.
+
+dwarf2_get_cpp_name allocates a MAX_SYM_NAME (2000-byte) scratch buffer
+from the compilation unit pool and writes the unqualified symbol at the
+end of it before prepending enclosing scopes. When a DWARF symbol name
+is at least MAX_SYM_NAME bytes long (common with monomorphized Rust
+symbols), the initial pointer underflows before cpp_name and strcpy
+corrupts preceding DIE and children-vector allocations in the same pool.
+
+Check the unqualified name length before copying, and check remaining
+buffer space before subtracting each enclosing scope length.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/dbghelp/dwarf.c b/dlls/dbghelp/dwarf.c
+--- a/dlls/dbghelp/dwarf.c
++++ b/dlls/dbghelp/dwarf.c
+@@ -1303,6 +1303,7 @@
+ static const char* dwarf2_get_cpp_name(dwarf2_debug_info_t* di, const char* name)
+ {
+     char* last;
++    size_t len;
+     struct attribute diname;
+     struct attribute spec;
+ 
+@@ -1321,13 +1322,19 @@
+         }
+     }
+ 
++    len = strlen(name);
++    if (len >= MAX_SYM_NAME)
++    {
++        WARN("Too long C++ qualified identifier for %s... using unqualified identifier\n", debugstr_a(name));
++        return name;
++    }
+     if (!di->unit_ctx->cpp_name)
+     {
+         di->unit_ctx->cpp_name = pool_alloc(&di->unit_ctx->pool, MAX_SYM_NAME);
+         if (!di->unit_ctx->cpp_name) return name;
+     }
+-    last = di->unit_ctx->cpp_name + MAX_SYM_NAME - strlen(name) - 1;
+-    strcpy(last, name);
++    last = di->unit_ctx->cpp_name + MAX_SYM_NAME - len - 1;
++    memcpy(last, name, len + 1);
+ 
+     for (di = di->parent; di; di = di->parent)
+     {
+@@ -1340,13 +1347,13 @@
+         case DW_TAG_union_type:
+             if (dwarf2_find_attribute(di, DW_AT_name, &diname))
+             {
+-                size_t  len = strlen(diname.u.string);
+-                last -= 2 + len;
+-                if (last < di->unit_ctx->cpp_name)
++                len = strlen(diname.u.string);
++                if (2 + len > (size_t)(last - di->unit_ctx->cpp_name))
+                 {
+                     WARN("Too long C++ qualified identifier for %s... using unqualified identifier\n", debugstr_a(name));
+                     return name;
+                 }
++                last -= 2 + len;
+                 memcpy(last, diname.u.string, len);
+                 last[len] = last[len + 1] = ':';
+             }

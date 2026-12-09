@@ -55,8 +55,20 @@ struct Jitter { header: Header, index: i32, phases: i32, x: *mut f32, y: *mut f3
 const NAME: &CStr = c"MacBox MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"MBoxScal");
 
+/// `MACBOX_FIDELITYFX_NATIVE=1`: every quality mode renders at the output
+/// resolution (ratio 1.0), so the upscaler only antialiases.
+fn native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_FIDELITYFX_NATIVE").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    ratio_for(quality, native())
+}
+
+fn ratio_for(quality: u32, native: bool) -> Option<f32> {
+    let r = [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()?;
+    Some(if native { 1.0 } else { r })
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -286,7 +298,15 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, normalize_camera, selected_for};
+    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, normalize_camera, ratio_for, selected_for};
+
+    #[test]
+    fn native_renders_every_quality_at_output_size() {
+        assert_eq!(ratio_for(3, false), Some(2.0));
+        assert_eq!(ratio_for(3, true), Some(1.0));
+        assert_eq!(ratio_for(4, true), Some(1.0));
+        assert_eq!(ratio_for(5, true), None);
+    }
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {

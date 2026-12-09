@@ -18,8 +18,12 @@ prepare() {
   local prefix="$fixture/target/wine-cx" obj="$fixture/target/crossover/build"
   local src="$fixture/target/crossover/sources/wine"
   mkdir -p "$src/dlls/win32u" "$obj/include" "$prefix/bin" \
-    "$prefix/lib/wine/x86_64-unix" "$prefix/lib/external/D3DMetal.framework" \
+    "$prefix/lib/wine/x86_64-unix" "$prefix/lib/wine/x86_64-windows" \
+    "$prefix/share/wine" "$prefix/lib/external/D3DMetal.framework" \
+    "$fixture/cache/wineprefix/drive_c/windows/system32" \
     "$fixture/target/deps/lib"
+  touch -t 202001010000 "$prefix/share/wine/wine.inf"
+  print 'stale dbghelp' > "$fixture/cache/wineprefix/drive_c/windows/system32/dbghelp.dll"
   print '/* macbox-gdk fallback */' > "$src/dlls/win32u/vulkan.c"
   print 'old configuration' > "$obj/Makefile"
   print '/* no SDL */' > "$obj/include/config.h"
@@ -45,7 +49,7 @@ set -eu
 for target in "$@"; do
   case "$target" in
     -j*) ;;
-    server/wineserver|dlls/ntdll/ntdll.so|dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so)
+    server/wineserver|dlls/ntdll/ntdll.so|dlls/winebus.sys/winebus.so|dlls/winecoreaudio.drv/winecoreaudio.so|dlls/dbghelp/x86_64-windows/dbghelp.dll)
       mkdir -p "$(dirname "$target")"
       printf 'rebuilt %s\n' "$target" > "$target" ;;
     *) echo "unexpected full build/install: $target" >&2; exit 1 ;;
@@ -70,6 +74,10 @@ prefix="$tmp/upgrade/target/wine-cx"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winebus.so")" == 'rebuilt dlls/winebus.sys/winebus.so' ]] || fail "wrong controller bus installed"
 [[ -f $prefix/lib/wine/x86_64-unix/winecoreaudio.so ]] || fail "existing Wine did not gain the patched CoreAudio driver"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winecoreaudio.so")" == 'rebuilt dlls/winecoreaudio.drv/winecoreaudio.so' ]] || fail "wrong CoreAudio driver installed"
+[[ -f $prefix/lib/wine/x86_64-windows/dbghelp.dll ]] || fail "existing Wine did not gain the patched dbghelp.dll"
+[[ "$(< "$prefix/lib/wine/x86_64-windows/dbghelp.dll")" == 'rebuilt dlls/dbghelp/x86_64-windows/dbghelp.dll' ]] || fail "wrong dbghelp.dll installed"
+[[ "$(< "$tmp/upgrade/cache/wineprefix/drive_c/windows/system32/dbghelp.dll")" == 'rebuilt dlls/dbghelp/x86_64-windows/dbghelp.dll' ]] || fail "existing wineprefix did not refresh dbghelp.dll"
+[[ "$prefix/share/wine/wine.inf" -nt "$tmp/upgrade/target/deps/.relinked" || "$(stat -f %m "$prefix/share/wine/wine.inf")" -gt 1577836800 ]] || fail "wine.inf mtime was not bumped"
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "D3DMetal changed"
 args="$tmp/upgrade/target/crossover/build/configure.args"

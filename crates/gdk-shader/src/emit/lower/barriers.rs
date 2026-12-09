@@ -165,68 +165,163 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
             _ => true,
         }
     };
-    let mut alike: Set<Value> = p
-        .inputs
-        .iter()
-        .filter(|(r, _)| scalar(*r))
-        .map(|(_, v)| *v)
-        .chain(p.blocks.iter().flat_map(|b| {
-            b.phis
-                .iter()
-                .filter(|f| scalar(f.reg))
-                .map(|f| f.value)
-                .chain(
-                    b.insts
-                        .iter()
-                        .flat_map(|i| i.writes.iter().filter(|w| scalar(w.0)).map(|w| w.1)),
-                )
-        }))
-        .collect();
-    loop {
-        let mut step = vec![true; n];
-        for (d, region) in &regions {
-            let LaneExit::Branch { when, .. } = st.exits[*d] else {
-                continue;
-            };
-            let together = st
-                .bools
-                .support(when)
-                .iter()
-                .all(|a| matches!(a, Atom::Uniform(v) if alike.contains(v)));
-            if !together {
-                for (b, &r) in region.iter().enumerate() {
-                    step[b] &= !r;
+
+    // Dense value table: avoids per-iteration HashSet allocations and O(chain_len)
+    // full-program rescans on large shaders (e.g. unrolled software-BVH walks).
+    let mut num_vals: usize = 0;
+    let mut bump = |v: Value| {
+        let need = v.0 as usize + 1;
+        if need > num_vals {
+            num_vals = need;
+        }
+    };
+    for &(_, v) in &p.inputs {
+        bump(v);
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            bump(phi.value);
+            for &a in &phi.args {
+                bump(a);
+            }
+        }
+        for inst in &block.insts {
+            for &(_, v) in &inst.reads {
+                bump(v);
+            }
+            for &(_, v) in &inst.writes {
+                bump(v);
+            }
+        }
+    }
+
+    let mut always_divergent = vec![false; n];
+    let mut dyn_regions: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (d, region) in &regions {
+        let LaneExit::Branch { when, .. } = st.exits[*d] else {
+            continue;
+        };
+        let support = st.bools.support(when);
+        let mut uniforms = Vec::with_capacity(support.len());
+        let mut all_uniform = true;
+        for a in support {
+            match a {
+                Atom::Uniform(v) => {
+                    bump(v);
+                    uniforms.push(v.0 as usize);
+                }
+                _ => {
+                    all_uniform = false;
+                    break;
                 }
             }
         }
-        let mut next: Set<Value> = p
-            .inputs
-            .iter()
-            .filter(|(r, _)| scalar(*r))
-            .map(|(_, v)| *v)
-            .collect();
-        for (b, block) in p.blocks.iter().enumerate() {
+        if !all_uniform {
+            for (b, &r) in region.iter().enumerate() {
+                always_divergent[b] |= r;
+            }
+        } else {
+            let reg_blocks: Vec<usize> = region
+                .iter()
+                .enumerate()
+                .filter_map(|(b, &r)| r.then_some(b))
+                .collect();
+            if !reg_blocks.is_empty() {
+                dyn_regions.push((uniforms, reg_blocks));
+            }
+        }
+    }
+
+    let mut is_input = vec![false; num_vals];
+    let mut alike = vec![false; num_vals];
+    for &(r, v) in &p.inputs {
+        if scalar(r) {
+            is_input[v.0 as usize] = true;
+            alike[v.0 as usize] = true;
+        }
+    }
+    let mut cand_insts: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if scalar(phi.reg) {
+                alike[phi.value.0 as usize] = true;
+            }
+        }
+        let mut cands = Vec::new();
+        for (i, inst) in block.insts.iter().enumerate() {
+            if !own(inst)
+                && inst.reads.iter().all(|&(r, _)| scalar(r) && !mask(r))
+                && inst.writes.iter().any(|&(r, _)| scalar(r))
+            {
+                for &(r, w) in &inst.writes {
+                    if scalar(r) {
+                        alike[w.0 as usize] = true;
+                    }
+                }
+                cands.push(i);
+            }
+        }
+        cand_insts.push(cands);
+    }
+
+    // Visit blocks in reverse postorder (+ any unreachable blocks) so non-alike
+    // flags propagate through long straight-line def-use chains in a single pass.
+    let mut order = crate::ir::reverse_postorder(&p.blocks);
+    if order.len() < n {
+        let mut in_order = vec![false; n];
+        for &b in &order {
+            in_order[b] = true;
+        }
+        for (b, &seen) in in_order.iter().enumerate() {
+            if !seen {
+                order.push(b);
+            }
+        }
+    }
+
+    let mut step = vec![true; n];
+    loop {
+        for b in 0..n {
+            step[b] = !always_divergent[b];
+        }
+        for (uniforms, reg_blocks) in &dyn_regions {
+            if !uniforms.iter().all(|&v| alike[v]) {
+                for &b in reg_blocks {
+                    step[b] = false;
+                }
+            }
+        }
+        let mut changed = false;
+        for &b in &order {
+            let block = &p.blocks[b];
             // Every host wave enters by the same edge.
             let entered = step[b] && block.preds.iter().all(|&q| step[q]);
             for phi in &block.phis {
-                if scalar(phi.reg) && entered && phi.args.iter().all(|a| alike.contains(a)) {
-                    next.insert(phi.value);
+                let idx = phi.value.0 as usize;
+                if alike[idx]
+                    && !is_input[idx]
+                    && (!entered || !phi.args.iter().all(|a| alike[a.0 as usize]))
+                {
+                    alike[idx] = false;
+                    changed = true;
                 }
             }
-            for inst in &block.insts {
-                let from = inst
-                    .reads
-                    .iter()
-                    .all(|&(r, v)| scalar(r) && !mask(r) && alike.contains(&v));
-                if from && !own(inst) {
-                    next.extend(inst.writes.iter().filter(|w| scalar(w.0)).map(|w| w.1));
+            for &i in &cand_insts[b] {
+                let inst = &block.insts[i];
+                if !inst.reads.iter().all(|&(_, v)| alike[v.0 as usize]) {
+                    for &(r, w) in &inst.writes {
+                        let idx = w.0 as usize;
+                        if scalar(r) && !is_input[idx] && alike[idx] {
+                            alike[idx] = false;
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
-        if next.len() == alike.len() {
+        if !changed {
             return step;
         }
-        alike = next;
     }
 }
 

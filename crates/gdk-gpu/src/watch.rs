@@ -164,6 +164,20 @@ fn set_dirty(bit: Option<u32>, dirty: bool) {
 /// Whether the tracker with bit `bit` holds no changed page (see
 /// [`Tracked::clean`]).
 pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
+    // The Unix fault handler (`MACBOX_UNIX_WATCH`) only queues the pages it
+    // opens; they reach the changed set when the guard lock is next taken.
+    // Asked without the lock, a tracker would stay clean for as long as
+    // nothing else takes it (a movie's buffers, written by the CPU while
+    // nothing loads, were never seen changed): the queue is drained first.
+    // Only when the lock is free this moment: no asker waits for it (this
+    // runs for every refresh); a busy lock leaves the queue to the next.
+    static DRAIN: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("MACBOX_UNIX_WATCH_DRAIN").as_deref() != Ok("0"));
+    if *DRAIN && unix_faults_pending() && HOLDING_DEPTH.with(|d| d.get() == 0) {
+        if let Ok(mut held) = GUARDS.try_write() {
+            drain_unix_faults(&mut held);
+        }
+    }
     bit.is_some_and(|bit| DIRTY[bit as usize / 64].load(Ordering::Acquire) & 1 << (bit % 64) == 0)
 }
 

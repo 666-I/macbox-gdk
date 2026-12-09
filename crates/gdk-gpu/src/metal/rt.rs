@@ -128,7 +128,7 @@ pub(crate) fn null_tlas_header_va() -> Option<u64> {
             return None;
         }
         let ibuf = m.new_buffer(128)?;
-        let tlas = m.rt_build_tlas(ibuf.handle, 0, 0, &[], true, false)?;
+        let tlas = m.rt_build_tlas(ibuf.handle, 0, 0, &[], &[], true, false)?;
         let va = tlas.header_gpu_va;
         // Keep `tlas` + `ibuf` alive for process lifetime.
         std::mem::forget(tlas);
@@ -230,9 +230,15 @@ impl Metal {
         instance_offset: u64,
         instance_count: u64,
         blas_handles: &[u64],
+        instance_contribs: &[u32],
         sync: bool,
         allow_refit: bool,
     ) -> Option<Tlas> {
+        let contrib_ptr = if instance_contribs.len() as u64 == instance_count && instance_count > 0 {
+            instance_contribs.as_ptr() as u64
+        } else {
+            0
+        };
         let mut a = RtBuildArgs {
             kind: 1,
             count: instance_count,
@@ -240,6 +246,7 @@ impl Metal {
             instance_offset,
             blas_handles_ptr: blas_handles.as_ptr() as u64,
             blas_count: blas_handles.len() as u64,
+            contrib_ptr,
             flags: u64::from(sync) | (u64::from(allow_refit) << 1),
             ..Default::default()
         };
@@ -321,7 +328,7 @@ mod tests {
         let pb_tlas = m.rt_prebuild_tlas(1, false).expect("rt_prebuild_tlas");
         assert!(pb_tlas.as_size > 0);
         let tlas = m
-            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], true, false)
+            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], &[0x12345], true, false)
             .expect("rt_build_tlas");
         assert!(tlas.gpu_resource_id != 0);
         assert!(tlas.header_gpu_va != 0);
@@ -379,8 +386,9 @@ mod tests {
                 std::mem::size_of::<MetalInstanceDesc>(),
             );
         }
+        const TEST_CONTRIB: u32 = 0x12345;
         let tlas = m
-            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], true, false)
+            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], &[TEST_CONTRIB], true, false)
             .expect("tlas");
 
         // Output buffer (16 bytes) and 2-entry ResourceDescriptorHeap (48 bytes).
@@ -423,12 +431,17 @@ mod tests {
         let serial = m.submit(&mut s).expect("submit RayQuery");
         m.wait(serial, std::time::Duration::from_secs(5));
 
-        let words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, 4) };
+        let words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, 8) };
         let hit0 = words[0];
         let t0 = f32::from_bits(words[1]);
-        let hit1 = words[2];
+        let contrib0 = words[2];
+        let hit1 = words[4];
         assert_eq!(hit0, 1, "ray 0 at (0,0,0)->+Z must hit triangle at z=2");
         assert!((t0 - 2.0).abs() < 1e-4, "expected t=2.0, got {t0}");
+        assert_eq!(
+            contrib0, TEST_CONTRIB,
+            "CommittedInstanceContributionToHitGroupIndex must read addressOfInstanceContributions"
+        );
         assert_eq!(hit1, 0, "ray 1 at (10,10,0)->+Z must miss");
 
         m.release(pipe.handle);

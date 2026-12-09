@@ -295,6 +295,7 @@ impl Shader {
                     gdk_shader::emit::set_walk_partial(mode);
                     let done = translate(&container, self.options);
                     gdk_shader::emit::set_walk_partial(0);
+                    dump_refused(&self.hash, &container, &done);
                     if gdk_shader::emit::walk_partial_kept() {
                         tracing::info!(hash = %self.hash, "halves: opened in part, half-local reads left where no hand-over can go (local fix)");
                     }
@@ -381,6 +382,32 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+}
+
+/// `MACBOX_REFUSED_DUMP=<dir>`: the container of each shader that does not
+/// translate is written to `<dir>/<hash>.dxbc`, for `gdk-run translate` to
+/// run offline; with `MACBOX_REFUSED_DUMP_ALL=1`, of every shader. Game
+/// data: the folder must be outside the repository.
+#[cfg(windows)]
+fn dump_refused(
+    hash: &impl std::fmt::Display,
+    container: &[u8],
+    done: &(Result<Translated, String>, bool),
+) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("MACBOX_REFUSED_DUMP")?);
+        gdk_core::ensure_outside_repo(&dir).ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }) else {
+        return;
+    };
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| crate::switch::on("MACBOX_REFUSED_DUMP_ALL"));
+    if (all || done.0.is_err()) && !container.is_empty() {
+        let _ = std::fs::write(dir.join(format!("{hash}.dxbc")), container);
     }
 }
 

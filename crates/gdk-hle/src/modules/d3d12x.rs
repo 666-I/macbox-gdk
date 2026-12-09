@@ -45,10 +45,39 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
         gdk_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        gdk_gpu::shader_cache::use_shader_cache(dir);
+        if let Some(sub) = gdk_gpu::shader_cache::use_shader_cache(dir)
+            && !holds_a_file(&sub)
+        {
+            // The folder is keyed by the translator's sources: after a rebuild
+            // that changed them every shader is translated again as the title
+            // first draws with it, which stalls frames for the whole first run.
+            tracing::warn!(
+                dir = %sub.display(),
+                "shader cache is empty for this translator build: expect hitches on this run; \
+                 `macbox.sh run --prewarm` with your usual flags fills it ahead of play"
+            );
+        }
     }
     #[cfg(not(windows))]
     let _ = dir;
+}
+
+/// Whether `dir` or one of its folders, one level down, holds a file: the
+/// shader cache keeps its entries in folders named by their key's start.
+#[cfg(any(windows, test))]
+fn holds_a_file(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| match e.file_type() {
+        Ok(t) if t.is_file() => true,
+        Ok(t) if t.is_dir() => std::fs::read_dir(e.path()).is_ok_and(|inner| {
+            inner
+                .flatten()
+                .any(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        }),
+        _ => false,
+    })
 }
 
 pub(crate) fn module() -> HleModule {
@@ -106,5 +135,17 @@ mod tests {
         };
         // SAFETY: the address is our static id.
         assert_eq!(unsafe { *(address as *const [u8; 16]) }, device::IID);
+    }
+
+    #[test]
+    fn a_cache_folder_holds_a_file_only_once_an_entry_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!holds_a_file(&dir.path().join("missing")));
+        assert!(!holds_a_file(dir.path()));
+        let sub = dir.path().join("00");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(!holds_a_file(dir.path()), "an empty key folder is no entry");
+        std::fs::write(sub.join("entry"), b"x").unwrap();
+        assert!(holds_a_file(dir.path()));
     }
 }

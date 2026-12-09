@@ -725,12 +725,14 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         blas_handles: Vec<u64>,
         blas_index: HashMap<u64, u32>,
         metal_insts: Vec<MetalInstanceDesc>,
+        instance_contribs: Vec<u32>,
     }
     thread_local! {
         static TLAS_SCRATCH: RefCell<TlasScratch> = RefCell::new(TlasScratch {
             blas_handles: Vec::new(),
             blas_index: HashMap::default(),
             metal_insts: Vec::new(),
+            instance_contribs: Vec::new(),
         });
     }
     let src = unsafe { std::slice::from_raw_parts(d.inputs.data as *const D3d12InstanceDesc, n) };
@@ -741,10 +743,13 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         scratch.blas_index.clear();
         scratch.metal_insts.clear();
         scratch.metal_insts.reserve(n);
+        scratch.instance_contribs.clear();
+        scratch.instance_contribs.reserve(n);
         let TlasScratch {
             blas_handles,
             blas_index,
             metal_insts,
+            instance_contribs,
         } = &mut *scratch;
         let mut matched_insts = 0u64;
         let need_evict = {
@@ -754,11 +759,13 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 let mask = ((inst.id_and_mask >> 24) & 0xFF) as u8;
                 if mask == 0 || inst.blas_va == 0 {
                     metal_insts.push(MetalInstanceDesc::default());
+                    instance_contribs.push(0);
                     continue;
                 }
                 let resolved_va = aliases.get(&inst.blas_va).copied().unwrap_or(inst.blas_va);
                 let Some(entry) = map.get(&resolved_va) else {
                     metal_insts.push(MetalInstanceDesc::default());
+                    instance_contribs.push(0);
                     continue;
                 };
                 entry.last_used_tlas.store(tlas_gen, Ordering::Relaxed);
@@ -770,6 +777,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                     id
                 });
                 let inst_flags = (inst.contrib_and_flags >> 24) & 0xF;
+                let inst_contrib = inst.contrib_and_flags & 0x00FF_FFFF;
                 let user_id = inst.id_and_mask & 0x00FF_FFFF;
                 metal_insts.push(MetalInstanceDesc::from_d3d12_row_major(
                     inst.transform,
@@ -778,6 +786,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                     inst_flags,
                     user_id,
                 ));
+                instance_contribs.push(inst_contrib);
             }
             map.len() > 768 && tlas_gen > 400
         };
@@ -820,7 +829,15 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             );
         }
         let allow_refit = (d.inputs.flags & 1) != 0;
-        if let Some(tlas) = m.rt_build_tlas(sh, soff, metal_insts.len() as u64, blas_handles, false, allow_refit) {
+        if let Some(tlas) = m.rt_build_tlas(
+            sh,
+            soff,
+            metal_insts.len() as u64,
+            blas_handles,
+            instance_contribs,
+            false,
+            allow_refit,
+        ) {
             TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
             TLAS_INSTS_TOTAL.fetch_add(n as u64, Ordering::Relaxed);
             TLAS_MATCHED_TOTAL.fetch_add(matched_insts, Ordering::Relaxed);

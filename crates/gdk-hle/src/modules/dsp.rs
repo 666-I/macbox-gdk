@@ -139,9 +139,9 @@ fn run_dsp_job(job: &DspJob) {
         ramp(output, job.frames, job.channels, job.gains);
     }
     fence(Ordering::Release);
+    let status = job.status as *mut Status;
     // SAFETY: `Stream::status` stays allocated until `XDspDeactivate` drains `in_flight`;
     // raw-pointer volatile writes avoid creating an aliasing `&mut Status`.
-    let status = job.status as *mut Status;
     unsafe {
         std::ptr::write_volatile(&raw mut (*status).result, S_OK);
         std::ptr::write_volatile(&raw mut (*status).completed, job.ticket);

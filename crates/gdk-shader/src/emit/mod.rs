@@ -321,6 +321,8 @@ mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
 #[cfg(test)]
+mod mask_skip_tests;
+#[cfg(test)]
 mod scalar_pack_tests;
 mod deltas;
 mod rect;
@@ -2354,6 +2356,7 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
+                heap_domains: 0,
                 view_marks: false,
                 host_reads: Default::default(),
             })

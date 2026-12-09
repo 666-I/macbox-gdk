@@ -68,7 +68,9 @@ if [ "$MACBOX_GPU" = metal ]; then
     case "$(/bin/realpath "$WINE")" in
         *.app/Contents/SharedSupport/CrossOver/*) d MACBOX_METAL_ARCHIVE_WRITE 0 ;;
     esac
-    d MACBOX_UNIX_WATCH 1
+    # 0: the Unix write-watch fast path (b2701cc) left some interior scenes dark
+    # on some launches.
+    d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
     d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_LAZY_CPU_WRAPS 0
@@ -77,9 +79,11 @@ if [ "$MACBOX_GPU" = metal ]; then
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
-# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs and enable
-# hardware RayQuery RT by default on M3+ (Apple9+) Macs with >16 GiB RAM
-# (explicit user environment variables always win via `d`).
+# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs (explicit
+# user environment variables always win via `d`). Hardware RayQuery RT is
+# opt-in everywhere (MACBOX_METAL_HW_RT=1): on an M3 Max its first generation
+# RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
+# frame; 47 ms GPU with HW_RT_ALL=0 vs 40 ms off), where M4 measured a small gain.
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
 CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then

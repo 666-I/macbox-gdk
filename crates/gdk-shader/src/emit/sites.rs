@@ -9,13 +9,17 @@ use crate::gfx10::{Encoding, Fields, Instruction};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg};
 use crate::ShaderError;
 
-/// Whether `RayQuery` site substitution is enabled (`MACBOX_METAL_HW_RT_SHADERS=1`).
+/// Whether `RayQuery` site substitution is enabled (`MACBOX_METAL_HW_RT=1` and
+/// `MACBOX_METAL_HW_RT_SHADERS=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("MACBOX_METAL_HW_RT_SHADERS")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        let env_on = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        env_on("MACBOX_METAL_HW_RT") && env_on("MACBOX_METAL_HW_RT_SHADERS")
     })
 }
 
