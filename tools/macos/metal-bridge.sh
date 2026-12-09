@@ -3351,6 +3351,7 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int i
     int fast = fast_ir_mode();
     int yield = (fast == 0) && (family == 1009 || family == 1010);
     uint64_t flags = ir_compat_flags() | extra;
+    if (is_compute) flags &= ~(uint64_t)(2 | 8 | 16);
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -3402,6 +3403,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
+    if (mode == COMPUTE_PLAIN) flags &= ~(uint64_t)(2 | 8 | 16);
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {

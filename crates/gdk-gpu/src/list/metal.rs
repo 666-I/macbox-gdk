@@ -1418,7 +1418,25 @@ impl Recording {
         let was_active = self.wave.active;
         let conflict = self.wave.conflicts_with(&self.wave.scratch);
         let want = self.wave.pending_barrier_scope | self.wave.deferred_barrier_seen;
-        let emit_scope = want & conflict;
+        let mut emit_scope = want & conflict;
+        let mut deferred_res_skip = false;
+        // When a pending barrier names concrete texture handles, defer flushing it
+        // if this dispatch touches none of those handles (lets unrelated texture
+        // compute dispatches overlap concurrently on Apple Silicon).
+        if emit_scope == 2
+            && !self.wave.pending_barrier_global
+            && !self.wave.pending_barrier_res.is_empty()
+            && !self.wave.scratch.unk_tex_r
+            && !self.wave.scratch.unk_tex_w
+        {
+            let touches = self.wave.pending_barrier_res.iter().any(|&(h, _)| {
+                self.wave.scratch.tex_reads.contains(&h) || self.wave.scratch.tex_writes.contains(&h)
+            });
+            if !touches {
+                emit_scope = 0;
+                deferred_res_skip = true;
+            }
+        }
         if emit_scope != 0 {
             let mut flags = self.wave.pending_barrier_flags;
             if emit_scope == 1 {
@@ -1486,7 +1504,7 @@ impl Recording {
                 }
                 self.wave.clear_domain(emit_scope);
             }
-        } else if self.wave.pending_barrier_scope != 0 {
+        } else if !deferred_res_skip && self.wave.pending_barrier_scope != 0 {
             // Elided explicit barrier: remember the domain crossed so any later
             // dispatch in this wave that conflicts with earlier work still gets it.
             self.wave.deferred_barrier_seen |= self.wave.pending_barrier_scope;
