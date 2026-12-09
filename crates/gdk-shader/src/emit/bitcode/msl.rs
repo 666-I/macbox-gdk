@@ -171,6 +171,28 @@ impl MslTy {
 /// Emit MSL 3.2 source for a compute `bitcode::Module`.
 /// Returns `Err(reason)` if any instruction or intrinsic is not yet supported,
 /// allowing the caller to fall back cleanly to DXIL + `metal-shaderconverter`.
+fn msl_nobounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MACBOX_METAL_FAST_IR").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "nobounds" | "1" | "2" | "4" | "fast" | "max" | "aggressive"
+            )
+        })
+    })
+}
+
+fn msl_max_insts() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("MACBOX_MSL_MAX_INSTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4500)
+    })
+}
+
 pub(crate) fn emit_compute_msl(m: &Module, map: &MslRootMap) -> Result<String, &'static str> {
     if m.blocks.is_empty() {
         return Err("empty_module");
@@ -537,11 +559,11 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit(&mut self) -> Result<String, &'static str> {
-        // Oversized kernels (>2500 IR instructions or >96 KiB MSL text) compile
-        // slowly through Apple's newLibraryWithSource: Clang frontend and can
-        // crash MTLCompilerService (XPC_ERROR_CONNECTION_INTERRUPTED). Bail out
-        // in 0 ms so they take the binary AIR/DXIL path instead.
-        if self.m.insts.len() > 2500 {
+        // Oversized kernels compile slowly through Apple's newLibraryWithSource:
+        // Clang frontend and can crash MTLCompilerService (XPC_ERROR_CONNECTION_INTERRUPTED).
+        // Bail out in 0 ms so mega-shaders take the binary AIR/DXIL path instead.
+        let max_insts = msl_max_insts();
+        if max_insts > 0 && self.m.insts.len() > max_insts {
             return Err("msl_too_large");
         }
         self.emit_header()?;
@@ -575,7 +597,8 @@ impl<'a> Emitter<'a> {
             }
         }
         self.out.push_str("}\n");
-        if self.out.len() > 96 * 1024 {
+        let max_bytes = (msl_max_insts().max(2500) * 44).max(192 * 1024);
+        if self.out.len() > max_bytes {
             return Err("msl_too_large");
         }
         Ok(std::mem::take(&mut self.out))
@@ -1581,8 +1604,12 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let eidx = self.val_expr(*idx)?;
                 let _ = writeln!(self.out, "{ind}MslHeapEntry _be{t} = view_heap[{eidx}];");
                 let _ = writeln!(self.out, "{ind}ulong _bp{t} = _be{t}.gpu;");
-                let _ = writeln!(self.out, "{ind}uint _bs{t} = uint(_be{t}.metadata & 0xffffffffull);");
-                Ok((format!("_bp{t}"), format!("_bs{t}"), false))
+                if msl_nobounds() {
+                    Ok((format!("_bp{t}"), "0xffffffffu".into(), true))
+                } else {
+                    let _ = writeln!(self.out, "{ind}uint _bs{t} = uint(_be{t}.metadata & 0xffffffffull);");
+                    Ok((format!("_bp{t}"), format!("_bs{t}"), false))
+                }
             }
         }
     }
@@ -1949,7 +1976,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         );
                         let _ = writeln!(
                             self.out,
-                            "{lhs} = (_ca{t} != 0ull) ? reinterpret_cast<const device uint4*>(_ca{t})[{erow}] : uint4(0u);"
+                            "{lhs} = (_ca{t} != 0ull) ? reinterpret_cast<constant uint4*>(_ca{t})[{erow}] : uint4(0u);"
                         );
                     }
                 }
@@ -1961,6 +1988,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let (ptr, sz, is_root) = self.emit_buf_ptr(&h, ind)?;
                 let eidx = self.val_expr(args[2])?;
                 let mask = self.const_u32(args[4]).unwrap_or(0xf);
+                let align = args.get(5).and_then(|&v| self.const_u32(v)).unwrap_or(4);
                 let is_f32 = fname.ends_with(".f32");
                 let t = self.next_tmp();
                 let boff_expr = if h.kind() == 12 {
@@ -1973,9 +2001,25 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let _ = writeln!(self.out, "{ind}uint _bo{t} = {boff_expr};");
                 let lhs = self.bind_lhs(id, mty, ind)?;
                 let (v4_ty, s_ty, p2, p3, p4, z, wrap) = if is_f32 {
-                    ("float4", "float", "packed_float2", "packed_float3", "packed_float4", "0.0f", "MslResF4")
+                    (
+                        "float4",
+                        "float",
+                        if align >= 8 { "float2" } else { "packed_float2" },
+                        "packed_float3",
+                        if align >= 16 { "float4" } else { "packed_float4" },
+                        "0.0f",
+                        "MslResF4",
+                    )
                 } else {
-                    ("uint4", "uint", "packed_uint2", "packed_uint3", "packed_uint4", "0u", "MslResU4")
+                    (
+                        "uint4",
+                        "uint",
+                        if align >= 8 { "uint2" } else { "packed_uint2" },
+                        "packed_uint3",
+                        if align >= 16 { "uint4" } else { "packed_uint4" },
+                        "0u",
+                        "MslResU4",
+                    )
                 };
                 let check = |bytes: u32| -> String {
                     if is_root {
@@ -2044,6 +2088,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let (ptr, sz, is_root) = self.emit_buf_ptr(&h, ind)?;
                 let eidx = self.val_expr(args[2])?;
                 let mask = self.const_u32(args[8]).unwrap_or(0xf);
+                let align = args.get(9).and_then(|&v| self.const_u32(v)).unwrap_or(4);
                 let is_f32 = fname.ends_with(".f32");
                 let t = self.next_tmp();
                 let boff_expr = if h.kind() == 12 {
@@ -2055,9 +2100,19 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 };
                 let _ = writeln!(self.out, "{ind}uint _bo{t} = {boff_expr};");
                 let (s_ty, p2, p3, p4) = if is_f32 {
-                    ("float", "packed_float2", "packed_float3", "packed_float4")
+                    (
+                        "float",
+                        if align >= 8 { "float2" } else { "packed_float2" },
+                        "packed_float3",
+                        if align >= 16 { "float4" } else { "packed_float4" },
+                    )
                 } else {
-                    ("uint", "packed_uint2", "packed_uint3", "packed_uint4")
+                    (
+                        "uint",
+                        if align >= 8 { "uint2" } else { "packed_uint2" },
+                        "packed_uint3",
+                        if align >= 16 { "uint4" } else { "packed_uint4" },
+                    )
                 };
                 let check = |bytes: u32| -> String {
                     if is_root {

@@ -684,6 +684,22 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // Direct MSL emission depends on `MACBOX_METAL_FAST_IR` (nobounds) and `MACBOX_MSL_MAX_INSTS`.
+    let key = {
+        let fast_ir = std::env::var("MACBOX_METAL_FAST_IR").unwrap_or_default();
+        let max_insts = std::env::var("MACBOX_MSL_MAX_INSTS").unwrap_or_default();
+        if !fast_ir.is_empty() || !max_insts.is_empty() {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"msl_opts");
+            h.update(fast_ir.trim().as_bytes());
+            h.update(b"|");
+            h.update(max_insts.trim().as_bytes());
+            *h.finalize().as_bytes()
+        } else {
+            key
+        }
+    };
     let key = if options.coalesce_read_misses {
         let mut h = blake3::Hasher::new();
         h.update(&key);

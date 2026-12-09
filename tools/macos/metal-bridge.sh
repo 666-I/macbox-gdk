@@ -3792,30 +3792,48 @@ static int dxil_has_fp64(u64 dxil, u64 len)
     return 0;
 }
 
+// How convert() takes a program: by itself, or as one of the converter's
+// geometry emulation: a vertex program feeding a geometry program (its
+// object function) or the geometry program (a mesh function).
+enum {
+    PLAIN = 0,
+    EMULATED_VERTEX = 1,
+    EMULATED_GEOMETRY = 2,
+    COMPUTE_PLAIN = 3,
+    VERTEX_PLAIN = 4,
+    FRAGMENT_PLAIN = 5,
+};
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, per-shader FP64 emulation, and family workarounds
 // for the highest GPU family supported by the device (up to Apple 10).
-static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int is_compute)
+static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int mode)
 {
     int family = gpu_family;
     int fast = fast_ir_mode();
     int yield = (fast == 0) && (family == 1009 || family == 1010);
+    int is_compute = (mode == COMPUTE_PLAIN);
+    int is_vertex = (mode == VERTEX_PLAIN);
+    int is_fragment = (mode == FRAGMENT_PLAIN);
     uint64_t flags = ir_compat_flags() | extra;
-    if (is_compute) flags &= ~(uint64_t)(2 | 8 | 16);
+    if (is_compute) {
+        flags &= ~(uint64_t)(2 | 8 | 16);
+    } else if (is_fragment) {
+        // Fragment shaders do not emit clip-space positions (bits 2, 16).
+        flags &= ~(uint64_t)(2 | 16);
+    } else if (is_vertex) {
+        // Plain vertex shaders have no screen-space derivatives for LOD bias (bit 8).
+        flags &= ~(uint64_t)8;
+    }
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
     if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, (fast == 2 || !need_fp64) ? 0 : 1);
-    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, is_compute ? 0 : 1);
-    if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, is_compute ? 0 : 1);
+    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, (is_compute || is_vertex) ? 0 : 1);
+    if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, (is_compute || is_vertex || is_fragment) ? 0 : 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
 }
-
-// How convert() takes a program: by itself, or as one of the converter's
-// geometry emulation: a vertex program feeding a geometry program (its
-// object function) or the geometry program (a mesh function).
-enum { PLAIN = 0, EMULATED_VERTEX = 1, EMULATED_GEOMETRY = 2, COMPUTE_PLAIN = 3 };
 
 // The attribute index the converter gave vertex input `name` (its
 // "vertex_inputs" entry's "index"), or -1 if the program reads no such input.
@@ -3854,6 +3872,8 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
     if (mode == COMPUTE_PLAIN) flags &= ~(uint64_t)(2 | 8 | 16);
+    else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
+    else if (mode == VERTEX_PLAIN) flags &= ~(uint64_t)8;
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();
     if (fast) {
@@ -3936,7 +3956,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode == COMPUTE_PLAIN);
+        configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
@@ -4037,7 +4057,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
 
     if (json) *json = reflected;
     NSError *error = nil;
-    if (mode == PLAIN || mode == COMPUTE_PLAIN) {
+    if (mode != EMULATED_VERTEX && mode != EMULATED_GEOMETRY) {
         id<MTLFunction> function = [library newFunctionWithName:entry];
         if (!function) snprintf(err, errlen, "no function: %s", error.localizedDescription.UTF8String ?: "");
         return function;
@@ -4356,7 +4376,7 @@ static NTSTATUS make_graphics(void *p)
         long vertex_output = 0;
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
-            : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
+            : convert_as(a->first, a->first_len, a->kind == 1 ? VERTEX_PLAIN : PLAIN, NULL, 0, a->err, sizeof(a->err), &json);
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
             : nil;
@@ -4370,7 +4390,7 @@ static NTSTATUS make_graphics(void *p)
             dual |= factor >= 15 && factor <= 18;
         }
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
+            ? convert_as(a->fragment, a->fragment_len, FRAGMENT_PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
             t = now_ns();
