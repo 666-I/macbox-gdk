@@ -189,7 +189,7 @@ fn msl_max_insts() -> usize {
         std::env::var("MACBOX_MSL_MAX_INSTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4500)
+            .unwrap_or(8000)
     })
 }
 
@@ -214,6 +214,9 @@ struct Emitter<'a> {
     hoisted: HashSet<u32>,
     /// Tracked handles for `dx.types.Handle` instructions.
     handles: HashMap<u32, HandleInfo>,
+    /// Per-block cache of emitted `(ptr, sz, is_root)` for buffer handles so
+    /// repeated loads/stores in the same block reuse one `view_heap` fetch.
+    buf_ptr_cache: HashMap<u32, (String, String, bool)>,
     /// Tracked GEP pointers: `Inst(id) -> (global_idx, index_v)`.
     geps: HashMap<u32, (u32, V)>,
     /// Which system values are used (so we only declare needed kernel parameters).
@@ -274,6 +277,7 @@ impl<'a> Emitter<'a> {
             inst_block,
             hoisted: HashSet::new(),
             handles: HashMap::new(),
+            buf_ptr_cache: HashMap::new(),
             geps: HashMap::new(),
             need_tid: false,
             need_gid: false,
@@ -597,7 +601,7 @@ impl<'a> Emitter<'a> {
             }
         }
         self.out.push_str("}\n");
-        let max_bytes = (msl_max_insts().max(2500) * 44).max(192 * 1024);
+        let max_bytes = (msl_max_insts().max(2500) * 44).max(320 * 1024);
         if self.out.len() > max_bytes {
             return Err("msl_too_large");
         }
@@ -1235,6 +1239,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
     }
 
     fn emit_block_body(&mut self, b: usize, ind: &str) -> Result<(), &'static str> {
+        self.buf_ptr_cache.clear();
         let body = self.m.blocks[b].body.clone();
         for id in body {
             let inst = self.m.insts[id as usize].clone();
@@ -1583,10 +1588,16 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
     }
 
     /// Emit code defining `ulong _ptr = ...; uint _sz = ...;` for a raw/structured buffer handle.
+    /// Caches per handle within the current basic block to avoid redundant `view_heap` loads.
     /// Returns `(ptr_var, sz_var, is_root)`.
-    fn emit_buf_ptr(&mut self, h: &HandleInfo, ind: &str) -> Result<(String, String, bool), &'static str> {
+    fn emit_buf_ptr(&mut self, handle_v: V, h: &HandleInfo, ind: &str) -> Result<(String, String, bool), &'static str> {
+        if let V::Inst(hid) = handle_v
+            && let Some(cached) = self.buf_ptr_cache.get(&hid)
+        {
+            return Ok(cached.clone());
+        }
         let t = self.next_tmp();
-        match &h.origin {
+        let res = match &h.origin {
             HandleOrigin::Root { space, reg, class } => {
                 let Some(&MslRootBind::RootPtr { byte_off }) = self.map.bindings.get(&(*space, *reg, *class)) else {
                     return Err("root_buf_missing_bind");
@@ -1595,7 +1606,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     self.out,
                     "{ind}ulong _bp{t} = *reinterpret_cast<constant ulong*>(root_args + {byte_off}u);"
                 );
-                Ok((format!("_bp{t}"), "0xffffffffu".into(), true))
+                (format!("_bp{t}"), "0xffffffffu".into(), true)
             }
             HandleOrigin::Heap { idx, is_sampler } => {
                 if *is_sampler {
@@ -1605,13 +1616,17 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let _ = writeln!(self.out, "{ind}MslHeapEntry _be{t} = view_heap[{eidx}];");
                 let _ = writeln!(self.out, "{ind}ulong _bp{t} = _be{t}.gpu;");
                 if msl_nobounds() {
-                    Ok((format!("_bp{t}"), "0xffffffffu".into(), true))
+                    (format!("_bp{t}"), "0xffffffffu".into(), true)
                 } else {
                     let _ = writeln!(self.out, "{ind}uint _bs{t} = uint(_be{t}.metadata & 0xffffffffull);");
-                    Ok((format!("_bp{t}"), format!("_bs{t}"), false))
+                    (format!("_bp{t}"), format!("_bs{t}"), false)
                 }
             }
+        };
+        if let V::Inst(hid) = handle_v {
+            self.buf_ptr_cache.insert(hid, res.clone());
         }
+        Ok(res)
     }
 
     fn emit_sampler_expr(&self, h: &HandleInfo) -> Result<String, &'static str> {
@@ -1985,7 +2000,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- RawBufferLoad (139) ---
             139 => {
                 let h = self.handle_of(args[1])?.clone();
-                let (ptr, sz, is_root) = self.emit_buf_ptr(&h, ind)?;
+                let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
                 let eidx = self.val_expr(args[2])?;
                 let mask = self.const_u32(args[4]).unwrap_or(0xf);
                 let align = args.get(5).and_then(|&v| self.const_u32(v)).unwrap_or(4);
@@ -2085,7 +2100,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- RawBufferStore (140) ---
             140 => {
                 let h = self.handle_of(args[1])?.clone();
-                let (ptr, sz, is_root) = self.emit_buf_ptr(&h, ind)?;
+                let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
                 let eidx = self.val_expr(args[2])?;
                 let mask = self.const_u32(args[8]).unwrap_or(0xf);
                 let align = args.get(9).and_then(|&v| self.const_u32(v)).unwrap_or(4);
@@ -2225,7 +2240,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let aop = self.const_u32(args[2]).ok_or("atomic_op_non_const")?;
                 let ev = self.val_expr(args[6])?;
                 if matches!(h.kind(), 11 | 12) {
-                    let (ptr, sz, is_root) = self.emit_buf_ptr(&h, ind)?;
+                    let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
                     let c0 = self.val_expr(args[3])?;
                     let boff = if h.kind() == 12 {
                         let stride = h.stride();
@@ -2256,6 +2271,45 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     };
                     let lhs = self.bind_lhs(id, mty, ind)?;
                     let _ = writeln!(self.out, "{lhs} = ({cond} ? {call} : 0u);");
+                } else if matches!(h.kind(), 2 | 4 | 7) && matches!(h.comp_type(), 4 | 5) {
+                    let is_signed_op = matches!(aop, 4 | 5);
+                    let mut th = h.clone();
+                    if is_signed_op {
+                        // Force signed `int` texture view for IMin/IMax.
+                        th.props1 = (th.props1 & !0xff) | 4;
+                    } else {
+                        th.props1 = (th.props1 & !0xff) | 5;
+                    }
+                    let (tex, kind, _) = self.emit_tex_expr(&th, "read_write", false)?;
+                    let c0 = self.val_expr(args[3])?;
+                    let c1 = self.val_expr(args[4])?;
+                    let coord_args = match kind {
+                        2 => format!("uint2({c0}, {c1})"),
+                        4 => {
+                            let c2 = self.val_expr(args[5])?;
+                            format!("uint3({c0}, {c1}, {c2})")
+                        }
+                        7 => {
+                            let c2 = self.val_expr(args[5])?;
+                            format!("uint2({c0}, {c1}), {c2}")
+                        }
+                        _ => return Err("atomic_binop_tex"),
+                    };
+                    let ev = self.val_expr(args[6])?;
+                    let call = match aop {
+                        0 => format!("{tex}.atomic_fetch_add({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        1 => format!("{tex}.atomic_fetch_and({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        2 => format!("{tex}.atomic_fetch_or({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        3 => format!("{tex}.atomic_fetch_xor({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        4 => format!("uint({tex}.atomic_fetch_min({coord_args}, int4(int({ev}), 0, 0, 0)).x)"),
+                        5 => format!("uint({tex}.atomic_fetch_max({coord_args}, int4(int({ev}), 0, 0, 0)).x)"),
+                        6 => format!("{tex}.atomic_fetch_min({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        7 => format!("{tex}.atomic_fetch_max({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        8 => format!("{tex}.atomic_exchange({coord_args}, uint4({ev}, 0u, 0u, 0u)).x"),
+                        _ => return Err("atomic_binop_kind"),
+                    };
+                    let lhs = self.bind_lhs(id, mty, ind)?;
+                    let _ = writeln!(self.out, "{lhs} = {call};");
                 } else {
                     return Err("atomic_binop_tex");
                 }
@@ -2264,37 +2318,66 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- AtomicCompareExchange (79) ---
             79 => {
                 let h = self.handle_of(args[1])?.clone();
-                if !matches!(h.kind(), 11 | 12) {
+                if matches!(h.kind(), 11 | 12) {
+                    let (ptr, sz, is_root) = self.emit_buf_ptr(args[1], &h, ind)?;
+                    let c0 = self.val_expr(args[2])?;
+                    let boff = if h.kind() == 12 {
+                        let stride = h.stride();
+                        let c1 = if self.is_undef(args[3]) { "0u".into() } else { self.val_expr(args[3])? };
+                        format!("(({c0}) * {stride}u + ({c1}))")
+                    } else {
+                        c0
+                    };
+                    let ecmp = self.val_expr(args[5])?;
+                    let enew = self.val_expr(args[6])?;
+                    let t = self.next_tmp();
+                    let _ = writeln!(self.out, "{ind}uint _ao{t} = {boff};");
+                    let _ = writeln!(self.out, "{ind}uint _ae{t} = 0u;");
+                    let cond = if is_root {
+                        format!("({ptr} != 0ull)")
+                    } else {
+                        format!("({ptr} != 0ull && _ao{t} <= {sz} && ({sz} - _ao{t}) >= 4u)")
+                    };
+                    let _ = writeln!(self.out, "{ind}if {cond} {{");
+                    let _ = writeln!(self.out, "{ind}    _ae{t} = {ecmp};");
+                    let _ = writeln!(
+                        self.out,
+                        "{ind}    while (!atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>({ptr} + ulong(_ao{t})), &_ae{t}, {enew}, memory_order_relaxed, memory_order_relaxed) && _ae{t} == {ecmp}) {{}}"
+                    );
+                    let _ = writeln!(self.out, "{ind}}}");
+                    let lhs = self.bind_lhs(id, mty, ind)?;
+                    let _ = writeln!(self.out, "{lhs} = _ae{t};");
+                } else if matches!(h.kind(), 2 | 4 | 7) && matches!(h.comp_type(), 4 | 5) {
+                    let mut th = h.clone();
+                    th.props1 = (th.props1 & !0xff) | 5;
+                    let (tex, kind, _) = self.emit_tex_expr(&th, "read_write", false)?;
+                    let c0 = self.val_expr(args[2])?;
+                    let c1 = self.val_expr(args[3])?;
+                    let coord_args = match kind {
+                        2 => format!("uint2({c0}, {c1})"),
+                        4 => {
+                            let c2 = self.val_expr(args[4])?;
+                            format!("uint3({c0}, {c1}, {c2})")
+                        }
+                        7 => {
+                            let c2 = self.val_expr(args[4])?;
+                            format!("uint2({c0}, {c1}), {c2}")
+                        }
+                        _ => return Err("atomic_cas_tex"),
+                    };
+                    let ecmp = self.val_expr(args[5])?;
+                    let enew = self.val_expr(args[6])?;
+                    let t = self.next_tmp();
+                    let _ = writeln!(self.out, "{ind}uint4 _ae{t} = uint4({ecmp}, 0u, 0u, 0u);");
+                    let _ = writeln!(
+                        self.out,
+                        "{ind}while (!{tex}.atomic_compare_exchange_weak({coord_args}, &_ae{t}, uint4({enew}, 0u, 0u, 0u)) && _ae{t}.x == {ecmp}) {{}}"
+                    );
+                    let lhs = self.bind_lhs(id, mty, ind)?;
+                    let _ = writeln!(self.out, "{lhs} = _ae{t}.x;");
+                } else {
                     return Err("atomic_cas_tex");
                 }
-                let (ptr, sz, is_root) = self.emit_buf_ptr(&h, ind)?;
-                let c0 = self.val_expr(args[2])?;
-                let boff = if h.kind() == 12 {
-                    let stride = h.stride();
-                    let c1 = if self.is_undef(args[3]) { "0u".into() } else { self.val_expr(args[3])? };
-                    format!("(({c0}) * {stride}u + ({c1}))")
-                } else {
-                    c0
-                };
-                let ecmp = self.val_expr(args[5])?;
-                let enew = self.val_expr(args[6])?;
-                let t = self.next_tmp();
-                let _ = writeln!(self.out, "{ind}uint _ao{t} = {boff};");
-                let _ = writeln!(self.out, "{ind}uint _ae{t} = 0u;");
-                let cond = if is_root {
-                    format!("({ptr} != 0ull)")
-                } else {
-                    format!("({ptr} != 0ull && _ao{t} <= {sz} && ({sz} - _ao{t}) >= 4u)")
-                };
-                let _ = writeln!(self.out, "{ind}if {cond} {{");
-                let _ = writeln!(self.out, "{ind}    _ae{t} = {ecmp};");
-                let _ = writeln!(
-                    self.out,
-                    "{ind}    while (!atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>({ptr} + ulong(_ao{t})), &_ae{t}, {enew}, memory_order_relaxed, memory_order_relaxed) && _ae{t} == {ecmp}) {{}}"
-                );
-                let _ = writeln!(self.out, "{ind}}}");
-                let lhs = self.bind_lhs(id, mty, ind)?;
-                let _ = writeln!(self.out, "{lhs} = _ae{t};");
             }
 
             // --- TextureLoad (66) ---
@@ -2551,7 +2634,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let h = self.handle_of(args[1])?.clone();
                 let lhs = self.bind_lhs(id, MslTy::U32x4, ind)?;
                 if matches!(h.kind(), 11 | 12) {
-                    let (_, sz, _) = self.emit_buf_ptr(&h, ind)?;
+                    let (_, sz, _) = self.emit_buf_ptr(args[1], &h, ind)?;
                     let cnt = if h.kind() == 12 && h.stride() > 0 {
                         format!("({sz} / {}u)", h.stride())
                     } else {

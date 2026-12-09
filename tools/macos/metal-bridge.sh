@@ -8181,6 +8181,13 @@ static NTSTATUS make_texture(void *p)
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
         d.usage = (MTLTextureUsage)a->usage;
+        if (@available(macOS 14.0, *)) {
+            if ((d.usage & MTLTextureUsageShaderWrite)
+                && (d.pixelFormat == MTLPixelFormatR32Uint || d.pixelFormat == MTLPixelFormatR32Sint)
+                && d.textureType != MTLTextureTypeTextureBuffer) {
+                d.usage |= MTLTextureUsageShaderAtomic;
+            }
+        }
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
