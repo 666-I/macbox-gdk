@@ -176,6 +176,8 @@ ENV_SERIAL_COMPUTE=""
 ENV_FAST_IR=""
 ENV_PAIRED_WAVES=""
 ENV_PAIRED_MAX_VGPRS=""
+ENV_RENDER_SCALE=""
+ENV_SHADER_OVERRIDE_DIR=""
 ENV_READ_WATCH=""
 ENV_FAULT_TRACKING=""
 ENV_DSTORAGE_WORKERS=""
@@ -217,6 +219,7 @@ apply_preset() {
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
             preset_val ENV_SPILL_SHADERS MACBOX_SPILL_SHADERS "1"
             preset_val ENV_LAZY_CPU_WRAPS MACBOX_METAL_LAZY_CPU_WRAPS "1"
             preset_val ENV_COLD_UNRESIDENT MACBOX_COLD_UNRESIDENT "1"
@@ -238,6 +241,7 @@ apply_preset() {
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
             preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
             ;;
         quality)
             CONSOLE="series-x"
@@ -381,6 +385,14 @@ while [ $# -gt 0 ]; do
             ENV_PAIRED_WAVES="1"; shift ;;
         --no-paired-waves)
             ENV_PAIRED_WAVES="0"; shift ;;
+        --render-scale)
+            require_val "$@"; ENV_RENDER_SCALE="$2"; shift 2 ;;
+        --render-scale=*)
+            ENV_RENDER_SCALE="${1#*=}"; shift ;;
+        --shader-dir)
+            require_val "$@"; ENV_SHADER_OVERRIDE_DIR="$2"; shift 2 ;;
+        --shader-dir=*)
+            ENV_SHADER_OVERRIDE_DIR="${1#*=}"; shift ;;
         --read-watch)
             ENV_READ_WATCH="1"; shift ;;
         --no-read-watch)
@@ -525,6 +537,8 @@ export_if_set MACBOX_METAL_SERIAL_COMPUTE "$ENV_SERIAL_COMPUTE"
 export_if_set MACBOX_METAL_FAST_IR "$ENV_FAST_IR"
 export_if_set MACBOX_PAIRED_WAVES "$ENV_PAIRED_WAVES"
 export_if_set MACBOX_PAIRED_MAX_VGPRS "$ENV_PAIRED_MAX_VGPRS"
+export_if_set MACBOX_RENDER_SCALE "$ENV_RENDER_SCALE"
+export_if_set MACBOX_SHADER_OVERRIDE_DIR "$ENV_SHADER_OVERRIDE_DIR"
 export_if_set MACBOX_READ_WATCH "$ENV_READ_WATCH"
 export_if_set MACBOX_FAULT_TRACKING "$ENV_FAULT_TRACKING"
 export_if_set MACBOX_DSTORAGE_WORKERS "$ENV_DSTORAGE_WORKERS"

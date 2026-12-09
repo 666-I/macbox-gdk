@@ -42,6 +42,12 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// Returns true if `this` is a `D3D12_COMMAND_LIST_TYPE_COMPUTE` (2) queue.
+#[cfg(windows)]
+pub(crate) fn is_compute(this: This) -> bool {
+    !this.is_null() && queue(this).kind == 2
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,

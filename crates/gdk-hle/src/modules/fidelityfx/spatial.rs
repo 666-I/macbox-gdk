@@ -62,13 +62,38 @@ fn native() -> bool {
     *ON.get_or_init(|| std::env::var("MACBOX_FIDELITYFX_NATIVE").is_ok_and(|v| v.trim() == "1"))
 }
 
-fn ratio(quality: u32) -> Option<f32> {
-    ratio_for(quality, native())
+/// Optional internal render-scale multiplier (`MACBOX_RENDER_SCALE=<0.35..=1.0>`,
+/// default `1.0`). Scales the render resolution reported through the FidelityFX
+/// query ABI (e.g. `0.75` renders at 75% of the queried width/height and lets
+/// MetalFX Temporal reconstruct the full output resolution), clamped so the
+/// final upscale ratio never exceeds MetalFX Temporal's `3.0x` limit.
+fn render_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let s = std::env::var("MACBOX_RENDER_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.35, 1.0))
+            .unwrap_or(1.0);
+        if (s - 1.0).abs() > 1e-4 {
+            tracing::info!(scale = s, "MACBOX_RENDER_SCALE: scaling FidelityFX internal render resolution for MetalFX");
+        }
+        s
+    })
 }
 
-fn ratio_for(quality: u32, native: bool) -> Option<f32> {
+fn ratio(quality: u32) -> Option<f32> {
+    ratio_for(quality, native(), render_scale())
+}
+
+fn ratio_for(quality: u32, native: bool, scale: f32) -> Option<f32> {
     let r = [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()?;
-    Some(if native { 1.0 } else { r })
+    if native {
+        return Some(1.0);
+    }
+    let s = scale.clamp(0.35, 1.0);
+    Some((r / s).clamp(1.0, 3.0))
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -168,8 +193,8 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let q = &*desc.cast::<Resolution>();
                 let Some(r) = ratio(q.quality) else { return PARAMETER };
                 if q.w.is_null() || q.h.is_null() || q.width == 0 || q.height == 0 { return PARAMETER; }
-                *q.w = (q.width as f32 / r).max(1.0) as u32;
-                *q.h = (q.height as f32 / r).max(1.0) as u32;
+                *q.w = (((q.width as f32 / r).round() as u32) & !1).max(2);
+                *q.h = (((q.height as f32 / r).round() as u32) & !1).max(2);
             }
             0x1_0004 => {
                 let q = &*desc.cast::<Phase>();
@@ -364,5 +389,15 @@ mod tests {
         // Invalid / zero / NaN inputs fall back safely.
         let (n, f, fov, dt) = normalize_camera(f32::NAN, 0.0, 0.0, 0.0, 0x29);
         assert_eq!((n, f, fov, dt), (0.1, 10_000.0, 60.0, 0.0));
+    }
+
+    #[test]
+    fn render_scale_adjusts_ratio_within_metalfx_bounds() {
+        assert_eq!(ratio_for(1, false, 1.0), Some(1.5));
+        assert_eq!(ratio_for(1, false, 0.75), Some(2.0));
+        assert_eq!(ratio_for(0, false, 0.75).map(|r| (r * 3.0).round()), Some(4.0));
+        // Clamped to MetalFX Temporal's 3.0x maximum ratio.
+        assert_eq!(ratio_for(4, false, 0.75), Some(3.0));
+        assert_eq!(ratio_for(1, true, 0.75), Some(1.0));
     }
 }

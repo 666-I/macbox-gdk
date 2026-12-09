@@ -507,19 +507,32 @@ impl Metal {
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
+    #[allow(dead_code)]
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        self.submit_opts(stream, 0)
+    }
+
+    pub(crate) fn submit_opts(&self, stream: &mut Stream, flags: u64) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
-        // SAFETY: the entry's struct; the stream and its argument bytes
-        // outlive the call (the library copies arguments as it encodes).
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        self.submit_words_opts(words, flags)
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    #[allow(dead_code)]
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_opts(words, 0)
+    }
+
+    /// [`Metal::submit_words`] with queue/ordering flags (`flags & 1`: async
+    /// compute queue; `flags & 2`: texture upload stream on direct queue).
+    pub(crate) fn submit_words_opts(&self, words: &[u64], flags: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            flags,
+            ..Default::default()
+        };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };

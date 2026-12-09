@@ -918,12 +918,14 @@ impl Module {
                     for i in body {
                         let safe_to_hoist = self.class(&effects, i) == Effect::Pure
                             && (b == h
-                                || !matches!(
-                                    self.insts[i as usize].op,
-                                    Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..)
-                                        | Op::Call(..)
-                                        | Op::Load(..)
-                                ));
+                                || match self.insts[i as usize].op {
+                                    Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..) | Op::Load(..) => false,
+                                    // `effects[f] == Effect::Pure` covers `Attr::ReadNone` intrinsics
+                                    // (handle creation, math, threadId) plus `cbufferLoadLegacy` and
+                                    // `getDimensions` — none of which can trap or read guarded tables.
+                                    Op::Call(f, _) => effects[f as usize] == Effect::Pure,
+                                    _ => true,
+                                });
                         if safe_to_hoist {
                             let mut invariant = true;
                             for_each_operand(&self.insts[i as usize].op, |v| {

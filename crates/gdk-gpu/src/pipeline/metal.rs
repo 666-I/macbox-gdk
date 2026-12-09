@@ -327,6 +327,89 @@ static DIRECT_MSL_OK: AtomicU64 = AtomicU64::new(0);
 static DIRECT_MSL_ERR: AtomicU64 = AtomicU64::new(0);
 static DIRECT_MSL_SKIP: AtomicU64 = AtomicU64::new(0);
 
+/// Generic external shader override directory (`MACBOX_SHADER_OVERRIDE_DIR`,
+/// or `<MACBOX_DATA_DIR>/shaders` if it exists). Users may place `<hash>.metal`
+/// (optional first-line `// threads: X,Y,Z` override) or `<hash>.dxil` files
+/// outside the repository; invalid or failing overrides fall back cleanly to
+/// the translated shader.
+fn shader_override_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let explicit = std::env::var_os("MACBOX_SHADER_OVERRIDE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let candidate = explicit.or_else(|| {
+            std::env::var_os("MACBOX_DATA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("shaders"))
+        })?;
+        if candidate.is_dir() {
+            tracing::info!(dir = %candidate.display(), "metal: external shader override directory active");
+            Some(candidate)
+        } else {
+            None
+        }
+    })
+    .as_deref()
+}
+
+fn parse_msl_threads_hint(src: &str, fallback: [u64; 3]) -> [u64; 3] {
+    let Some(first) = src.lines().next() else {
+        return fallback;
+    };
+    let Some(rest) = first.trim().strip_prefix("// threads:") else {
+        return fallback;
+    };
+    let nums: Vec<u64> = rest
+        .split(|c: char| c == ',' || c == 'x' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if nums.len() == 3 && nums.iter().all(|&n| n > 0 && n <= 1024) {
+        [nums[0], nums[1], nums[2]]
+    } else {
+        fallback
+    }
+}
+
+fn load_compute_override(
+    m: &crate::metal::Metal,
+    hash: &str,
+    default_threads: [u64; 3],
+    checked: bool,
+) -> Option<crate::metal::ComputePipeline> {
+    let dir = shader_override_dir()?;
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let msl_path = dir.join(format!("{hash}.metal"));
+    if let Ok(src) = std::fs::read_to_string(&msl_path) {
+        let threads = parse_msl_threads_hint(&src, default_threads);
+        match m.compute_pipeline_msl(&src, threads) {
+            Ok(p) => {
+                tracing::info!(hash, path = %msl_path.display(), ?threads, "metal: loaded external .metal compute override");
+                return Some(p);
+            }
+            Err(e) => {
+                tracing::warn!(hash, path = %msl_path.display(), error = %e, "metal: external .metal compute override failed; falling back");
+            }
+        }
+    }
+    let dxil_path = dir.join(format!("{hash}.dxil"));
+    if let Ok(bytes) = std::fs::read(&dxil_path) {
+        match m.compute_pipeline(&bytes, checked) {
+            Ok(p) => {
+                tracing::info!(hash, path = %dxil_path.display(), "metal: loaded external .dxil compute override");
+                return Some(p);
+            }
+            Err(e) => {
+                tracing::warn!(hash, path = %dxil_path.display(), error = %e, "metal: external .dxil compute override failed; falling back");
+            }
+        }
+    }
+    None
+}
+
 fn direct_msl_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MACBOX_METAL_DIRECT_MSL").is_ok_and(|v| v == "1"))
@@ -554,7 +637,13 @@ impl MetalPipeline {
             static BOUNDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let list = BOUNDS.get_or_init(|| std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default());
             let checked = list.split(|c: char| c == ',' || c.is_whitespace()).any(|h| h == "*" || h.eq_ignore_ascii_case(&stages[0].0.hash));
-            let direct = if direct_msl_on() && !checked {
+            let default_threads = host[0]
+                .0
+                .msl
+                .as_ref()
+                .map_or([64, 1, 1], |(_, t)| t.map(u64::from));
+            let external = load_compute_override(m, &cs.hash, default_threads, checked);
+            let direct = if external.is_none() && direct_msl_on() && !checked {
                 if let Some((msl, threads)) = host[0].0.msl.as_ref() {
                     match m.compute_pipeline_msl(msl, threads.map(u64::from)) {
                         Ok(p) => {
@@ -578,7 +667,7 @@ impl MetalPipeline {
             } else {
                 None
             };
-            let built = match direct {
+            let built = match external.or(direct) {
                 Some(p) => Ok(p),
                 None => m.compute_pipeline(&c, checked),
             };
@@ -765,5 +854,13 @@ mod tests {
         assert_eq!(slots, 1);
         assert_eq!(inputs[0].offset, 0);
         assert_eq!(inputs[1].offset, 4);
+    }
+
+    #[test]
+    fn parse_msl_threads_hint_accepts_valid_and_falls_back() {
+        assert_eq!(parse_msl_threads_hint("// threads: 8, 8, 1\nkernel void main() {}", [64, 1, 1]), [8, 8, 1]);
+        assert_eq!(parse_msl_threads_hint("// threads: 16x4x1\n", [64, 1, 1]), [16, 4, 1]);
+        assert_eq!(parse_msl_threads_hint("kernel void main() {}", [64, 1, 1]), [64, 1, 1]);
+        assert_eq!(parse_msl_threads_hint("// threads: 0, 8, 1\n", [64, 1, 1]), [64, 1, 1]);
     }
 }

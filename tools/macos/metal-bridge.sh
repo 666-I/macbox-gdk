@@ -78,7 +78,17 @@ typedef uint64_t u64;
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
+static id<MTLCommandQueue> compute_queue;
 static id<MTLSharedEvent> event;
+static id<MTLSharedEvent> compute_event;
+static int async_compute_on = 1;
+static u64 last_direct_serial;
+static u64 last_compute_serial;
+static u64 last_upload_serial;
+static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
+static u64 done_contiguous;
+// 1024-bit window of completed serials above `done_contiguous`.
+static u64 done_bits[16];
 // Every resource is untracked, so Metal orders nothing by itself: `fence`
 // orders compute/blit/present transitions, while `rfence` tracks render-pass
 // fragment completion so consecutive barrier-free render passes can overlap
@@ -515,6 +525,33 @@ static u64 now_ns(void)
     static mach_timebase_info_data_t base;
     if (!base.denom) mach_timebase_info(&base);
     return mach_absolute_time() * base.numer / base.denom;
+}
+
+static void mark_serial_done(u64 serial)
+{
+    os_unfair_lock_lock(&done_lock);
+    if (serial > done_contiguous) {
+        u64 diff = serial - done_contiguous - 1;
+        if (diff < 1024) {
+            done_bits[diff >> 6] |= (1ull << (diff & 63));
+            while (done_bits[0] & 1ull) {
+                done_contiguous++;
+                for (int i = 0; i < 15; i++) {
+                    done_bits[i] = (done_bits[i] >> 1) | (done_bits[i + 1] << 63);
+                }
+                done_bits[15] >>= 1;
+            }
+        } else {
+            // More than 1024 CBs out-of-order: fall back to advancing directly.
+            done_contiguous = serial;
+            memset(done_bits, 0, sizeof(done_bits));
+        }
+    }
+    u64 cur = done_contiguous;
+    os_unfair_lock_unlock(&done_lock);
+    if (!completion_word) return;
+    u64 seen = atomic_load(completion_word);
+    while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}
 }
 
 // Opt-in GPU stream profiler (`MACBOX_METAL_STATS=1`: counts/frame;
@@ -1225,6 +1262,12 @@ static NTSTATUS init(void *p)
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
+            const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
+            async_compute_on = (!ac || strcmp(ac, "0") != 0);
+            if (async_compute_on) {
+                compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
+                compute_event = [device newSharedEvent];
+            }
             fence = [device newFence];
             rfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
@@ -5462,7 +5505,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+struct submit_args { u64 stream, words, ok, serial, bad, flags; };
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -5473,7 +5516,12 @@ static NTSTATUS submit(void *p)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
-        id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        int use_compute = async_compute_on && compute_queue && compute_event && ((a->flags & 1) != 0);
+        id<MTLCommandQueue> target_queue = use_compute ? compute_queue : queue;
+        id<MTLCommandBuffer> commands = [target_queue commandBufferWithUnretainedReferences];
+        if (use_compute && last_upload_serial > done_contiguous) {
+            [commands encodeWaitForEvent:event value:last_upload_serial];
+        }
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -5716,7 +5764,7 @@ static NTSTATUS submit(void *p)
                 }]; \
                 attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
-                commands = [queue commandBufferWithUnretainedReferences]; \
+                commands = [target_queue commandBufferWithUnretainedReferences]; \
                 cb_encoded = 0; \
                 sub_cb_committed = 1; \
                 st_extra_cbs++; \
@@ -7903,7 +7951,14 @@ static NTSTATUS submit(void *p)
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
-        [commands encodeSignalEvent:event value:serial];
+        if (use_compute) {
+            [commands encodeSignalEvent:compute_event value:serial];
+            last_compute_serial = serial;
+        } else {
+            [commands encodeSignalEvent:event value:serial];
+            last_direct_serial = serial;
+            if (a->flags & 2) last_upload_serial = serial;
+        }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
             (void)scratch;
@@ -8018,9 +8073,7 @@ static NTSTATUS submit(void *p)
                 free(recs_heap);
                 if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             }
-            if (!completion_word) return;
-            u64 seen = atomic_load(completion_word);
-            while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+            mark_serial_done(serial);
         }];
         attach_residency(commands);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
@@ -8051,8 +8104,21 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
-        a->done = event.signaledValue;
+        pthread_mutex_lock(&submit_lock);
+        u64 d_target = a->serial < last_direct_serial ? a->serial : last_direct_serial;
+        u64 c_target = a->serial < last_compute_serial ? a->serial : last_compute_serial;
+        pthread_mutex_unlock(&submit_lock);
+        if (d_target > 0) {
+            [event waitUntilSignaledValue:d_target timeoutMS:a->timeout_ms];
+        }
+        if (compute_event && c_target > 0) {
+            [compute_event waitUntilSignaledValue:c_target timeoutMS:a->timeout_ms];
+        }
+        os_unfair_lock_lock(&done_lock);
+        u64 cur = done_contiguous;
+        os_unfair_lock_unlock(&done_lock);
+        u64 ev_val = event.signaledValue;
+        a->done = (last_compute_serial > 0) ? cur : (cur > ev_val ? cur : ev_val);
     }
     return 0;
 }
@@ -8127,7 +8193,7 @@ static void prune_empty_tex_heaps(void)
 {
     u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
     u64 alloc = device ? (u64)device.currentAllocatedSize : 0;
-    NSUInteger keep_tex = (ws > 0 && alloc >= (ws * 7) / 10) ? 0 : 1;
+    NSUInteger keep_tex = (ws > 0 && (ws <= (12ull << 30) || alloc >= (ws * 7) / 10)) ? 0 : 1;
     os_unfair_lock_lock(&tex_heap_lock);
     prune_heap_pool_locked(tex_heaps, keep_tex, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(tex_heaps_small, 0, &res_th_cnt, &res_th_bytes);

@@ -106,6 +106,7 @@ enum SubmitJob {
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
         owed: Owed,
+        is_compute: bool,
     },
     Uploads {
         seq: u64,
@@ -376,7 +377,7 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>, word_count: usize| {
+    let submit_chunk = |items: Vec<(SubmittedSegment, bool)>, word_count: usize, is_compute: bool| {
         let capacity = if word_count == 0 { 0 } else { word_count + items.len() - 1 };
         let mut batch_words: Vec<u64> = Vec::with_capacity(capacity);
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
@@ -450,12 +451,12 @@ fn pump(s: &mut State) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
+        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o, is_compute });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(SubmittedSegment, bool)>| {
+    let submit_batch = |items: Vec<(SubmittedSegment, bool)>, is_compute: bool| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
@@ -468,7 +469,7 @@ fn pump(s: &mut State) -> u32 {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk), words);
+                submit_chunk(std::mem::take(&mut chunk), words, is_compute);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -480,17 +481,19 @@ fn pump(s: &mut State) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk, words);
+            submit_chunk(chunk, words, is_compute);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<SubmittedSegment>| {
+    let mut run = |queue_id: usize, segments: Vec<SubmittedSegment>| {
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
-        submit_batch(segments.into_iter().map(|s| (s, true)).collect());
+        let is_compute = !cfg!(test) && crate::queue::is_compute(queue_id as This);
+        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), is_compute);
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(SubmittedSegment, bool)>| {
-        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect());
+    let mut run_joined = |queue_id: Option<usize>, segments: Vec<(SubmittedSegment, bool)>| {
+        let is_compute = !cfg!(test) && queue_id.is_some_and(|id| crate::queue::is_compute(id as This));
+        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), is_compute);
     };
     let leaves = |s: &SubmittedSegment, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
@@ -767,9 +770,9 @@ fn workers() {
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
                         SubmitJob::Uploads { seq: up_seq, mut stream, staging }
-                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
+                            if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. }) if !words.is_empty()) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed, .. }) = q.pop_front() else {
                                 unreachable!()
                             };
                             let up = stream.sealed();
@@ -778,20 +781,20 @@ fn workers() {
                             combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, is_compute: false }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
+                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed, is_compute } = job
                         && !words.is_empty()
                     {
                         const MAX_MERGED_WORDS: usize = 96_000;
                         while matches!(
                             q.front(),
-                            Some(SubmitJob::Batch { words: next, .. })
-                                if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
+                            Some(SubmitJob::Batch { words: next, is_compute: next_c, .. })
+                                if *next_c == is_compute && !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
                         ) {
-                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
+                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed, .. }) =
                                 q.pop_front()
                             else {
                                 unreachable!()
@@ -811,7 +814,7 @@ fn workers() {
                     job
                 };
                 match job {
-                    SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                    SubmitJob::Batch { seq, words, keep_bytes, owed, is_compute } => {
                         if words.is_empty() {
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -834,7 +837,7 @@ fn workers() {
                             continue;
                         }
                         let trace = super::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words_opts(&words, u64::from(is_compute));
                         if let Some((counts, started)) = trace {
                             counts.submit(started.elapsed());
                         }
@@ -871,7 +874,7 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
-                        let res = m.submit(&mut stream);
+                        let res = m.submit_opts(&mut stream, 2);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {

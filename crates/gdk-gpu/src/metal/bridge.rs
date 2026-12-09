@@ -410,6 +410,7 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    pub(crate) flags: u64,
 }
 
 #[repr(C)]
