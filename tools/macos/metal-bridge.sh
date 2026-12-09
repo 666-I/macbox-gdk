@@ -2746,8 +2746,8 @@ static NTSTATUS present(void *p)
                                 static double max_hold_cfg = -1.0;
                                 if (max_hold_cfg < 0.0) {
                                     const char *mh = getenv("MACBOX_FG_MAX_HOLD_MS");
-                                    double v = mh ? atof(mh) : 45.0;
-                                    max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
+                                    double v = mh ? atof(mh) : 15.5;
+                                    max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.0155;
                                 }
                                 static int auto_bias_cfg = -1;
                                 if (auto_bias_cfg < 0) {
