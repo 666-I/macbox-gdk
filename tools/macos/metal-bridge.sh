@@ -1299,6 +1299,8 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+static void fgp_reset_bias(void);
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -1320,8 +1322,10 @@ static CGSize fit_layer(void)
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
-        if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
+        if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize)) {
             layer.drawableSize = pixels;
+            fgp_reset_bias();
+        }
         size = layer.drawableSize;
     });
     return size;
@@ -1983,12 +1987,19 @@ static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
 static int fg_snap_pso_failed;
 
-// opt/ab-perf: on-glass FG pacing telemetry (`macbox_metal: fg pacing`), fed by
-// `addPresentedHandler:` on every presented drawable. Kinds: 0 = real frame
-// without FG, 1 = interpolated frame, 2 = real frame paced after an
-// interpolated one. Every 5 s it prints how many of each reached the glass,
-// how many the compositor dropped (`presentedTime == 0`), and the on-glass
-// interval spread, so cadence (not just the FPS count) can be measured.
+// opt/ab-perf: on-glass FG pacing telemetry (`macbox_metal: fg pacing`) and
+// closed-loop compositor offset estimation, fed by `addPresentedHandler:` on
+// every presented drawable. Kinds: 0 = real frame without FG, 1 = interpolated
+// frame, 2 = real frame paced after an interpolated one.
+//
+// On macOS fullscreen Direct-to-Display (e.g. 120 Hz ProMotion), Metal's
+// `presentDrawable:afterMinimumDuration:D` consistently delivers ~16.7 ms
+// shorter on-glass `interp->paced` intervals than `D`, whereas WindowServer
+// composited windowed mode honors `D` (+VSync ceiling). Estimating the direct
+// plant offset `sample = clamp(D - actual_i2p, -10ms, +35ms)` via a bounded
+// EMA (`fgp_bias_ema`) and adding only positive shortfall (`bias = max(0, ema)`)
+// restores 50/50 cadence in fullscreen while leaving windowed mode untouched
+// and adapting automatically to notifications, resizes, or display switches.
 static os_unfair_lock fgp_lock = OS_UNFAIR_LOCK_INIT;
 static double fgp_last_t, fgp_report_t;
 static int fgp_last_kind = -1;
@@ -1998,18 +2009,55 @@ static double fgp_sum, fgp_sumsq, fgp_max;
 static double fgp_tr_sum[3][3];
 static u64 fgp_tr_n[3][3];
 static _Atomic u64 fgp_fg_skipped;
-static double fgp_hold_sum;
+static double fgp_hold_sum, fgp_bias_sum;
 static u64 fgp_hold_n;
+static double fgp_bias_ema;
+#define FGP_SAMPLE_CAP 1024
+static float fgp_samples[FGP_SAMPLE_CAP];
+static u64 fgp_sample_count;
 
-static void fgp_note(int kind, double t)
+static int cmp_float_asc(const void *a, const void *b)
 {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static void fgp_reset_bias(void)
+{
+    os_unfair_lock_lock(&fgp_lock);
+    fgp_bias_ema = 0.0;
+    os_unfair_lock_unlock(&fgp_lock);
+}
+
+static double fgp_current_bias(void)
+{
+    os_unfair_lock_lock(&fgp_lock);
+    double b = fgp_bias_ema;
+    os_unfair_lock_unlock(&fgp_lock);
+    if (b < 0.0) b = 0.0;
+    if (b > 0.035) b = 0.035;
+    return b;
+}
+
+static void fgp_note(int kind, double t, double req_hold_s)
+{
+    int do_report = 0;
+    double rep_dt = 0.0, rep_sum = 0.0, rep_sumsq = 0.0, rep_max = 0.0;
+    double rep_hold_sum = 0.0, rep_bias_sum = 0.0;
+    u64 rep_shown[3] = {0}, rep_dropped[3] = {0};
+    u64 rep_n = 0, rep_long34 = 0, rep_long50 = 0, rep_hold_n = 0, rep_sc = 0;
+    double rep_tr_sum[3][3] = {{0}};
+    u64 rep_tr_n[3][3] = {{0}};
+    float rep_samples[FGP_SAMPLE_CAP];
+
     os_unfair_lock_lock(&fgp_lock);
     if (t <= 0.0) {
         fgp_dropped[kind]++;
     } else {
         fgp_shown[kind]++;
         if (fgp_last_t > 0.0 && t > fgp_last_t) {
-            double d = (t - fgp_last_t) * 1000.0;
+            double d_s = t - fgp_last_t;
+            double d = d_s * 1000.0;
             if (d < 1000.0) {
                 fgp_n++;
                 fgp_sum += d;
@@ -2017,9 +2065,18 @@ static void fgp_note(int kind, double t)
                 if (d > fgp_max) fgp_max = d;
                 if (d > 34.0) fgp_long34++;
                 if (d > 50.0) fgp_long50++;
+                if (fgp_sample_count < FGP_SAMPLE_CAP)
+                    fgp_samples[fgp_sample_count++] = (float)d;
                 if (fgp_last_kind >= 0) {
                     fgp_tr_sum[fgp_last_kind][kind] += d;
                     fgp_tr_n[fgp_last_kind][kind]++;
+                }
+                if (kind == 2 && fgp_last_kind == 1 && req_hold_s > 0.009
+                    && d_s > 0.002 && d_s < 0.120) {
+                    double sample = req_hold_s - d_s;
+                    if (sample < -0.010) sample = -0.010;
+                    if (sample > 0.035) sample = 0.035;
+                    fgp_bias_ema = 0.80 * fgp_bias_ema + 0.20 * sample;
                 }
             }
         }
@@ -2029,38 +2086,76 @@ static void fgp_note(int kind, double t)
     if (fgp_report_t <= 0.0) fgp_report_t = t > 0.0 ? t : CACurrentMediaTime();
     double now = t > 0.0 ? t : CACurrentMediaTime();
     if (now - fgp_report_t >= 5.0 && fgp_n) {
-        double mean = fgp_sum / (double)fgp_n;
-        double var = fgp_sumsq / (double)fgp_n - mean * mean;
-#define FGP_TR(a, b) (fgp_tr_n[a][b] ? fgp_tr_sum[a][b] / (double)fgp_tr_n[a][b] : 0.0)
-        fprintf(stderr,
-                "macbox_metal: fg pacing (%.1fs): shown real=%llu interp=%llu paced=%llu dropped real=%llu interp=%llu paced=%llu "
-                "fg_skipped=%llu glass_ms(mean=%.1f sd=%.1f max=%.1f >34=%llu >50=%llu) "
-                "interp->paced=%.1f(%llu) paced->interp=%.1f(%llu) real->real=%.1f(%llu) hold=%.1fms\n",
-                now - fgp_report_t, fgp_shown[0], fgp_shown[1], fgp_shown[2],
-                fgp_dropped[0], fgp_dropped[1], fgp_dropped[2],
-                atomic_exchange(&fgp_fg_skipped, 0),
-                mean, var > 0.0 ? sqrt(var) : 0.0, fgp_max, fgp_long34, fgp_long50,
-                FGP_TR(1, 2), fgp_tr_n[1][2], FGP_TR(2, 1), fgp_tr_n[2][1], FGP_TR(0, 0), fgp_tr_n[0][0],
-                fgp_hold_n ? fgp_hold_sum / (double)fgp_hold_n * 1000.0 : 0.0);
-#undef FGP_TR
+        do_report = 1;
+        rep_dt = now - fgp_report_t;
+        memcpy(rep_shown, fgp_shown, sizeof(rep_shown));
+        memcpy(rep_dropped, fgp_dropped, sizeof(rep_dropped));
+        memcpy(rep_tr_sum, fgp_tr_sum, sizeof(rep_tr_sum));
+        memcpy(rep_tr_n, fgp_tr_n, sizeof(rep_tr_n));
+        rep_n = fgp_n;
+        rep_long34 = fgp_long34;
+        rep_long50 = fgp_long50;
+        rep_sum = fgp_sum;
+        rep_sumsq = fgp_sumsq;
+        rep_max = fgp_max;
+        rep_hold_sum = fgp_hold_sum;
+        rep_bias_sum = fgp_bias_sum;
+        rep_hold_n = fgp_hold_n;
+        rep_sc = fgp_sample_count;
+        if (rep_sc > 0) memcpy(rep_samples, fgp_samples, (size_t)rep_sc * sizeof(float));
+
         memset(fgp_shown, 0, sizeof(fgp_shown));
         memset(fgp_dropped, 0, sizeof(fgp_dropped));
         memset(fgp_tr_sum, 0, sizeof(fgp_tr_sum));
         memset(fgp_tr_n, 0, sizeof(fgp_tr_n));
         fgp_n = fgp_long34 = fgp_long50 = 0;
         fgp_sum = fgp_sumsq = fgp_max = 0.0;
-        fgp_hold_sum = 0.0;
+        fgp_hold_sum = fgp_bias_sum = 0.0;
         fgp_hold_n = 0;
+        fgp_sample_count = 0;
         fgp_report_t = now;
     }
     os_unfair_lock_unlock(&fgp_lock);
+
+    if (do_report) {
+        double mean = rep_sum / (double)rep_n;
+        double var = rep_sumsq / (double)rep_n - mean * mean;
+        double p99_ms = rep_max;
+        double low1_fps = rep_max > 0.0 ? 1000.0 / rep_max : 0.0;
+        if (rep_sc > 0) {
+            qsort(rep_samples, (size_t)rep_sc, sizeof(float), cmp_float_asc);
+            size_t p99_i = ((size_t)rep_sc * 99) / 100;
+            if (p99_i >= (size_t)rep_sc) p99_i = (size_t)rep_sc - 1;
+            p99_ms = rep_samples[p99_i];
+            size_t k1 = ((size_t)rep_sc + 99) / 100;
+            if (k1 < 1) k1 = 1;
+            double low1_sum = 0.0;
+            for (size_t i = (size_t)rep_sc - k1; i < (size_t)rep_sc; i++)
+                low1_sum += rep_samples[i];
+            double low1_ms = low1_sum / (double)k1;
+            if (low1_ms > 0.0) low1_fps = 1000.0 / low1_ms;
+        }
+#define FGP_TR(a, b) (rep_tr_n[a][b] ? rep_tr_sum[a][b] / (double)rep_tr_n[a][b] : 0.0)
+        fprintf(stderr,
+                "macbox_metal: fg pacing (%.1fs): shown real=%llu interp=%llu paced=%llu dropped real=%llu interp=%llu paced=%llu "
+                "fg_skipped=%llu glass_ms(mean=%.1f sd=%.1f p99=%.1f max=%.1f >34=%llu >50=%llu 1%%low=%.1ffps) "
+                "interp->paced=%.1f(%llu) paced->interp=%.1f(%llu) real->real=%.1f(%llu) hold=%.1fms(bias=+%.1fms)\n",
+                rep_dt, rep_shown[0], rep_shown[1], rep_shown[2],
+                rep_dropped[0], rep_dropped[1], rep_dropped[2],
+                atomic_exchange(&fgp_fg_skipped, 0),
+                mean, var > 0.0 ? sqrt(var) : 0.0, p99_ms, rep_max, rep_long34, rep_long50, low1_fps,
+                FGP_TR(1, 2), rep_tr_n[1][2], FGP_TR(2, 1), rep_tr_n[2][1], FGP_TR(0, 0), rep_tr_n[0][0],
+                rep_hold_n ? rep_hold_sum / (double)rep_hold_n * 1000.0 : 0.0,
+                rep_hold_n ? rep_bias_sum / (double)rep_hold_n * 1000.0 : 0.0);
+#undef FGP_TR
+    }
 }
 
-static void fgp_watch(id<CAMetalDrawable> d, int kind)
+static void fgp_watch(id<CAMetalDrawable> d, int kind, double req_hold_s)
 {
     if (!d || !mfx_fg_enabled) return;
     [d addPresentedHandler:^(id<MTLDrawable> shown) {
-        fgp_note(kind, shown.presentedTime);
+        fgp_note(kind, shown.presentedTime, req_hold_s);
     }];
 }
 
@@ -2651,12 +2746,27 @@ static NTSTATUS present(void *p)
                                     double v = mh ? atof(mh) : 45.0;
                                     max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
                                 }
+                                static int auto_bias_cfg = -1;
+                                if (auto_bias_cfg < 0) {
+                                    const char *ab = getenv("MACBOX_FG_AUTO_BIAS");
+                                    auto_bias_cfg = !(ab && (!strcmp(ab, "0") || !strcasecmp(ab, "off") || !strcasecmp(ab, "false")));
+                                }
                                 double half_dt = fg_ema_dt * pace_ratio;
                                 double max_hold = max_hold_cfg;
                                 if (half_dt < 0.004) half_dt = 0.004;
                                 if (half_dt > max_hold) half_dt = max_hold;
+                                double bias = auto_bias_cfg ? fgp_current_bias() : 0.0;
+                                double pace_dt = half_dt + bias;
+                                // Keep total hold at least 8 ms below fg_ema_dt so the 3-drawable ring
+                                // releases the prior interpolated drawable before the next frame finishes
+                                // GPU work (preventing GPU starvation in lighter / higher-FPS scenes).
+                                double ring_cap = fg_ema_dt - 0.008;
+                                if (ring_cap < half_dt) ring_cap = half_dt;
+                                if (pace_dt > ring_cap) pace_dt = ring_cap;
+                                if (pace_dt > max_hold + 0.035) pace_dt = max_hold + 0.035;
                                 os_unfair_lock_lock(&fgp_lock);
-                                fgp_hold_sum += half_dt;
+                                fgp_hold_sum += pace_dt;
+                                fgp_bias_sum += (pace_dt - half_dt);
                                 fgp_hold_n++;
                                 os_unfair_lock_unlock(&fgp_lock);
 
@@ -2777,7 +2887,7 @@ static NTSTATUS present(void *p)
                                     }
                                 }];
                                 track_drawable_gpu(cb_interp);
-                                fgp_watch(drawable_interp, 1);
+                                fgp_watch(drawable_interp, 1, 0.0);
                                 [cb_interp presentDrawable:drawable_interp];
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
@@ -2793,7 +2903,7 @@ static NTSTATUS present(void *p)
                                 tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
 
                                 fg_paced_real = 1;
-                                fg_pace_dt = half_dt;
+                                fg_pace_dt = pace_dt;
                                 drawable_interp = nil;
                             } else {
                                 drawable_interp = nil;
@@ -2880,7 +2990,7 @@ static NTSTATUS present(void *p)
             }
         }];
         track_drawable_gpu(commands);
-        fgp_watch(drawable, fg_paced_real ? 2 : 0);
+        fgp_watch(drawable, fg_paced_real ? 2 : 0, fg_paced_real ? fg_pace_dt : 0.0);
         if (mfx_fg_enabled && !fg_paced_real && src && atomic_load_explicit(&fg_prev_ready, memory_order_acquire))
             atomic_fetch_add(&fgp_fg_skipped, 1);
         if (fg_paced_real) {
