@@ -33,13 +33,19 @@ MACBOX_WINDOW_MAX="${MACBOX_WINDOW_MAX:-1280x720}" \
   tools/macos/run.sh run --execute "$EXE" "$@" >"$LOG" 2>&1 &
 PID=$!
 
+# The log is styled with ANSI escapes even when redirected (the title's
+# stderr is no terminal it can test under Wine), and they split field names
+# from their values (`pipelines` ESC[0m`=`...), so match on the plain text.
+ESC="$(printf '\033')"
+plain_log() { sed "s/${ESC}\[[0-9;]*m//g" "$LOG" 2>/dev/null; }
+
 ELAPSED=0
 IDLE=0
 LAST_PIPES=""
 while kill -0 "$PID" 2>/dev/null && [ "$ELAPSED" -lt "$TIMEOUT" ]; do
     sleep 5
     ELAPSED=$((ELAPSED + 5))
-    PIPES=$(grep -o 'pipelines=\[[^]]*\]' "$LOG" 2>/dev/null | tail -n 1 || true)
+    PIPES=$(plain_log | grep -o 'pipelines=\[[^]]*\]' | tail -n 1 || true)
     if [ -n "$PIPES" ] && [ "$PIPES" != "$LAST_PIPES" ]; then
         echo "  [${ELAPSED}s] $PIPES"
         LAST_PIPES="$PIPES"
@@ -49,7 +55,7 @@ while kill -0 "$PID" 2>/dev/null && [ "$ELAPSED" -lt "$TIMEOUT" ]; do
     fi
     # Stop cleanly once `host pipelines all made` has fired and no new pipelines
     # have appeared for 20 seconds (ensures binary archive shards finish flushing).
-    if [ "$IDLE" -ge 20 ] && grep -q 'host pipelines all made' "$LOG" 2>/dev/null; then
+    if [ "$IDLE" -ge 20 ] && plain_log | grep -q 'host pipelines all made'; then
         echo "macbox prewarm: all created pipelines compiled ($LAST_PIPES) in ${ELAPSED}s!"
         break
     fi
