@@ -174,9 +174,8 @@ pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
     static DRAIN: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("MACBOX_UNIX_WATCH_DRAIN").as_deref() != Ok("0"));
     if *DRAIN && unix_faults_pending() && HOLDING_DEPTH.with(|d| d.get() == 0) {
-        if let Ok(mut held) = GUARDS.try_write() {
-            drain_unix_faults(&mut held);
-        }
+        let mut held = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+        drain_unix_faults(&mut held);
     }
     bit.is_some_and(|bit| DIRTY[bit as usize / 64].load(Ordering::Acquire) & 1 << (bit % 64) == 0)
 }
@@ -1720,7 +1719,7 @@ fn hot_open_with_default(value: Option<&str>, default_metal: bool) -> Option<u32
 }
 
 /// Takes of an open page after which it is guarded again.
-const RECHECK: u32 = 64;
+const RECHECK: u32 = 180;
 
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.

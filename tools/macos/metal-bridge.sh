@@ -2613,17 +2613,11 @@ static NTSTATUS present(void *p)
             ema_us = (ema_us == 0) ? dt_us : (ema_us * 3 + dt_us) / 4;
             atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
         }
-        int inflight = atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire);
-        // Steady-state 2x FG commits 2 drawables per frame (interp + paced real), so
-        // `inflight == 2` is normal while the previous frame executes on GPU. Allow
-        // `inflight == 2` up to 115 ms (~8.7 base FPS) so heavy 85-105 ms scenes keep
-        // continuous 2x FG without 1-on/1-off oscillation, while still backing off above
-        // 115 ms before `[layer nextDrawable]` blocks the single submit thread long enough
-        // to starve the GPU (`gpu_gap`) and trigger AGX downclocking.
+        // Keep continuous 2x FG active without inflight/ema_us toggling (which
+        // drops FG on heavy frames and causes 1-on/1-off FG HUD flicker).
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                       && (inflight <= 1 || (inflight == 2 && ema_us < 115000)));
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2746,8 +2740,8 @@ static NTSTATUS present(void *p)
                                 static double max_hold_cfg = -1.0;
                                 if (max_hold_cfg < 0.0) {
                                     const char *mh = getenv("MACBOX_FG_MAX_HOLD_MS");
-                                    double v = mh ? atof(mh) : 15.5;
-                                    max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.0155;
+                                    double v = mh ? atof(mh) : 45.0;
+                                    max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
                                 }
                                 static int auto_bias_cfg = -1;
                                 if (auto_bias_cfg < 0) {
@@ -2760,10 +2754,10 @@ static NTSTATUS present(void *p)
                                 if (half_dt > max_hold) half_dt = max_hold;
                                 double bias = auto_bias_cfg ? fgp_current_bias() : 0.0;
                                 double pace_dt = half_dt + bias;
-                                // Keep total hold at least 8 ms below fg_ema_dt so the 3-drawable ring
+                                // Keep total hold at least 12 ms below fg_ema_dt so the 3-drawable ring
                                 // releases the prior interpolated drawable before the next frame finishes
-                                // GPU work (preventing GPU starvation in lighter / higher-FPS scenes).
-                                double ring_cap = fg_ema_dt - 0.008;
+                                // GPU work (preventing GPU starvation / 40 FG FPS lock in lighter scenes).
+                                double ring_cap = fg_ema_dt - 0.012;
                                 if (ring_cap < half_dt) ring_cap = half_dt;
                                 if (pace_dt > ring_cap) pace_dt = ring_cap;
                                 if (pace_dt > max_hold + 0.035) pace_dt = max_hold + 0.035;
@@ -3467,7 +3461,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
-                    if (ir_cache_dir && ir_cache.count >= 512) {
+                    NSUInteger ir_cap = (device.recommendedMaxWorkingSetSize <= (19ull << 30)) ? 64 : 512;
+                    if (ir_cache_dir && ir_cache.count >= ir_cap) {
                         NSArray *keys = [ir_cache allKeys];
                         NSUInteger drop = keys.count / 2;
                         for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
@@ -5032,8 +5027,10 @@ static NTSTATUS submit(void *p)
         int ind_c_saw_barrier = 0;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
-        // Command buffers split across separate submissions always serialize at entry.
-        if (rfence_armed) render_barrier_pending = 1;
+        // Preserve TBDR Vertex/Fragment overlap across command-list splits; only
+        // explicit barriers without K_BARRIER_RENDER_FRAG_ONLY force ALL_RENDER.
+        id<MTLResource> last_cbar_res[8];
+        int last_cbar_n = 0;
         int gprof_slot = -1;
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
@@ -5128,7 +5125,7 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; last_cbar_n = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
@@ -5378,10 +5375,11 @@ static NTSTATUS submit(void *p)
                             int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
                                       | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
                             compute_dirty |= wmask;
-                            if (wmask) compute_wrote_since_enc = 1;
+                            if (wmask) { compute_wrote_since_enc = 1; last_cbar_n = 0; }
                         } else {
                             compute_dirty = 3;
                             compute_wrote_since_enc = 1;
+                            last_cbar_n = 0;
                         }
                         break;
                     }
@@ -5497,10 +5495,11 @@ static NTSTATUS submit(void *p)
                         int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
                                   | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
                         compute_dirty |= wmask;
-                        if (wmask) compute_wrote_since_enc = 1;
+                        if (wmask) { compute_wrote_since_enc = 1; last_cbar_n = 0; }
                     } else {
                         compute_dirty = 3;
                         compute_wrote_since_enc = 1;
+                        last_cbar_n = 0;
                     }
                     break;
                 }
@@ -5588,10 +5587,11 @@ static NTSTATUS submit(void *p)
                     int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
                               | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
                     compute_dirty |= wmask;
-                    if (wmask) compute_wrote_since_enc = 1;
+                    if (wmask) { compute_wrote_since_enc = 1; last_cbar_n = 0; }
                 } else {
                     compute_dirty = 3;
                     compute_wrote_since_enc = 1;
+                    last_cbar_n = 0;
                 }
                 break;
             case K_BARRIER: {
@@ -5620,9 +5620,21 @@ static NTSTATUS submit(void *p)
                         if (eff == 0) {
                             st_bc_skip++;
                         } else if (n_res) {
-                            fn_c_rbar(compute, sel_c_rbar, bres, (NSUInteger)n_res);
-                            st_bc++;
-                            st_bc_res++;
+                            int dup = (n_res == last_cbar_n);
+                            if (dup) {
+                                for (int ri = 0; ri < n_res; ri++) {
+                                    if (bres[ri] != last_cbar_res[ri]) { dup = 0; break; }
+                                }
+                            }
+                            if (dup) {
+                                st_bc_skip++;
+                            } else {
+                                fn_c_rbar(compute, sel_c_rbar, bres, (NSUInteger)n_res);
+                                st_bc++;
+                                st_bc_res++;
+                                last_cbar_n = n_res;
+                                for (int ri = 0; ri < n_res; ri++) last_cbar_res[ri] = bres[ri];
+                            }
                         } else {
                             MTLBarrierScope scope = 0;
                             if (eff & 1) scope |= MTLBarrierScopeBuffers;
@@ -5631,6 +5643,7 @@ static NTSTATUS submit(void *p)
                             fn_c_bar(compute, sel_c_bar, scope);
                             st_bc++;
                             compute_dirty &= ~eff;
+                            last_cbar_n = 0;
                         }
                     }
                 }
@@ -7603,8 +7616,12 @@ static void heap_pool_usage(u64 used[3], u64 size[3])
 
 static void prune_empty_tex_heaps(void)
 {
+    u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
+    u64 alloc = device ? (u64)device.currentAllocatedSize : 0;
+    u64 margin = (ws >> 4) > (256ull << 20) ? (ws >> 4) : (256ull << 20);
+    NSUInteger keep_tex = (ws > margin && alloc >= ws - margin) ? 0 : 1;
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 1, &res_th_cnt, &res_th_bytes);
+    prune_heap_pool_locked(tex_heaps, keep_tex, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(tex_heaps_small, 0, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(rt_heaps, 0, &res_rh_cnt, &res_rh_bytes);
     prune_heap_pool_locked(rt_heaps_small, 0, &res_rh_cnt, &res_rh_bytes);
@@ -8552,6 +8569,12 @@ static NTSTATUS mlock_op(void *p)
     a->budget_bytes = avail;
 
     if (a->op == 2) {
+        a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->op == 3) {
+        a->budget_bytes = gpu_wired;
         a->locked_bytes = atomic_load_explicit(&mlock_locked_bytes, memory_order_relaxed);
         a->ok = 1;
         return 0;

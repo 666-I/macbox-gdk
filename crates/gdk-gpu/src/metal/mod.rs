@@ -317,6 +317,14 @@ impl Metal {
         (a.locked_bytes, a.budget_bytes)
     }
 
+    /// Queries the Metal device's real `currentAllocatedSize` in bytes.
+    pub(crate) fn current_allocated_bytes(&self) -> u64 {
+        let mut a = MlockOpArgs { op: 3, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        a.budget_bytes
+    }
+
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {

@@ -1544,7 +1544,8 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
-            WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+            // Zero-cost alias slices (`owned: false`) share an already-resident
+            // physical-page pool buffer and must not double-count `WRAPPED`.
             WRAP_EPOCH.fetch_add(1, Ordering::Release);
             if adj_touched {
                 note_grown_wrap(at);
@@ -1587,7 +1588,8 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
-        WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+        // Zero-cost alias slices (`owned: false`) share an already-resident
+        // physical-page pool buffer and must not double-count `WRAPPED`.
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
             note_grown_wrap(at);
@@ -2717,10 +2719,11 @@ fn remove_intervals_in(map: &mut WrapsTable, intervals: &[(usize, usize)]) -> Re
             }
             removed.views.extend(views);
             let w_len = w.len;
-            if w.owned {
+            let w_owned = w.owned;
+            if w_owned {
                 removed.wraps.push(w);
+                WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
             }
-            WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
         }
     }
     note_removed_wraps(&removed_wrap_ids);
