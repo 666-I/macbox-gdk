@@ -102,7 +102,6 @@ if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; th
 fi
 if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_METAL_LAZY_CPU_WRAPS 0
-    d MACBOX_SPILL_SHADERS 1
 fi
 
 # Generic Apple Silicon / RDNA2 wave64-to-SIMD32 / DirectStorage compatibility
