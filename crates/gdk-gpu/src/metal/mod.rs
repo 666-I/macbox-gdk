@@ -783,6 +783,17 @@ impl Metal {
         }
     }
 
+    /// Puts wrap `handle` into (`resident = true`) or removes it from
+    /// (`resident = false`) Metal's wrap residency set (`MACBOX_COLD_UNRESIDENT`).
+    pub(crate) fn set_resident(&self, handle: Handle, resident: bool) {
+        let mut args = bridge::ResidencyArgs {
+            handle,
+            resident: u64::from(resident),
+        };
+        // SAFETY: `ResidencyArgs` matches `struct residency_args` at `Call::SetResidency`.
+        unsafe { self.bridge.call(Call::SetResidency, &mut args) };
+    }
+
     /// Puts a Metal layer on the title's window, or on a window of ours
     /// (the plane's size, else 1280x720). False while there is none yet.
     fn find_layer(&self, p: &mut Presenting, size: Option<(u32, u32)>) -> bool {

@@ -73,13 +73,12 @@ if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
     d MACBOX_METAL_RT_COMPRESS 0
-    d MACBOX_METAL_LAZY_CPU_WRAPS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
-# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs (explicit
+# Auto-tune Metal memory defaults for <=18 GiB Apple Silicon Macs (explicit
 # user environment variables always win via `d`). Hardware RayQuery RT is
 # opt-in everywhere (MACBOX_METAL_HW_RT=1): on an M3 Max its first generation
 # RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
@@ -87,11 +86,22 @@ fi
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
 CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
-    if [ "$HOST_RAM_BYTES" -le 17179869184 ]; then
+    if [ "$HOST_RAM_BYTES" -le 19327352832 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
         d MACBOX_WINDOW_MAX 1280x720
         d MACBOX_METALFX_FG 0
+        d MACBOX_SPILL_SHADERS 1
+        d MACBOX_METAL_LAZY_CPU_WRAPS 1
+        d MACBOX_MLOCK_XMEM 0
+        d MACBOX_TIGHT_HEAPS 1
+        d MACBOX_TEXTURE_UNUSED_MB 32
+        d MACBOX_SPLIT_WRAPS_MB 32
+        d MACBOX_DSTORAGE_WORKERS 3
+        d MACBOX_PIPELINE_WORKERS 3
     fi
+fi
+if [ "$MACBOX_GPU" = metal ]; then
+    d MACBOX_METAL_LAZY_CPU_WRAPS 0
 fi
 
 # Generic Apple Silicon / RDNA2 wave64-to-SIMD32 / DirectStorage compatibility

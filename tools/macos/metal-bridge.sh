@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -100,6 +100,7 @@ static int residency_rt_added;
 static u64 residency_rt_removed;
 static int residency_recent_added;
 static u64 residency_recent_removed;
+static int residency_flush_removals;
 static NSString *const WRAP_LABEL = @"wrap";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
@@ -204,6 +205,7 @@ static BOOL external_cache_path(NSString *path)
 }
 
 static uint64_t ir_compat_flags(void);
+static int tight_heaps(void);
 
 // `raw`: the cache folder the caller found in its environment (empty: none).
 static int is_transient_compiler_error(NSError *error);
@@ -1111,18 +1113,19 @@ static void maintain_residency_on_present(u64 frame)
             residency_recent_removed = 0;
             n += 2;
         }
-    } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && (frame & 63) == 0)) {
+    } else if (residency_recent_removed >= 64 || (residency_recent_removed > 0 && ((frame & 63) == 0 || residency_flush_removals))) {
         [residency_recent commit];
         residency_recent_added = 0;
         residency_recent_removed = 0;
         n++;
     }
-    if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && (frame & 255) == 0)) {
+    if (residency_wraps_removed >= 128 || (residency_wraps_removed > 0 && ((frame & 255) == 0 || residency_flush_removals))) {
         [residency_wraps commit];
         residency_wraps_added = 0;
         residency_wraps_removed = 0;
         n++;
     }
+    residency_flush_removals = 0;
     if (n > 0 && stats_enabled()) {
         gstats.res_commits += n;
         gstats.res_commit_ns += now_ns() - r0;
@@ -2856,6 +2859,11 @@ static NTSTATUS release_handle(void *p)
                 unmake_resident_wrap(object);
             } else {
                 unmake_resident(object);
+                if (tight_heaps()) {
+                    os_unfair_lock_lock(&residency_lock);
+                    residency_flush_removals = 1;
+                    os_unfair_lock_unlock(&residency_lock);
+                }
             }
         }
         object = nil;
@@ -2986,6 +2994,12 @@ static uint64_t ir_compat_flags(void)
     // and zeroed deferred lighting/sky HDR outputs.
     uint64_t flags = 1 | 2 | 4 | 16 | 32 | 0x80 | 0x600;
     if (family < 1010) flags |= 8;
+    // On Apple 7 (M1 family), LOD bias (bit 8) can cause flat-colour rendering;
+    // omit it below Apple 8 unless MACBOX_METAL_EXTRA_FLAGS=1.
+    if (family < 1008) {
+        const char *extra = getenv("MACBOX_METAL_EXTRA_FLAGS");
+        if (!(extra && extra[0] == '1')) flags &= ~(uint64_t)8;
+    }
     if (fast == 3) {
         // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
         // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
@@ -3236,7 +3250,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
-        if (ir_cache_dir && ir_cache.count >= 512) {
+        NSUInteger ir_cap = (host_mem_bytes > 0 && host_mem_bytes <= (19ull << 30)) ? 64 : 512;
+        if (ir_cache_dir && ir_cache.count >= ir_cap) {
             NSArray *keys = [ir_cache allKeys];
             NSUInteger drop = keys.count / 2;
             for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
@@ -7158,10 +7173,25 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
+static int tight_heaps(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("MACBOX_TIGHT_HEAPS");
+        cached = (e && e[0] == '1') ? 1 : 0;
+    }
+    return cached;
+}
+
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
+    // Under MACBOX_TIGHT_HEAPS=1, keep 2 MiB small-texture heap packing for
+    // <=512 KiB textures (avoiding 16 KiB/texture page padding & residency bloat),
+    // while allocating large (>512 KiB) textures/RTs standalone so eviction
+    // returns their wired pages to macOS immediately.
+    if (tight_heaps() && sa.size > TEX_SMALL_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
     int is_rt_small = is_rt && sa.size <= RT_SMALL_MAX_ALLOC;
     int is_small = !is_rt && sa.size <= TEX_SMALL_MAX_ALLOC;
@@ -8201,6 +8231,27 @@ static NTSTATUS set_thread_qos(void *p)
     return 0;
 }
 
+// 25: puts a wrap in (`resident=1`) or takes it out (`resident=0`) of the
+// residency set (`MACBOX_COLD_UNRESIDENT`), letting macOS compress/reclaim
+// untouched title memory on tight-RAM hosts.
+struct residency_args { u64 handle, resident; };
+static NTSTATUS set_residency(void *p)
+{
+    struct residency_args *a = p;
+    if (!a->handle) return 0;
+    id<MTLAllocation> b = OBJ(a->handle);
+    if (!b) return 0;
+    if (a->resident) {
+        make_resident_wrap(b);
+    } else {
+        unmake_resident_wrap(b);
+        os_unfair_lock_lock(&residency_lock);
+        residency_flush_removals = 1;
+        os_unfair_lock_unlock(&residency_lock);
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -8227,6 +8278,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     watch_op,
     mlock_op,
     set_thread_qos,
+    set_residency,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

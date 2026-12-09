@@ -20,8 +20,8 @@ Usage:
   ./macbox.sh --help
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
-  low-ram     <=16 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off
-  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
+  low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
+  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on, 96M tex cap
   quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
@@ -161,6 +161,13 @@ ENV_RETINA=""
 ENV_FG=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
+ENV_SPILL_SHADERS=""
+ENV_LAZY_CPU_WRAPS=""
+ENV_MLOCK_XMEM=""
+ENV_TIGHT_HEAPS=""
+ENV_TEX_UNUSED_MB=""
+ENV_SPLIT_WRAPS_MB=""
+ENV_PIPELINE_WORKERS=""
 ENV_RT_COMPRESS=""
 ENV_HW_RT=""
 ENV_TEXBACK=""
@@ -199,6 +206,14 @@ apply_preset() {
             ENV_MAX_TEX_DIM="128"
             ENV_FG="0"
             ENV_PAIRED_WAVES="0"
+            ENV_SPILL_SHADERS="1"
+            ENV_LAZY_CPU_WRAPS="1"
+            ENV_MLOCK_XMEM="0"
+            ENV_TIGHT_HEAPS="1"
+            ENV_TEX_UNUSED_MB="32"
+            ENV_SPLIT_WRAPS_MB="32"
+            ENV_DSTORAGE_WORKERS="3"
+            ENV_PIPELINE_WORKERS="3"
             ;;
         balanced)
             CONSOLE="series-s"
@@ -209,6 +224,7 @@ apply_preset() {
             ENV_MAX_TEX_DIM="256"
             ENV_FG="1"
             ENV_PAIRED_WAVES="0"
+            ENV_TEX_UNUSED_MB="96"
             ;;
         quality)
             CONSOLE="series-x"
@@ -480,6 +496,13 @@ export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY; MACBOX_FPS_HUD alone is not read.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
 export_if_set MACBOX_METAL_MAX_TEX_DIM "$ENV_MAX_TEX_DIM"
+export_if_set MACBOX_SPILL_SHADERS "$ENV_SPILL_SHADERS"
+export_if_set MACBOX_METAL_LAZY_CPU_WRAPS "$ENV_LAZY_CPU_WRAPS"
+export_if_set MACBOX_MLOCK_XMEM "$ENV_MLOCK_XMEM"
+export_if_set MACBOX_TIGHT_HEAPS "$ENV_TIGHT_HEAPS"
+export_if_set MACBOX_TEXTURE_UNUSED_MB "$ENV_TEX_UNUSED_MB"
+export_if_set MACBOX_SPLIT_WRAPS_MB "$ENV_SPLIT_WRAPS_MB"
+export_if_set MACBOX_PIPELINE_WORKERS "$ENV_PIPELINE_WORKERS"
 export_if_set MACBOX_METAL_RT_COMPRESS "$ENV_RT_COMPRESS"
 export_if_set MACBOX_METAL_HW_RT "$ENV_HW_RT"
 export_if_set MACBOX_TEXTURE_BACK "$ENV_TEXBACK"

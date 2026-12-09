@@ -176,9 +176,15 @@ const MAX_DEPTH_TWIN_POOL: usize = 64;
 impl Drop for MetalTexture {
     fn drop(&mut self) {
         if let Some(Some(twin)) = self.twin.take() {
+            let ws = super::working_set();
+            let cap = if (ws > 0 && ws <= (12 << 30)) || under_memory_pressure() {
+                4
+            } else {
+                MAX_DEPTH_TWIN_POOL
+            };
             if let Ok(mut pool) = DEPTH_TWIN_POOL.lock() {
                 for plane in twin.planes {
-                    if pool.len() < MAX_DEPTH_TWIN_POOL && Arc::strong_count(&plane) == 1 {
+                    if pool.len() < cap && Arc::strong_count(&plane) == 1 {
                         pool.push(plane);
                     }
                 }
@@ -272,12 +278,13 @@ fn drain_pending_detach(max: usize) -> Vec<crate::watch::Tracked> {
     q.drain(..n).collect()
 }
 
-/// Cached total estimated bytes of non-target textures in `TEXTURES` (updated
-/// on insert/evict/forget) for O(1) memory-pressure checks in `reap`.
+/// Cached total estimated bytes of textures (including targets) in `TEXTURES`
+/// (updated on insert/evict/forget) for O(1) memory-pressure checks in `reap`.
 static TOTAL_TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// True when wrapped title memory plus cached textures approach the host GPU's
-/// recommended working set (`>= 70%`), triggering frequent unused-texture eviction.
+/// recommended working set (`>= 45%` on `<= 20 GiB` working sets, `>= 50%`
+/// otherwise), matching `evict_unused` and triggering frequent eviction.
 pub(crate) fn under_memory_pressure() -> bool {
     let ws = super::working_set();
     if ws == 0 {
@@ -285,7 +292,8 @@ pub(crate) fn under_memory_pressure() -> bool {
     }
     let (wrapped, ..) = super::memory::counts();
     let tex = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
-    wrapped.saturating_add(tex) >= ws.saturating_mul(58) / 100
+    let pct = if ws <= (20 << 30) { 45 } else { 50 };
+    wrapped.saturating_add(tex) >= ws.saturating_mul(pct) / 100
 }
 
 /// A render target as `evict_unused` sees it in its pass over the textures.
@@ -396,17 +404,39 @@ pub(crate) fn evict_unused(frame: u64) {
     let low_mem = ws > 0 && ws <= (12 << 30);
     let mid_mem = ws > 0 && ws <= (20 << 30);
     let (unused_high, unused_low, total_high, hard_high, target_high) = if ws > 0 {
-        let uh = (ws / 16).clamp(128 << 20, if mid_mem { 256 << 20 } else { 512 << 20 });
+        let uh = if low_mem {
+            (ws / 32).clamp(64 << 20, 128 << 20)
+        } else {
+            (ws / 16).clamp(128 << 20, if mid_mem { 256 << 20 } else { 512 << 20 })
+        };
         let ul = uh / 2;
-        let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
+        let th_floor = if low_mem { 256 << 20 } else { 512 << 20 };
         let th = (console_ram / 4).min(ws / 6).clamp(th_floor, 2 << 30);
-        let hh = (ws / 4).clamp(if low_mem { 512 << 20 } else { 768 << 20 }, 3 << 30).max(th);
-        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 1024 << 20 } else { 1280 << 20 });
+        let hh = (ws / 4).clamp(if low_mem { 384 << 20 } else { 768 << 20 }, 3 << 30).max(th);
+        let rth = (ws / 16).clamp(if low_mem { 256 << 20 } else { 512 << 20 }, if mid_mem { 1024 << 20 } else { 1280 << 20 });
         (uh, ul, th, hh, rth)
     } else {
         let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
         let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
         (uh, uh / 2, th, th.saturating_add(1 << 30), 1024 << 20)
+    };
+    // Optional explicit cap on cold unreferenced textures kept for reuse
+    // (`MACBOX_TEXTURE_UNUSED_MB=<MiB>`), also aging them out after 30 frames.
+    static UNUSED_CAP: OnceLock<u64> = OnceLock::new();
+    let unused_cap = *UNUSED_CAP.get_or_init(|| {
+        let mb = std::env::var("MACBOX_TEXTURE_UNUSED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if mb > 0 {
+            tracing::info!(mb, "MACBOX_TEXTURE_UNUSED_MB: capping unused texture cache");
+        }
+        mb << 20
+    });
+    let (unused_high, unused_low) = if unused_cap > 0 {
+        (unused_cap, unused_cap / 2)
+    } else {
+        (unused_high, unused_low)
     };
     let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
         let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
@@ -425,9 +455,21 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        TOTAL_TEX_BYTES.store(lb.saturating_add(ub), Ordering::Relaxed);
+        TOTAL_TEX_BYTES.store(lb.saturating_add(ub).saturating_add(tb), Ordering::Relaxed);
         let pressure_pct = if mid_mem { 45 } else { 50 };
         let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(pressure_pct) / 100;
+        if low_mem || pressure {
+            let drained: Vec<Arc<MetalTexture>> = {
+                let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let keep = if pressure { 2 } else { 4 };
+                if pool.len() > keep {
+                    pool.drain(keep..).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            drop(drained);
+        }
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
@@ -435,7 +477,9 @@ pub(crate) fn evict_unused(frame: u64) {
         if !want_non_target && !want_target {
             return;
         }
-        let min_age: u64 = if pressure {
+        let min_age: u64 = if unused_cap > 0 {
+            30
+        } else if pressure {
             60
         } else if lb + ub > total_high {
             90
@@ -488,7 +532,9 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
-    let min_age: u64 = if pressure {
+    let min_age: u64 = if unused_cap > 0 {
+        30
+    } else if pressure {
         60
     } else if live_b + unused_b > total_high {
         90

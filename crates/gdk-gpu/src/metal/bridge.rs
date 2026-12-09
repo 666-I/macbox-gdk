@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +53,16 @@ pub(crate) enum Call {
     WatchOp = 22,
     MlockOp = 23,
     ThreadQos = 24,
+    SetResidency = 25,
+}
+
+/// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of
+/// the Metal residency set (`set_residency`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ResidencyArgs {
+    pub(crate) handle: u64,
+    pub(crate) resident: u64,
 }
 
 /// Request to set the calling Darwin thread's QoS class and optional Mach

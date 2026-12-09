@@ -2937,3 +2937,20 @@ fn integer_render_targets_clear_to_the_closest_value() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("; "));
 }
+
+#[test]
+fn wrap_residency_toggle_round_trips_cleanly() {
+    let Some(m) = bridge("wrap_residency_toggle_round_trips_cleanly") else { return };
+    let mem = Memory::new(0x10000);
+    let w = m.wrap(mem.at.cast_const(), mem.len).expect("wrap");
+    // Remove from residency, then restore before GPU fill and verify data lands with 0 errors.
+    m.set_resident(w.handle, false);
+    m.set_resident(w.handle, true);
+    let mut s = Stream::default();
+    s.fill(w.handle, 0, 256, 0x5A);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
+    assert_eq!(m.errors(), 0, "residency toggle caused GPU errors");
+    assert_eq!(mem.words()[0], 0x5A5A_5A5A);
+    m.release(w.handle);
+}
