@@ -66,6 +66,9 @@ use super::*;
 
 /// 32-bit float exponent bits.
 const EXP: u32 = 0x7F80_0000;
+/// 32-bit float magnitude bound (`2^60`): two bounded values multiplied or added
+/// cannot overflow `f32` (`2^120 < 2^128`), so their product/sum stays finite.
+const BOUNDED_MAX: u32 = 0x5D80_0000;
 
 /// What the lowering knows of float values it made ([`Mac::fast_math`]).
 #[derive(Default)]
@@ -77,19 +80,38 @@ pub(super) struct Known {
     pub from_int: Set<V>,
     /// Values that are no denormal ([`Mac::fast_flush`]; the module notes).
     pub flushed: Set<V>,
+    /// Values guaranteed neither `±Inf` nor `NaN`.
+    pub finite: Set<V>,
+    /// Values guaranteed finite with `|x| <= 2^60` (one mul/add stays finite).
+    pub bounded: Set<V>,
+    /// Values guaranteed non-negative (`>= +0.0`, never `-0.0` or negative;
+    /// may still be `+Inf` or `NaN` unless also in `finite`).
+    pub non_neg: Set<V>,
 }
 
 impl Lower<'_> {
     /// Notes that `f`, a float cast of `x`, is a constant where `x` is one.
     pub(super) fn note_float_const(&mut self, x: V, f: V) {
         if let Some(k) = self.s.m.int_value(x) {
-            self.known.consts.insert(f, k as u32);
+            let bits = k as u32;
+            self.known.consts.insert(f, bits);
+            if bits & EXP != EXP {
+                self.known.finite.insert(f);
+                if (bits & 0x7FFF_FFFF) <= BOUNDED_MAX {
+                    self.known.bounded.insert(f);
+                }
+                if bits & 0x8000_0000 == 0 {
+                    self.known.non_neg.insert(f);
+                }
+            }
         }
     }
 
     /// Notes that `f` is a value converted from an integer (`v_cvt_f32_*`).
     pub(super) fn note_from_int(&mut self, f: V) {
         self.known.from_int.insert(f);
+        self.known.finite.insert(f);
+        self.known.bounded.insert(f);
     }
 
     /// Notes that `f` is no denormal (the module notes, "Values known
@@ -97,6 +119,51 @@ impl Lower<'_> {
     pub(super) fn note_flushed(&mut self, f: V) {
         if self.x.mac.fast_flush {
             self.known.flushed.insert(f);
+        }
+    }
+
+    /// Whether `v` is guaranteed neither `±Inf` nor `NaN`.
+    pub(super) fn is_finite(&self, v: V) -> bool {
+        self.known.finite.contains(&v)
+            || self.known.bounded.contains(&v)
+            || self.known.from_int.contains(&v)
+    }
+
+    /// Whether `v` is guaranteed finite with `|v| <= 2^60`.
+    pub(super) fn is_bounded(&self, v: V) -> bool {
+        self.known.bounded.contains(&v) || self.known.from_int.contains(&v)
+    }
+
+    /// Whether `v` is guaranteed not to be a 32-bit denormal.
+    pub(super) fn is_flushed(&self, v: V) -> bool {
+        self.known.flushed.contains(&v) || self.known.from_int.contains(&v)
+    }
+
+    /// Whether `v` is guaranteed `>= +0.0` (never negative and never `-0.0`).
+    pub(super) fn is_non_neg(&self, v: V) -> bool {
+        self.known.non_neg.contains(&v)
+    }
+
+    /// Propagates known float properties across `abs` / `neg` source modifiers.
+    pub(super) fn note_float_props(
+        &mut self,
+        f: V,
+        flushed: bool,
+        finite: bool,
+        bounded: bool,
+        non_neg: bool,
+    ) {
+        if flushed {
+            self.note_flushed(f);
+        }
+        if finite {
+            self.known.finite.insert(f);
+        }
+        if bounded {
+            self.known.bounded.insert(f);
+        }
+        if non_neg {
+            self.known.non_neg.insert(f);
         }
     }
 
@@ -120,11 +187,15 @@ impl Lower<'_> {
         Some(r)
     }
 
-    /// The output modifier `clamp` (DXIL `saturate`) of `f`: no denormal
-    /// where `f` is none ([`Mac::fast_flush`]).
+    /// The output modifier `clamp` (DXIL `saturate`) of `f`: always in `[+0.0, 1.0]`
+    /// (so finite, bounded, and non-negative), and no denormal where `f` is none
+    /// or the host flushes denormals ([`Mac::fast_flush`]).
     pub(super) fn saturate_known(&mut self, f: V) -> V {
         let r = self.unary(7, f);
-        if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
+        self.known.finite.insert(r);
+        self.known.bounded.insert(r);
+        self.known.non_neg.insert(r);
+        if self.is_flushed(f) || self.daz(&[f]) {
             self.note_flushed(r);
         }
         r
@@ -209,6 +280,117 @@ impl Lower<'_> {
         if a == b || positive_normal(self, a) && int(self, b) || positive_normal(self, b) && int(self, a) {
             return Some(self.s.m.bin(self.cur, Bin::Mul, a, b));
         }
+        // Two finite non-negative operands (or a positive normal constant times
+        // a finite non-negative/from-int operand) cannot produce `0 * Inf`,
+        // `0 * NaN`, or `-0.0`; under DAZ (`fast_flush`), denormal inputs and
+        // outputs also flush to `+0.0`, so plain `fmul` is bit-exact.
+        if self.daz(&[a, b])
+            && self.is_finite(a)
+            && self.is_finite(b)
+            && ((self.is_non_neg(a) && self.is_non_neg(b))
+                || (positive_normal(self, a) && (self.is_non_neg(b) || int(self, b)))
+                || (positive_normal(self, b) && (self.is_non_neg(a) || int(self, a))))
+        {
+            return Some(self.s.m.bin(self.cur, Bin::Mul, a, b));
+        }
         None
+    }
+
+    /// Emits `v == 0` (including 32-bit denormals): single `fcmp oeq v, 0.0`
+    /// on Apple GPUs (`daz`), or bitcast + exponent mask elsewhere.
+    pub(super) fn legacy_is_zero(&mut self, v: V) -> V {
+        let c = self.cur;
+        if self.daz(&[v]) {
+            let fzero = self.s.m.f32(0);
+            return self.s.m.cmp(c, pred::OEQ, v, fzero);
+        }
+        let exp = self.s.m.i32(EXP);
+        let izero = self.s.m.i32(0);
+        let bits = self.as_int(v);
+        let e = self.s.m.bin(c, Bin::And, bits, exp);
+        self.s.m.cmp(c, pred::EQ, e, izero)
+    }
+
+    /// Computes the zero-override predicate for `legacy_mul(a, b)`, skipping
+    /// any operand statically known to have a nonzero exponent (cannot be `±0`
+    /// or denormal).
+    pub(super) fn legacy_zero_cond(&mut self, a: V, b: V) -> V {
+        let known_nz = |v: V| self.x.mac.fast_math && self.known_bits(v).is_some_and(|k| k & EXP != 0);
+        match (!known_nz(a), !known_nz(b)) {
+            (true, true) => {
+                let az = self.legacy_is_zero(a);
+                let bz = self.legacy_is_zero(b);
+                self.s.m.bin(self.cur, Bin::Or, az, bz)
+            }
+            (true, false) => self.legacy_is_zero(a),
+            (false, true) => self.legacy_is_zero(b),
+            (false, false) => self.s.m.bool(false),
+        }
+    }
+
+    /// Notes Apple GPU arithmetic flush on `f` and applies RDNA2 `omod` (`*2`, `*4`, `*0.5`).
+    /// On Apple DAZ hosts (`self.daz(&[f])`), input and output denormals flush
+    /// in hardware, so only the `-0.0 -> +0.0` canonicalization via `fcmp oeq`
+    /// is needed instead of bitcast-based `ftz` and exponent masking.
+    pub(super) fn apply_omod_and_flush(&mut self, mut f: V, omod: u8) -> V {
+        if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
+            self.note_flushed(f);
+        }
+        if omod == 0 {
+            return f;
+        }
+        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod)];
+        let c = self.cur;
+        let fk = self.s.m.f32(factor.to_bits());
+        if self.daz(&[f]) {
+            let r = self.s.m.bin(c, Bin::Mul, f, fk);
+            let zero = self.s.m.f32(0);
+            let tiny = self.s.m.cmp(c, pred::OEQ, r, zero);
+            f = self.s.m.select(c, tiny, zero, r);
+        } else {
+            let r = self.ftz(f);
+            let r = self.s.m.bin(c, Bin::Mul, r, fk);
+            let x = self.as_int(r);
+            let (exp, zero) = (self.s.m.i32(EXP), self.s.m.i32(0));
+            let e = self.s.m.bin(c, Bin::And, x, exp);
+            let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
+            let x = self.s.m.select(c, tiny, zero, x);
+            f = self.as_float(x);
+        }
+        self.note_flushed(f);
+        f
+    }
+
+    /// Guarded float write fast path: selects directly in `f32` when the old
+    /// VGPR value is already tracked in `self.floats`, keeping the merged value
+    /// in `self.floats` and preserving float properties so chained predicated
+    /// float writes avoid `bitcast -> select(i32) -> bitcast` pairs.
+    pub(super) fn write_f_guarded(&mut self, inst: &Inst, reg: u8, f: V, guard: Option<V>) -> bool {
+        if self.x.mac.fast_math
+            && let Some(g) = guard
+            && Self::sdwa_dst(inst).is_none()
+            && let Some(new) = inst.write(Reg::V(reg))
+            && let Some(o) = inst.read(Reg::V(reg))
+            && let Some(&old_f) = self.floats.get(&o)
+        {
+            let sel_f = self.s.m.select(self.cur, g, f, old_f);
+            let sel_i = self.as_int(sel_f);
+            self.vals.insert(new, Val::I32(sel_i));
+            self.floats.insert(new, sel_f);
+            if self.is_flushed(f) && self.is_flushed(old_f) {
+                self.note_flushed(sel_f);
+            }
+            if self.is_finite(f) && self.is_finite(old_f) {
+                self.known.finite.insert(sel_f);
+            }
+            if self.is_bounded(f) && self.is_bounded(old_f) {
+                self.known.bounded.insert(sel_f);
+            }
+            if self.is_non_neg(f) && self.is_non_neg(old_f) {
+                self.known.non_neg.insert(sel_f);
+            }
+            return true;
+        }
+        false
     }
 }

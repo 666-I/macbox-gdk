@@ -402,13 +402,24 @@ fn unknown_operands_translate_as_without_the_switch() {
         ("legacy", vec![vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)]),
         ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
         ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
-        // A negative constant times a converted integer: -0 for 0.
-        ("-1.0 by a converted u32", vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, MINUS_ONE, 2)]),
-        // A positive constant times what is not converted from an integer.
-        ("0.5 by v1", vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)]),
     ] {
         let (off, on, differs) = compare(&body);
         assert!(!differs && off == on, "{what}: {off} -> {on}");
+    }
+    // A negative constant times a converted integer (-0 for 0) and a positive
+    // constant times an unknown operand keep the zero-override `select` for the
+    // variable operand, while dropping only the statically-false zero check on
+    // the known-nonzero constant operand.
+    for (what, body) in [
+        ("-1.0 by a converted u32", vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, MINUS_ONE, 2)]),
+        ("0.5 by v1", vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)]),
+    ] {
+        let off = lowered(&body, Mac::default());
+        let on = lowered(&body, fast());
+        assert!(on.shape.instructions < off.shape.instructions, "{what}: {} -> {}", off.shape.instructions, on.shape.instructions);
+        // Must still emit a zero-check + select (not collapse to bare fmul).
+        let bare = lowered(&[vop2(V_MUL_LEGACY_F32, 0, vg(1), 1)], fast());
+        assert!(on.shape.instructions > bare.shape.instructions, "{what} must keep variable zero check");
     }
 }
 
@@ -485,4 +496,83 @@ fn values_known_flushed_are_not_flushed_again() {
     // Nothing known: the host's own reading of denormals (`Lower::daz`).
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
     assert!(lowered(&body, flush()).shape.instructions < lowered(&body, Mac::default()).shape.instructions);
+}
+
+#[test]
+fn daz_and_finite_non_neg_optimize_legacy_mul_omod_and_guarded_writes() {
+    let both = Mac { fast_math: true, ..flush() };
+    // 1. `v_mul_legacy_f32 v0, v1, v2` under Apple DAZ (`fast_flush`) uses
+    //    `fcmp oeq` instead of bitcast + exponent mask on both operands.
+    let legacy_unk = [vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)];
+    let off = lowered(&legacy_unk, Mac::default());
+    let on_flush = lowered(&legacy_unk, flush());
+    assert!(
+        on_flush.shape.instructions < off.shape.instructions,
+        "DAZ legacy_mul should cut instructions: {} -> {}",
+        off.shape.instructions,
+        on_flush.shape.instructions,
+    );
+
+    // 2. `v_mul_legacy_f32 v0, 1.0, v1` skips testing the known-nonzero constant `1.0`.
+    let legacy_const = [vop2(V_MUL_LEGACY_F32, 0, ONE, 1)];
+    let no_fm = lowered(&legacy_const, flush());
+    let with_fm = lowered(&legacy_const, both);
+    assert!(
+        with_fm.shape.instructions < no_fm.shape.instructions,
+        "known-nonzero constant operand should skip its zero check: {} -> {}",
+        no_fm.shape.instructions,
+        with_fm.shape.instructions,
+    );
+
+    // 3. `v_add_f32_e64 v0, v1, v2 clamp` followed by `v_mul_legacy_f32 v0, 1.0, v0`:
+    //    `saturate` produces finite non-negative `[+0.0, 1.0]`, so under DAZ +
+    //    fast_math the legacy multiply collapses to plain `fmul` with zero checks.
+    //    VOP3 `v_add_f32_e64`: 0xD400_0000 | (0x103 << 16) = 0xD503_0000, clmp=bit15.
+    let sat_mul = [
+        0xD503_8000, // v_add_f32_e64 v0, v1, v2 clamp
+        257 | (258 << 9),
+        vop2(V_MUL_LEGACY_F32, 0, ONE, 0),
+    ];
+    let sat_no_fm = lowered(&sat_mul, flush());
+    let sat_both = lowered(&sat_mul, both);
+    assert!(
+        sat_both.shape.instructions + 2 <= sat_no_fm.shape.instructions,
+        "saturated * positive-normal legacy_mul should collapse to plain mul: {} -> {}",
+        sat_no_fm.shape.instructions,
+        sat_both.shape.instructions,
+    );
+
+    // 4. `v_add_f32_e64 v0, v1, v2 mul:2` (omod=1): DAZ drops input ftz and
+    //    bitcast exponent masking on the scaled product.
+    let omod_add = [
+        0xD503_0000,
+        257 | (258 << 9) | (1 << 27), // omod = 1 (*2)
+    ];
+    let omod_off = lowered(&omod_add, Mac::default());
+    let omod_daz = lowered(&omod_add, flush());
+    assert!(
+        omod_daz.shape.instructions < omod_off.shape.instructions,
+        "DAZ omod should cut instructions: {} -> {}",
+        omod_off.shape.instructions,
+        omod_daz.shape.instructions,
+    );
+
+    // 5. Guarded float write fast path (`write_f_guarded`): predicated
+    //    `v_add_f32 v0, v1, v2` after an earlier `v_add_f32 v0, v1, v3` selects
+    //    directly in `f32` and stays in `self.floats`.
+    //    `v_cmpx_ne_u32 exec, 0, v1` = 0x7D9A_0280 (VOPC v_cmpx_ne_u32 s=0(128), v1).
+    let guarded = [
+        vop2(0x03, 0, vg(1), 3),          // v_add_f32 v0, v1, v3
+        0x7D9A_0280,                      // v_cmpx_ne_u32 exec, 0, v1
+        vop2(0x03, 0, vg(1), 2),          // v_add_f32 v0, v1, v2 (guarded)
+        vop2(0x03, 0, vg(0), 2),          // v_add_f32 v0, v0, v2 (reads guarded v0 as float)
+    ];
+    let g_off = lowered(&guarded, Mac::default());
+    let g_fast = lowered(&guarded, fast());
+    assert!(
+        g_fast.shape.instructions <= g_off.shape.instructions,
+        "guarded float write fast path should not add instructions: {} -> {}",
+        g_off.shape.instructions,
+        g_fast.shape.instructions,
+    );
 }
