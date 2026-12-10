@@ -779,6 +779,11 @@ fn new_recording() -> Recording {
     }
 }
 
+/// Initializes a Metal recording with an initial pipeline state from `CreateCommandList`.
+pub(super) fn recording_with_pipeline(pipeline: This) -> Recording {
+    Recording { pipeline: pipeline as usize, ..new_recording() }
+}
+
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
 /// `memory::translate`, so skips `collecting_into` and timing overhead).
 #[inline]
@@ -4523,6 +4528,10 @@ impl Recording {
         self.end_pass();
         self.flush_compute_wave();
         self.fresh(&from);
+        if is_depth {
+            self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
+            self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+        }
         to.gpu_wrote();
         self.note_texback(dst);
         let s = &mut self.current.stream;
@@ -4781,21 +4790,29 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(true) => 2,
         };
         let clear_vals = if !float && int_kind.is_none() {
-            let norm = match view_format {
-                format::mtl::R8_UNORM | format::mtl::RG8_UNORM | format::mtl::RGBA8_UNORM
-                | format::mtl::RGBA8_UNORM_SRGB | format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB => Some((255.0f32, false)),
-                format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => Some((127.0f32, true)),
-                format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => Some((65535.0f32, false)),
-                format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => Some((32767.0f32, true)),
-                format::mtl::RGB10A2_UNORM => Some((1023.0f32, false)),
-                _ => None,
-            };
-            match norm {
-                Some((den, signed)) => vals.map(|u| {
-                    let f = if signed { ((u as i32) as f32 / den).clamp(-1.0, 1.0) } else { (u as f32 / den).clamp(0.0, 1.0) };
-                    f.to_bits()
-                }),
-                None => vals.map(|u| (u as f32).to_bits()),
+            if view_format == format::mtl::RGB10A2_UNORM {
+                [
+                    ((vals[0] & 0x3ff) as f32 / 1023.0).clamp(0.0, 1.0).to_bits(),
+                    ((vals[1] & 0x3ff) as f32 / 1023.0).clamp(0.0, 1.0).to_bits(),
+                    ((vals[2] & 0x3ff) as f32 / 1023.0).clamp(0.0, 1.0).to_bits(),
+                    ((vals[3] & 0x3) as f32 / 3.0).clamp(0.0, 1.0).to_bits(),
+                ]
+            } else {
+                let norm = match view_format {
+                    format::mtl::R8_UNORM | format::mtl::RG8_UNORM | format::mtl::RGBA8_UNORM
+                    | format::mtl::RGBA8_UNORM_SRGB | format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB => Some((255.0f32, false)),
+                    format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => Some((127.0f32, true)),
+                    format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => Some((65535.0f32, false)),
+                    format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => Some((32767.0f32, true)),
+                    _ => None,
+                };
+                match norm {
+                    Some((den, signed)) => vals.map(|u| {
+                        let f = if signed { ((u as i32) as f32 / den).clamp(-1.0, 1.0) } else { (u as f32 / den).clamp(0.0, 1.0) };
+                        f.to_bits()
+                    }),
+                    None => vals.map(|u| (u as f32).to_bits()),
+                }
             }
         } else {
             vals
@@ -4860,7 +4877,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, fla
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);

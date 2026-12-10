@@ -6260,7 +6260,7 @@ static NTSTATUS submit(void *p)
                             tlab_used += (o[12] + 15) & ~15ull;
                             if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
                             else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
-                        } else {
+                        } else if (o[12]) {
                             fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[11], (NSUInteger)o[12], 2);
                             cur_ctlab = 0;
                         }
@@ -6387,7 +6387,7 @@ static NTSTATUS submit(void *p)
                         tlab_used += (o[12] + 15) & ~15ull;
                         if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
                         else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
-                    } else {
+                    } else if (o[12]) {
                         fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[11], (NSUInteger)o[12], 2);
                         cur_ctlab = 0;
                     }
@@ -6418,9 +6418,10 @@ static NTSTATUS submit(void *p)
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
                     struct draw_info info = {
-                        .index_type = (uint16_t)(o[0] == 5 ? o[11] : 0), .topology = 3,
+                        .index_type = (uint16_t)(o[0] == 5 ? o[11] : 0), .topology = 3, .threads_per_patch = 3,
                         .primitives_per_mesh_group = (uint16_t)prims, .object_group_vertices = (uint16_t)vertices,
                         .mesh_group_primitives = (uint16_t)prims, .geometry_instances = (uint16_t)(o[10] ? o[10] : 1),
+                        .patches_per_object_group = (uint16_t)(vertices / 3), .control_points = 3,
                         .index_buffer = o[0] == 5 ? o[12] : 0,
                     };
                     [render setObjectBytes:&info length:sizeof(info) atIndex:5];
@@ -6428,6 +6429,7 @@ static NTSTATUS submit(void *p)
                     for (u64 r = 0; r < records; r++) {
                         u64 rec = off + 32 * r;
                         [render setObjectBuffer:scratch offset:rec atIndex:4];
+                        [render setMeshBuffer:scratch offset:rec atIndex:4];
                         [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec + 20
                                            threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                                              threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
@@ -6489,7 +6491,7 @@ static NTSTATUS submit(void *p)
                     tlab_used += (o[4] + 15) & ~15ull;
                     if (!cur_ctlab) { fn_c_buf(compute, sel_c_buf, tlab, (NSUInteger)toff, 2); cur_ctlab = 1; }
                     else fn_c_boff(compute, sel_c_boff, (NSUInteger)toff, 2);
-                } else {
+                } else if (o[4]) {
                     fn_c_bytes(compute, sel_c_bytes, (const void *)(uintptr_t)o[3], (NSUInteger)o[4], 2);
                     cur_ctlab = 0;
                 }
@@ -7102,7 +7104,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[0]) { fn_r_vbuf(render, sel_r_vbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[0] = 1; }
                         else fn_r_vboff(render, sel_r_vboff, toff, 2);
-                    } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
+                    } else if (o[2]) { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
                     break;
                 case 1:
                     if (o[3] && cur_rh[1][0] != o[3]) { fn_r_fbuf(render, sel_r_fbuf, OBJ(o[3]), 0, 0); cur_rh[1][0] = o[3]; }
@@ -7110,7 +7112,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[1]) { fn_r_fbuf(render, sel_r_fbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[1] = 1; }
                         else fn_r_fboff(render, sel_r_fboff, toff, 2);
-                    } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
+                    } else if (o[2]) { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
                     break;
                 case 2:
                     if (o[3] && cur_rh[2][0] != o[3]) { fn_r_mbuf(render, sel_r_mbuf, OBJ(o[3]), 0, 0); cur_rh[2][0] = o[3]; }
@@ -7118,7 +7120,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[2]) { fn_r_mbuf(render, sel_r_mbuf, tlab, (NSUInteger)toff, 2); cur_rtlab[2] = 1; }
                         else fn_r_mboff(render, sel_r_mboff, toff, 2);
-                    } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
+                    } else if (o[2]) { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
                     break;
                 case 3:
                     if (o[3] && cur_rh[3][0] != o[3]) { fn_r_obuf(render, sel_r_obuf, OBJ(o[3]), 0, 0); cur_rh[3][0] = o[3]; }
@@ -7126,7 +7128,7 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[3]) { fn_r_obuf(render, sel_r_obuf, tlab, (NSUInteger)toff, 2); cur_rtlab[3] = 1; }
                         else fn_r_oboff(render, sel_r_oboff, toff, 2);
-                    } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
+                    } else if (o[2]) { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
                     break;
                 default:
                     ok = 0;
@@ -7203,12 +7205,14 @@ static NTSTATUS submit(void *p)
                 // instances, first index, base vertex, base instance} indexed.
                 uint32_t args[5] = {count, instances, (uint32_t)o[4], (uint32_t)(o[0] ? o[5] : o[6]), (uint32_t)(o[0] ? o[6] : 0)};
                 struct draw_info info = {
-                    .index_type = (uint16_t)o[0], .topology = 3,
+                    .index_type = (uint16_t)o[0], .topology = 3, .threads_per_patch = 3,
                     .primitives_per_mesh_group = (uint16_t)prims, .object_group_vertices = (uint16_t)vertices,
                     .mesh_group_primitives = (uint16_t)prims, .geometry_instances = (uint16_t)(o[9] ? o[9] : 1),
+                    .patches_per_object_group = (uint16_t)(vertices / 3), .control_points = 3,
                     .index_buffer = o[1],
                 };
                 [render setObjectBytes:args length:sizeof(args) atIndex:4];
+                [render setMeshBytes:args length:sizeof(args) atIndex:4];
                 [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
                 render_dirty = 1;
@@ -8672,6 +8676,13 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
+static int format_supports_shader_atomic(MTLPixelFormat fmt)
+{
+    if (fmt == MTLPixelFormatR32Uint || fmt == MTLPixelFormatR32Sint) return 1;
+    if (gpu_family >= 1009 && (fmt == MTLPixelFormatRG32Uint || fmt == MTLPixelFormatRG32Sint)) return 1;
+    return 0;
+}
+
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -8685,14 +8696,18 @@ static NTSTATUS make_texture(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
-        if (@available(macOS 14.0, *)) {
-            if ((d.usage & MTLTextureUsageShaderWrite)
-                && (d.pixelFormat == MTLPixelFormatR32Uint || d.pixelFormat == MTLPixelFormatR32Sint)
-                && d.textureType != MTLTextureTypeTextureBuffer) {
-                d.usage |= MTLTextureUsageShaderAtomic;
+        MTLTextureUsage u = (MTLTextureUsage)a->usage;
+        const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+        if (u & kAtomic) {
+            int ok_atomic = 0;
+            if (@available(macOS 14.0, *)) {
+                ok_atomic = d.sampleCount == 1
+                    && d.textureType != MTLTextureTypeTextureBuffer
+                    && format_supports_shader_atomic(d.pixelFormat);
             }
+            if (!ok_atomic) u &= ~kAtomic;
         }
+        d.usage = u;
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -8703,6 +8718,16 @@ static NTSTATUS make_texture(void *p)
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
+        if (!t && (d.usage & kAtomic)) {
+            static _Atomic uint32_t atomic_fb_warn = 0;
+            if (atomic_fetch_add(&atomic_fb_warn, 1) < 8) {
+                fprintf(stderr, "macbox_metal: make_texture rejected ShaderAtomic fmt=%lu type=%lu %lux%lu; retrying without\n",
+                        (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
+                        (unsigned long)d.width, (unsigned long)d.height);
+            }
+            d.usage &= ~kAtomic;
+            t = [device newTextureWithDescriptor:d];
+        }
         if (!t) return 0;
         if (!pooled) {
             make_resident(t);
@@ -8808,6 +8833,7 @@ static NTSTATUS make_buffer_view(void *p)
     @autoreleasepool {
         id<MTLBuffer> b = OBJ(a->buffer);
         MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
         switch (a->format) {
         // Non-writable Metal pixel formats (A8, sRGB, packed 16-bit, RGB9E5):
         // requesting ShaderWrite makes newTextureWithDescriptor return nil.
@@ -8815,6 +8841,11 @@ static NTSTATUS make_buffer_view(void *p)
             usage = MTLTextureUsageShaderRead;
             break;
         default:
+            if (@available(macOS 14.0, *)) {
+                if (format_supports_shader_atomic((MTLPixelFormat)a->format)) {
+                    usage |= kAtomic;
+                }
+            }
             break;
         }
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->format
@@ -8822,6 +8853,16 @@ static NTSTATUS make_buffer_view(void *p)
                                                                                resourceOptions:b.resourceOptions
                                                                                          usage:usage];
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        if (!t && (usage & kAtomic)) {
+            static _Atomic uint32_t bv_atomic_fb = 0;
+            if (atomic_fetch_add(&bv_atomic_fb, 1) < 8) {
+                fprintf(stderr, "macbox_metal: make_buffer_view rejected ShaderAtomic fmt=%llu width=%llu; retrying without\n",
+                        a->format, a->width);
+            }
+            usage &= ~kAtomic;
+            d.usage = usage;
+            t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        }
         if (!t && (usage & MTLTextureUsageShaderWrite)) {
             d.usage = MTLTextureUsageShaderRead;
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];

@@ -577,7 +577,9 @@ fn new_list(
         #[cfg(windows)]
         ab: false.into(),
         #[cfg(windows)]
-        metal: std::sync::Mutex::new(None),
+        metal: std::sync::Mutex::new(
+            (!pipeline.is_null() && metal_lists()).then(|| metal::recording_with_pipeline(pipeline)),
+        ),
     });
     #[cfg(windows)]
     take_side(&list);

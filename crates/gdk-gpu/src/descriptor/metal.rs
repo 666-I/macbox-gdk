@@ -2637,6 +2637,10 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             let kind = match dimension {
                 2 => 2,
                 3 => 3,
+                // Single-slice D16 depth-twin UAVs bound with D3D12_UAV_DIMENSION_TEXTURE2D
+                // can be written via RWTexture2DArray (`write_texture_2d_array`), which
+                // Apple GPUs silently drop when bound to `MTLTextureType2D`.
+                4 if plane == 0 && matches!(t.console_format, 53 | 55) => 3,
                 4 => 2,
                 5 => 3,
                 _ => pt.kind,
