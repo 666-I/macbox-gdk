@@ -3250,3 +3250,27 @@ fn direct_msl_matches_dxil_converter_bit_for_bit() {
         m.release(h);
     }
 }
+
+#[test]
+fn submit_decode_failure_reports_tag_and_keeps_bridge_healthy() {
+    let Some(m) = bridge("submit_decode_failure_reports_tag_and_keeps_bridge_healthy") else { return };
+    let bad = [
+        2u64 | (2u64 << 16),
+        1u64,
+        0xffu64 | (1u64 << 16),
+    ];
+    let fail = m.submit_words_opts_detailed(&bad, 0).expect_err("unknown opcode should fail decode");
+    assert_eq!(fail.bad, 2, "expected decode failure at word 2, got {fail:?}");
+    assert_eq!(fail.status, 0, "expected NTSTATUS 0 from bridge decode error, got {fail:?}");
+    assert_eq!(fail.tag >> 32, 0xDEAD_0001, "expected bridge decode-fail tag, got {fail:#x?}");
+    assert_eq!(fail.tag & 0xffff, 0xff, "expected failing opcode 0xff in tag, got {fail:#x?}");
+
+    // Verify submit_lock and bridge state remain healthy immediately after a failed decode.
+    let mut ok = Stream::default();
+    ok.barrier();
+    let serial = m.submit_opts_detailed(&mut ok, 0).expect("valid submit after decode failure");
+    assert!(
+        m.wait(serial, Duration::from_secs(2)) >= serial,
+        "valid submit after decode failure did not complete"
+    );
+}

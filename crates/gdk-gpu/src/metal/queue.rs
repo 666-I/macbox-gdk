@@ -741,6 +741,70 @@ pub(crate) fn holds(queue: usize) -> bool {
     state().held.holds_work(queue)
 }
 
+fn log_submit_failure(words: &[u64], is_compute: bool, uploads: bool, fail: super::SubmitFail) {
+    if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let bad = fail.bad as usize;
+    let hdr = words.get(bad).copied().unwrap_or(0);
+    let o0 = words.get(bad + 1).copied().unwrap_or(0);
+    let o1 = words.get(bad + 2).copied().unwrap_or(0);
+    let o2 = words.get(bad + 3).copied().unwrap_or(0);
+    let mut entries: Vec<(usize, u64, u64, u64)> = Vec::new();
+    let mut at = 0usize;
+    while at < words.len() {
+        let h = words[at];
+        let k = h & 0xffff;
+        let l = ((h >> 16) & 0xffff) as usize;
+        if l == 0 || at + l > words.len() {
+            break;
+        }
+        let arg0 = if l > 1 { words[at + 1] } else { 0 };
+        entries.push((at, k, l as u64, arg0));
+        at += l;
+    }
+    let fmt_slice = |slice: &[(usize, u64, u64, u64)]| -> String {
+        let mut s = String::new();
+        for (i, &(pos, k, l, a0)) in slice.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            use std::fmt::Write;
+            let _ = write!(s, "{pos}:{k}/{l}({a0:#x})");
+        }
+        s
+    };
+    let head = fmt_slice(&entries[..entries.len().min(12)]);
+    let around = if bad > 0 || at < words.len() {
+        let target = if bad > 0 { bad } else { at };
+        let idx = entries.partition_point(|&(pos, _, _, _)| pos < target);
+        let lo = idx.saturating_sub(3);
+        let hi = (idx + 5).min(entries.len());
+        fmt_slice(&entries[lo..hi])
+    } else {
+        String::new()
+    };
+    tracing::error!(
+        uploads,
+        is_compute,
+        status = format_args!("{:#x}", fail.status as u32),
+        tag = format_args!("{:#x}", fail.tag),
+        word = fail.bad,
+        total_words = words.len(),
+        hdr = format_args!("{hdr:#x}"),
+        kind = hdr & 0xffff,
+        len = (hdr >> 16) & 0xffff,
+        o0 = format_args!("{o0:#x}"),
+        o1 = format_args!("{o1:#x}"),
+        o2 = format_args!("{o2:#x}"),
+        cmds = entries.len(),
+        walk_end = at,
+        head = %head,
+        around = %around,
+        "metal: a recorded stream did not decode"
+    );
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -837,7 +901,7 @@ fn workers() {
                             continue;
                         }
                         let trace = super::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
-                        let res = m.submit_words_opts(&words, u64::from(is_compute));
+                        let res = m.submit_words_opts_detailed(&words, u64::from(is_compute));
                         if let Some((counts, started)) = trace {
                             counts.submit(started.elapsed());
                         }
@@ -849,10 +913,8 @@ fn workers() {
                                 }
                                 Some(serial)
                             }
-                            Err(bad) => {
-                                if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    tracing::error!(word = bad, "metal: a recorded stream did not decode");
-                                }
+                            Err(fail) => {
+                                log_submit_failure(&words, is_compute, false, fail);
                                 None
                             }
                         };
@@ -874,7 +936,7 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
-                        let res = m.submit_opts(&mut stream, 2);
+                        let res = m.submit_opts_detailed(&mut stream, 2);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -884,7 +946,10 @@ fn workers() {
                                     OWING.notify_one();
                                     serial
                                 }
-                                Err(_) => c.last,
+                                Err(fail) => {
+                                    log_submit_failure(stream.sealed(), false, true, fail);
+                                    c.last
+                                }
                             }
                         };
                         record_committed_token(seq, s);

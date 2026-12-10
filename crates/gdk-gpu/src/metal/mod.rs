@@ -218,6 +218,14 @@ pub(crate) fn unix_watch_protect(from: usize, to: usize, ro: bool) -> Option<boo
     Some(a.ok != 0)
 }
 
+/// Diagnostic details returned when [`Metal::submit_words_opts_detailed`] fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubmitFail {
+    pub(crate) bad: u64,
+    pub(crate) status: i32,
+    pub(crate) tag: u64,
+}
+
 /// A compute pipeline: its handle and thread-group size.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ComputePipeline {
@@ -512,9 +520,15 @@ impl Metal {
         self.submit_opts(stream, 0)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn submit_opts(&self, stream: &mut Stream, flags: u64) -> Result<u64, u64> {
         let words = stream.sealed();
         self.submit_words_opts(words, flags)
+    }
+
+    pub(crate) fn submit_opts_detailed(&self, stream: &mut Stream, flags: u64) -> Result<u64, SubmitFail> {
+        let words = stream.sealed();
+        self.submit_words_opts_detailed(words, flags)
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
@@ -526,7 +540,15 @@ impl Metal {
 
     /// [`Metal::submit_words`] with queue/ordering flags (`flags & 1`: async
     /// compute queue; `flags & 2`: texture upload stream on direct queue).
+    #[allow(dead_code)]
     pub(crate) fn submit_words_opts(&self, words: &[u64], flags: u64) -> Result<u64, u64> {
+        self.submit_words_opts_detailed(words, flags).map_err(|f| f.bad)
+    }
+
+    /// Detailed variant of [`Metal::submit_words_opts`] that also returns the
+    /// Unix-call `NTSTATUS` and bridge diagnostic tag (`SubmitArgs::serial`)
+    /// when a submission fails.
+    pub(crate) fn submit_words_opts_detailed(&self, words: &[u64], flags: u64) -> Result<u64, SubmitFail> {
         let mut a = SubmitArgs {
             stream: words.as_ptr() as u64,
             words: words.len() as u64,
@@ -535,8 +557,12 @@ impl Metal {
         };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        let status = unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if status != 0 || a.ok == 0 {
+            Err(SubmitFail { bad: a.bad, status, tag: a.serial })
+        } else {
+            Ok(a.serial)
+        }
     }
 
     /// The last serial the GPU finished (one atomic load).
