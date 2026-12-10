@@ -920,10 +920,20 @@ impl Module {
                             && (b == h
                                 || match self.insts[i as usize].op {
                                     Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..) | Op::Load(..) => false,
-                                    // `effects[f] == Effect::Pure` covers `Attr::ReadNone` intrinsics
-                                    // (handle creation, math, threadId) plus `cbufferLoadLegacy` and
-                                    // `getDimensions` — none of which can trap or read guarded tables.
-                                    Op::Call(f, _) => effects[f as usize] == Effect::Pure,
+                                    // Speculatively hoisting resource-indexing / memory-reading
+                                    // `Effect::Pure` calls (`cbufferLoadLegacy`, `getDimensions`,
+                                    // `createHandle*`, `annotateHandle`, `loadInput`) out of
+                                    // conditional loop blocks (`b != h`) can evaluate them on
+                                    // out-of-bounds indices or null handles (issue #73). Only
+                                    // pure `Attr::ReadNone` ALU/ID intrinsics are speculatable.
+                                    Op::Call(f, _) => {
+                                        let func = &self.funcs[f as usize];
+                                        let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                                        func.attr == Some(Attr::ReadNone)
+                                            && !name.starts_with("createHandle")
+                                            && !name.starts_with("annotateHandle")
+                                            && !name.starts_with("loadInput")
+                                    }
                                     _ => true,
                                 });
                         if safe_to_hoist {

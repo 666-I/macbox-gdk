@@ -458,8 +458,8 @@ struct ComputeWave {
     /// Deferred explicit compute barrier scope (`1=buf, 2=tex, 3=both`).
     pending_barrier_scope: u8,
     pending_barrier_flags: u64,
-    /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, len)>)`).
-    pending_barrier_res: Vec<(Handle, Option<(u64, u64)>)>,
+    /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, gpu, len)>)`).
+    pending_barrier_res: Vec<(Handle, Option<(u64, u64, u64)>)>,
     /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
     pending_barrier_global: bool,
     /// Explicit barrier domains already crossed inside this wave (carried
@@ -511,7 +511,7 @@ impl ComputeWave {
         self.deferred_barrier_seen = 0;
     }
 
-    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64)>)]) {
+    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64, u64)>)]) {
         if self.pending_barrier_global {
             return;
         }
@@ -521,7 +521,7 @@ impl ComputeWave {
             return;
         }
         for &item in res {
-            if !self.pending_barrier_res.iter().any(|&(h, _)| h == item.0) {
+            if !self.pending_barrier_res.iter().any(|&x| x == item) {
                 if self.pending_barrier_res.len() >= 8 {
                     self.pending_barrier_global = true;
                     self.pending_barrier_res.clear();
@@ -1197,7 +1197,7 @@ impl Recording {
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
-    fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+    fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64, u64)>)]) {
         if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
             self.pass_saw_ind_barrier = true;
         }
@@ -1208,7 +1208,7 @@ impl Recording {
             }
             self.current.stream.barrier_resources(flags, &handles[..res.len()]);
             for (i, &(_, fix)) in res.iter().enumerate() {
-                if let Some((va, len)) = fix {
+                if let Some((va, _, len)) = fix {
                     self.current.stream.fix_handle(i, va, len);
                 }
             }
@@ -1446,10 +1446,10 @@ impl Recording {
                 && self.wave.pending_barrier_res.iter().all(|&(_, r)| r.is_some())
             {
                 let touches = self.wave.pending_barrier_res.iter().any(|&(_, range)| {
-                    let (va, len) = range.unwrap();
-                    let end = va.saturating_add(len);
-                    self.wave.scratch.buf_reads.iter().any(|&(s, e)| va < e && s < end)
-                        || self.wave.scratch.buf_writes.iter().any(|&(s, e)| va < e && s < end)
+                    let (_, gpu, len) = range.unwrap();
+                    let end = gpu.saturating_add(len);
+                    self.wave.scratch.buf_reads.iter().any(|&(s, e)| gpu < e && s < end)
+                        || self.wave.scratch.buf_writes.iter().any(|&(s, e)| gpu < e && s < end)
                 });
                 if !touches {
                     emit_scope = 0;
@@ -1489,11 +1489,16 @@ impl Recording {
                 // Even for NULL-resource UAV barriers, if every write in `emit_scope`
                 // has a concrete tracked Metal handle (<= 8 total), synchronize only
                 // those exact resources instead of draining the entire GPU.
-                let mut wave_res: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+                let mut wave_res: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
                 let mut exact = true;
                 if emit_scope & 1 != 0 {
                     if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
-                        wave_res.extend_from_slice(&self.wave.buf_write_handles);
+                        wave_res.extend(
+                            self.wave
+                                .buf_write_handles
+                                .iter()
+                                .map(|&(h, fix)| (h, fix.map(|(va, len)| (va, 0, len)))),
+                        );
                     } else {
                         exact = false;
                     }
@@ -3221,10 +3226,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             } else if !global_barrier && !needs_render_vertex_barrier {
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
-            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
-                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
+                let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
                         return false;
                     }
@@ -3270,7 +3275,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
-                            if !push_handle(pl.handle, Some((va, len))) {
+                            if !push_handle(pl.handle, Some((va, pl.gpu, len))) {
                                 ok = false;
                                 break;
                             }
@@ -3578,10 +3583,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             } else if !global_barrier && !needs_render_vertex_barrier {
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
-            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
-                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
+                let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
                         return false;
                     }
@@ -3627,7 +3632,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
-                            if !push_handle(pl.handle, Some((va, len))) {
+                            if !push_handle(pl.handle, Some((va, pl.gpu, len))) {
                                 ok = false;
                                 break;
                             }

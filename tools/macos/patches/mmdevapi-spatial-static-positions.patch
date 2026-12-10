@@ -1,0 +1,48 @@
+mmdevapi: implement ISpatialAudioClient::GetStaticObjectPosition.
+
+Return standard right-handed Cartesian speaker positions (1 unit = 1 meter,
++X right, +Y up, -Z front) for single static AudioObjectType flags instead of
+E_NOTIMPL, which causes titles querying static speaker positions to tear down
+and recreate spatial audio streams repeatedly.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -586,8 +586,32 @@ static HRESULT WINAPI SAC_GetStaticObjectPosition(ISpatialAudioClient *iface,
+         AudioObjectType type, float *x, float *y, float *z)
+ {
+     SpatialAudioImpl *This = impl_from_ISpatialAudioClient(iface);
+-    FIXME("(%p)->(0x%x, %p, %p, %p)\n", This, type, x, y, z);
+-    return E_NOTIMPL;
++    TRACE("(%p)->(0x%x, %p, %p, %p)\n", This, type, x, y, z);
++
++    if (!x || !y || !z)
++        return E_POINTER;
++
++    switch (type) {
++    case AudioObjectType_FrontLeft:        *x = -0.50000000f; *y =  0.00000000f; *z = -0.86602540f; return S_OK;
++    case AudioObjectType_FrontRight:       *x =  0.50000000f; *y =  0.00000000f; *z = -0.86602540f; return S_OK;
++    case AudioObjectType_FrontCenter:      *x =  0.00000000f; *y =  0.00000000f; *z = -1.00000000f; return S_OK;
++    case AudioObjectType_LowFrequency:     *x =  0.00000000f; *y =  0.00000000f; *z =  0.00000000f; return S_OK;
++    case AudioObjectType_SideLeft:         *x = -1.00000000f; *y =  0.00000000f; *z =  0.00000000f; return S_OK;
++    case AudioObjectType_SideRight:        *x =  1.00000000f; *y =  0.00000000f; *z =  0.00000000f; return S_OK;
++    case AudioObjectType_BackLeft:         *x = -0.70710678f; *y =  0.00000000f; *z =  0.70710678f; return S_OK;
++    case AudioObjectType_BackRight:        *x =  0.70710678f; *y =  0.00000000f; *z =  0.70710678f; return S_OK;
++    case AudioObjectType_TopFrontLeft:     *x = -0.57735027f; *y =  0.57735027f; *z = -0.57735027f; return S_OK;
++    case AudioObjectType_TopFrontRight:    *x =  0.57735027f; *y =  0.57735027f; *z = -0.57735027f; return S_OK;
++    case AudioObjectType_TopBackLeft:      *x = -0.57735027f; *y =  0.57735027f; *z =  0.57735027f; return S_OK;
++    case AudioObjectType_TopBackRight:     *x =  0.57735027f; *y =  0.57735027f; *z =  0.57735027f; return S_OK;
++    case AudioObjectType_BottomFrontLeft:  *x = -0.57735027f; *y = -0.57735027f; *z = -0.57735027f; return S_OK;
++    case AudioObjectType_BottomFrontRight: *x =  0.57735027f; *y = -0.57735027f; *z = -0.57735027f; return S_OK;
++    case AudioObjectType_BottomBackLeft:   *x = -0.57735027f; *y = -0.57735027f; *z =  0.57735027f; return S_OK;
++    case AudioObjectType_BottomBackRight:  *x =  0.57735027f; *y = -0.57735027f; *z =  0.57735027f; return S_OK;
++    case AudioObjectType_BackCenter:       *x =  0.00000000f; *y =  0.00000000f; *z =  1.00000000f; return S_OK;
++    default:
++        return E_INVALIDARG;
++    }
+ }
+ 
+ static HRESULT WINAPI SAC_GetNativeStaticObjectTypeMask(ISpatialAudioClient *iface,
