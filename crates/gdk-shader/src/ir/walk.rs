@@ -43,8 +43,9 @@
 //!
 //! The idea is hyphennn's (upstream/upstream port 578d459, `without_early_outs`
 //! and `without_skips`) with upstream 4fd34fdd's far early-out; the code
-//! here is new: chosen skips only, the stricter rule for a region (no
-//! scalar followed through copies, no join left unread), and the EXEC
+//! here is new: chosen skips only, scalar join checks that follow copies and
+//! SGPR spill-reloads (`s_mov_b32`/`s_mov_b64` and `v_writelane_b32`/
+//! `v_readlane_b32`) while rejecting real scalar mutations, and the EXEC
 //! values a caller needs for the check.
 
 use super::*;
@@ -118,10 +119,237 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
         })
 }
 
+/// Follows scalar copies (`s_mov_b32`/`s_mov_b64`), SGPR spill-reloads
+/// (`v_writelane_b32` + `v_readlane_b32` of a constant lane), and scalar phis
+/// whose incoming values all resolve to one origin, returning a map `v -> origin`.
+///
+/// Uses a monotone flat lattice (`Top -> Origin(v) -> Bottom`) so termination
+/// is guaranteed on any CFG (including loops and dead phi cycles) and two
+/// scalar values with the same origin are guaranteed to hold the same bits
+/// whenever both are evaluated.
+fn canonical_scalars(p: &Program) -> Vec<Value> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Lat {
+        Top,
+        Origin(Value),
+        Bottom,
+    }
+    fn meet(a: Lat, b: Lat) -> Lat {
+        match (a, b) {
+            (Lat::Top, x) | (x, Lat::Top) => x,
+            (Lat::Origin(x), Lat::Origin(y)) if x == y => Lat::Origin(x),
+            _ => Lat::Bottom,
+        }
+    }
+
+    let mut max_id = 0u32;
+    for &(_, v) in &p.inputs {
+        if v != NONE {
+            max_id = max_id.max(v.0);
+        }
+    }
+    for blk in &p.blocks {
+        for phi in &blk.phis {
+            if phi.value != NONE {
+                max_id = max_id.max(phi.value.0);
+            }
+        }
+        for inst in &blk.insts {
+            for &(_, w) in &inst.writes {
+                if w != NONE {
+                    max_id = max_id.max(w.0);
+                }
+            }
+        }
+    }
+    let count = max_id as usize + 1;
+    let mut defs: Vec<Option<(usize, usize)>> = vec![None; count];
+    let mut phis: Vec<Option<(usize, usize)>> = vec![None; count];
+    for (bi, blk) in p.blocks.iter().enumerate() {
+        for (pi, phi) in blk.phis.iter().enumerate() {
+            if let Some(slot) = phis.get_mut(phi.value.0 as usize) {
+                *slot = Some((bi, pi));
+            }
+        }
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                if let Some(slot) = defs.get_mut(w.0 as usize) {
+                    *slot = Some((bi, ii));
+                }
+            }
+        }
+    }
+
+    fn spilled(
+        p: &Program,
+        defs: &[Option<(usize, usize)>],
+        phis: &[Option<(usize, usize)>],
+        v: Value,
+        lane: u32,
+        seen: &mut Vec<Value>,
+    ) -> Result<Option<Value>, ()> {
+        if let Some((b, i)) = phis.get(v.0 as usize).copied().flatten() {
+            if seen.contains(&v) {
+                return Ok(None);
+            }
+            seen.push(v);
+            let mut found = None;
+            for &a in &p.blocks[b].phis[i].args {
+                if let Some(s) = spilled(p, defs, phis, a, lane, seen)? {
+                    if found.is_some_and(|f| f != s) {
+                        return Err(());
+                    }
+                    found = Some(s);
+                }
+            }
+            return Ok(found);
+        }
+        let (b, i) = defs.get(v.0 as usize).copied().flatten().ok_or(())?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(w) = &inst.fields else {
+            return Err(());
+        };
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+            return Err(());
+        };
+        if inst.name() != "v_writelane_b32" {
+            return Err(());
+        }
+        if crate::resource::lane_of(*at).ok_or(())? != lane {
+            return spilled(p, defs, phis, inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
+        }
+        match *value {
+            Operand::Scalar { code, .. } if code != crate::gfx10::NULL => {
+                inst.read(Reg::S(code)).map(Some).ok_or(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    let mut direct: Vec<(Value, Value)> = Vec::new();
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            match inst.name() {
+                "s_mov_b32" => {
+                    if let Fields::Sop {
+                        dst: Some(Operand::Scalar { code: dc, dwords: 1 }),
+                        src,
+                        ..
+                    } = &inst.fields
+                        && let [Operand::Scalar { code: sc, dwords: 1 }] = src[..]
+                        && *dc != crate::gfx10::NULL
+                        && sc != crate::gfx10::NULL
+                        && let Some(r) = inst.read(Reg::S(sc))
+                        && let Some(w) = inst.write(Reg::S(*dc))
+                    {
+                        direct.push((w, r));
+                    }
+                }
+                "s_mov_b64" => {
+                    if let Fields::Sop {
+                        dst: Some(Operand::Scalar { code: dc, dwords: 2 }),
+                        src,
+                        ..
+                    } = &inst.fields
+                        && let [Operand::Scalar { code: sc, dwords: 2 }] = src[..]
+                        && *dc != crate::gfx10::NULL
+                        && sc != crate::gfx10::NULL
+                        && let (Some(r0), Some(r1)) = (
+                            inst.read(Reg::S(sc)),
+                            inst.read(Reg::S(sc + 1)),
+                        )
+                        && let (Some(w0), Some(w1)) = (
+                            inst.write(Reg::S(*dc)),
+                            inst.write(Reg::S(*dc + 1)),
+                        )
+                    {
+                        direct.push((w0, r0));
+                        direct.push((w1, r1));
+                    }
+                }
+                "v_readlane_b32" => {
+                    if let Fields::Valu(v) = &inst.fields
+                        && let [Operand::Vector { reg, .. }, lane] = v.src[..]
+                        && let Some(lane) = crate::resource::lane_of(lane)
+                        && let Some(sp) = inst.read(Reg::V(reg))
+                        && let Ok(Some(s)) = spilled(p, &defs, &phis, sp, lane, &mut Vec::new())
+                        && let Some(&(_, w)) = inst.writes.first()
+                    {
+                        direct.push((w, s));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let scalar_phis: Vec<&Phi> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .filter(|phi| !matches!(phi.reg, Reg::V(_)))
+        .collect();
+    // Non-copy, non-phi values are their own fixed origins; copies and scalar
+    // phis start at Top and descend monotonically toward Origin(v) or Bottom.
+    let mut lat: Vec<Lat> = (0..count as u32).map(|i| Lat::Origin(Value(i))).collect();
+    for &(w, _) in &direct {
+        if let Some(slot) = lat.get_mut(w.0 as usize) {
+            *slot = Lat::Top;
+        }
+    }
+    for phi in &scalar_phis {
+        if let Some(slot) = lat.get_mut(phi.value.0 as usize) {
+            *slot = Lat::Top;
+        }
+    }
+    let lat_of = |lat: &[Lat], v: Value| -> Lat {
+        lat.get(v.0 as usize).copied().unwrap_or(Lat::Bottom)
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(w, src) in &direct {
+            let next = meet(lat_of(&lat, w), lat_of(&lat, src));
+            if let Some(slot) = lat.get_mut(w.0 as usize)
+                && *slot != next
+            {
+                *slot = next;
+                changed = true;
+            }
+        }
+        for phi in &scalar_phis {
+            let mut next = lat_of(&lat, phi.value);
+            for &a in &phi.args {
+                next = meet(next, lat_of(&lat, a));
+                if next == Lat::Bottom {
+                    break;
+                }
+            }
+            if let Some(slot) = lat.get_mut(phi.value.0 as usize)
+                && *slot != next
+            {
+                *slot = next;
+                changed = true;
+            }
+        }
+    }
+    lat.into_iter()
+        .enumerate()
+        .map(|(i, l)| match l {
+            Lat::Origin(v) => v,
+            Lat::Top | Lat::Bottom => Value(i as u32),
+        })
+        .collect()
+}
+
 /// The skip block `b` ends in, if it is one that can be left out (the
 /// module notes): where the code goes on, the region, and the region's join
 /// (none for an early-out).
-fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
+fn skip(
+    p: &Program,
+    b: usize,
+    canon: &mut Option<Vec<Value>>,
+) -> Option<(usize, Vec<bool>, Option<usize>)> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
         return None;
     };
@@ -161,7 +389,8 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
     if (0..inside.len()).any(|x| inside[x] && side(x)) {
         return None;
     }
-    // The join merges no scalar the region changed.
+    // The join merges no scalar the region changed (allowing register copies
+    // and SGPR spill-reloads that restore the exact value from before `b`).
     let join = &p.blocks[j];
     for phi in &join.phis {
         let scalar = match phi.reg {
@@ -175,7 +404,12 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
         let args = || join.preds.iter().zip(&phi.args);
         let before: Vec<Value> = args().filter(|a| *a.0 == b).map(|a| *a.1).collect();
         if args().any(|(q, a)| inside[*q] && !before.contains(a)) {
-            return None;
+            let c = canon.get_or_insert_with(|| canonical_scalars(p));
+            let lookup = |v: Value| c.get(v.0 as usize).copied().unwrap_or(v);
+            let before_c: Vec<Value> = before.iter().map(|&v| lookup(v)).collect();
+            if args().any(|(q, a)| inside[*q] && !before_c.contains(&lookup(*a))) {
+                return None;
+            }
         }
     }
     Some((next, inside, Some(j)))
@@ -188,8 +422,9 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
+    let mut canon = None;
     for (b, block) in blocks.iter_mut().enumerate() {
-        if let Some((next, inside, join)) = skip(p, b)
+        if let Some((next, inside, join)) = skip(p, b, &mut canon)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
@@ -457,6 +692,54 @@ mod tests {
         // Set and used inside only: walked.
         let p = build_words(&an_if(&[0xBE84_0380, 0x7E02_0204]));
         assert!(walked(&p, &all(&p)).is_some());
+    }
+
+    /// A body that temporarily shuffles a live SGPR into another SGPR (32-bit
+    /// or 64-bit) or spills it through a VGPR lane and restores the exact
+    /// original value before the join is walked.
+    #[test]
+    fn a_region_that_saves_and_restores_scalars_is_walked() {
+        let writelane = |v: u32, s: u32, lane: u32| [0xD761_0000 | v, ((128 + lane) << 9) | s];
+        let readlane = |s: u32, v: u32, lane: u32| [0xD760_0000 | s, ((128 + lane) << 9) | (256 + v)];
+
+        // Copy save/restore via s_mov_b32 (s4 -> s6 -> s4) and s_mov_b64 (s[2:3] -> s[8:9] -> s[2:3]).
+        let p = build_words(&[
+            0xBE84_0381, // s_mov_b32 s4, 1
+            SAVE,        // s_mov_b64 s[2:3], exec
+            CMPX,
+            execz(6),
+            0xBE86_0304, // s_mov_b32 s6, s4
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xBE84_0306, // s_mov_b32 s4, s6
+            0xBE88_0402, // s_mov_b64 s[8:9], s[2:3]
+            0xBE82_0480, // s_mov_b64 s[2:3], 0
+            0xBE82_0408, // s_mov_b64 s[2:3], s[8:9]
+            RESTORE,
+            0x7E04_0204, // v_mov_b32 v2, s4
+            S_ENDPGM,
+        ]);
+        assert!(p.blocks[2].phis.iter().any(|f| f.reg == Reg::S(4)));
+        assert!(p.blocks[2].phis.iter().any(|f| f.reg == Reg::S(2)));
+        assert!(walked(&p, &all(&p)).is_some());
+
+        // SGPR spill/reload through VGPR lanes (v_writelane_b32 / v_readlane_b32).
+        let mut words = vec![0xBE84_0381, SAVE, CMPX, execz(5)];
+        words.extend(writelane(5, 4, 0));
+        words.push(0xBE84_0380); // clobber s4
+        words.extend(readlane(4, 5, 0));
+        words.extend([RESTORE, 0x7E04_0204, S_ENDPGM]);
+        let p = build_words(&words);
+        assert!(p.blocks[2].phis.iter().any(|f| f.reg == Reg::S(4)));
+        assert!(walked(&p, &all(&p)).is_some());
+
+        // Reloading a *different* spilled SGPR (s6 instead of s4) into s4 must stay skipped.
+        let mut bad = vec![0xBE84_0381, 0xBE86_0382, SAVE, CMPX, execz(4)];
+        bad.extend(writelane(5, 6, 0));
+        bad.extend(readlane(4, 5, 0));
+        bad.extend([RESTORE, 0x7E04_0204, S_ENDPGM]);
+        let p = build_words(&bad);
+        assert!(p.blocks[2].phis.iter().any(|f| f.reg == Reg::S(4)));
+        assert!(walked(&p, &all(&p)).is_none());
     }
 
     /// The early-out: the branch to the end is left out and the lanes that
