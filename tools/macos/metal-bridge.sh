@@ -81,7 +81,7 @@ static id<MTLCommandQueue> queue;
 static id<MTLCommandQueue> compute_queue;
 static id<MTLSharedEvent> event;
 static id<MTLSharedEvent> compute_event;
-static int async_compute_on = 1;
+static int async_compute_on = 0;
 static u64 last_direct_serial;
 static u64 last_compute_serial;
 static u64 last_upload_serial;
@@ -1263,7 +1263,7 @@ static NTSTATUS init(void *p)
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
-            async_compute_on = (!ac || strcmp(ac, "0") != 0);
+            async_compute_on = (ac && strcmp(ac, "1") == 0);
             if (async_compute_on) {
                 compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
                 compute_event = [device newSharedEvent];
