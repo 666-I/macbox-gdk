@@ -1353,6 +1353,15 @@ static void maintain_residency_on_present(u64 frame)
         residency_wraps_removed = 0;
         n++;
     }
+    // Released BLAS/TLAS: the queues hold `residency_rt`, so commit removals
+    // here too rather than only at the next fresh TLAS build.
+    if (residency_rt && (residency_rt_removed >= 16 || (residency_rt_removed > 0 && ((frame & 63) == 0 || residency_flush_removals)))) {
+        [residency_rt commit];
+        if (residency_detach) [residency_rt requestResidency];
+        residency_rt_added = 0;
+        residency_rt_removed = 0;
+        n++;
+    }
     residency_flush_removals = 0;
     if (residency_detach && residency_keep_ns > 0) {
         u64 now = now_ns();
@@ -1456,7 +1465,15 @@ static NTSTATUS init(void *p)
                     [queue addResidencySet:residency];
                     [queue addResidencySet:residency_wraps];
                     [queue addResidencySet:residency_recent];
-                    if (residency_rt) [queue addResidencySet:residency_rt];
+                }
+                // Acceleration structures stay attached in every mode: a
+                // dispatch reaches instanced BLASes only through the TLAS, and
+                // `requestResidency` alone leaves them unread (every ray
+                // misses once a BLAS outgrows a few dozen triangles). The set
+                // holds only RT structures and headers, so it stays small.
+                if (residency_rt) {
+                    [queue addResidencySet:residency_rt];
+                    if (compute_queue) [compute_queue addResidencySet:residency_rt];
                 }
             }
             init_cache(a->cache, a->archive_write != 0);
