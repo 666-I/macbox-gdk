@@ -2378,136 +2378,218 @@ impl Tracked {
             // contiguous runs via `BTreeSet`/`BTreeMap::range` instead of per-page
             // root-to-leaf descents.
             const READ_CHUNK: usize = 256;
-            let (mut need_write, pre_asked) = if use_locks {
-                let t_rd = timed.then(std::time::Instant::now);
-                let mut need_write: Vec<usize> = Vec::new();
-                let mut unknown: Vec<usize> = Vec::new();
-                let mut read_taken: Vec<usize> = Vec::new();
-                let mut hot_idx = 0usize;
-                for chunk in all_pages.chunks(READ_CHUNK) {
-                    read_taken.clear();
-                    let g = guards_read();
-                    let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
-                    let check_open = hot_k.is_some() && OPEN_PAGES.load(Ordering::Relaxed) > 0;
-                    let stays_open = |p: &usize| {
-                        check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
-                    };
-                    let chunk_need_start = need_write.len();
-                    if !has_pending_opens() {
-                        let mut i = 0;
-                        while i < chunk.len() {
-                            let mut j = i + 1;
-                            while j < chunk.len() && chunk[j] == chunk[j - 1] + 1 {
-                                j += 1;
-                            }
-                            let r0 = chunk[i];
-                            let r1 = chunk[j - 1] + 1;
-                            let mut prot_it = g.protected.range(r0..r1).copied().peekable();
-                            let mut alias_it = g.alias_of.range(r0..r1).peekable();
-                            let mut open_it = check_open.then(|| g.open.range(r0..r1).peekable());
-                            for p in r0..r1 {
-                                while prot_it.peek().is_some_and(|&q| q < p) {
-                                    prot_it.next();
+            let (mut alias_only_guarded, mut need_guard, mut pre_alias_pages, saw_opened, pre_asked, any_recheck) =
+                if use_locks {
+                    let t_rd = timed.then(std::time::Instant::now);
+                    let mut alias_only_guarded: Vec<usize> = Vec::new();
+                    let mut need_guard: Vec<usize> = Vec::new();
+                    let mut pre_alias_pages: Vec<usize> = Vec::new();
+                    let mut unknown: Vec<usize> = Vec::new();
+                    let mut read_taken: Vec<usize> = Vec::new();
+                    let mut hot_idx = 0usize;
+                    let mut any_recheck = false;
+                    let mut saw_opened = false;
+                    for chunk in all_pages.chunks(READ_CHUNK) {
+                        read_taken.clear();
+                        let g = guards_read();
+                        let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
+                        let check_open = hot_k.is_some() && OPEN_PAGES.load(Ordering::Relaxed) > 0;
+                        let has_open = !g.open.is_empty();
+                        let stays_open = |p: &usize| {
+                            check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                        };
+                        if !has_pending_opens() {
+                            let mut i = 0;
+                            while i < chunk.len() {
+                                let mut j = i + 1;
+                                while j < chunk.len() && chunk[j] == chunk[j - 1] + 1 {
+                                    j += 1;
                                 }
-                                let is_guarded = prot_it.peek() == Some(&p) && unix_page_still_guarded(p);
-                                while alias_it.peek().is_some_and(|&(&q, _)| q < p) {
-                                    alias_it.next();
-                                }
-                                let aliases = alias_it.peek().filter(|&&(&q, _)| q == p).map(|(_, o)| o.as_slice());
-                                let open_takes = open_it.as_mut().and_then(|it| {
-                                    while it.peek().is_some_and(|&(&q, _)| q < p) {
-                                        it.next();
+                                let r0 = chunk[i];
+                                let r1 = chunk[j - 1] + 1;
+                                let mut prot_it = g.protected.range(r0..r1).copied().peekable();
+                                let mut alias_it = g.alias_of.range(r0..r1).peekable();
+                                let mut open_it = check_open.then(|| g.open.range(r0..r1).peekable());
+                                for p in r0..r1 {
+                                    while prot_it.peek().is_some_and(|&q| q < p) {
+                                        prot_it.next();
                                     }
-                                    it.peek().filter(|&&(&q, _)| q == p).map(|(_, t)| *t)
-                                });
-                                while hot_idx < all_hot.len() && all_hot[hot_idx] < p {
-                                    hot_idx += 1;
+                                    let is_guarded = prot_it.peek() == Some(&p) && unix_page_still_guarded(p);
+                                    while alias_it.peek().is_some_and(|&(&q, _)| q < p) {
+                                        alias_it.next();
+                                    }
+                                    let aliases = alias_it.peek().filter(|&&(&q, _)| q == p).map(|(_, o)| o.as_slice());
+                                    let open_takes = open_it.as_mut().and_then(|it| {
+                                        while it.peek().is_some_and(|&(&q, _)| q < p) {
+                                            it.next();
+                                        }
+                                        it.peek().filter(|&&(&q, _)| q == p).map(|(_, t)| *t)
+                                    });
+                                    while hot_idx < all_hot.len() && all_hot[hot_idx] < p {
+                                        hot_idx += 1;
+                                    }
+                                    let is_hot = hot_idx < all_hot.len() && all_hot[hot_idx] == p;
+                                    if let Some(takes) = open_takes {
+                                        if takes.load(Ordering::Relaxed) + 1 < RECHECK {
+                                            takes.fetch_add(1, Ordering::Relaxed);
+                                            OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        }
+                                        any_recheck = true;
+                                        need_guard.push(p);
+                                        if !is_guarded && !(vetted && g.vetted.contains_key(&p)) {
+                                            unknown.push(p);
+                                        }
+                                        if let Some(others) = aliases {
+                                            for &a in others {
+                                                if !(g.protected.contains(&a) && unix_page_still_guarded(a))
+                                                    && !stays_open(&a)
+                                                {
+                                                    if !(vetted && g.vetted.contains_key(&a)) {
+                                                        unknown.push(a);
+                                                    }
+                                                    if (!has_open || !g.open.contains_key(&a)) && !busy(&a) {
+                                                        pre_alias_pages.push(a);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if !is_hot && is_guarded && !busy(&p) {
+                                        if let Some(others) = aliases {
+                                            let mut all_ok = true;
+                                            for &a in others {
+                                                let a_guarded = g.protected.contains(&a) && unix_page_still_guarded(a);
+                                                let a_busy = busy(&a);
+                                                if !a_guarded || a_busy {
+                                                    all_ok = false;
+                                                    if !a_guarded && !stays_open(&a) {
+                                                        if !(vetted && g.vetted.contains_key(&a)) {
+                                                            unknown.push(a);
+                                                        }
+                                                        if (!has_open || !g.open.contains_key(&a)) && !a_busy {
+                                                            pre_alias_pages.push(a);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if all_ok {
+                                                read_taken.push(p);
+                                            } else {
+                                                alias_only_guarded.push(p);
+                                            }
+                                        } else {
+                                            read_taken.push(p);
+                                        }
+                                    } else {
+                                        need_guard.push(p);
+                                        if !is_guarded && !(vetted && g.vetted.contains_key(&p)) {
+                                            unknown.push(p);
+                                        }
+                                        if let Some(others) = aliases {
+                                            for &a in others {
+                                                if !(g.protected.contains(&a) && unix_page_still_guarded(a))
+                                                    && !stays_open(&a)
+                                                {
+                                                    if !(vetted && g.vetted.contains_key(&a)) {
+                                                        unknown.push(a);
+                                                    }
+                                                    if (!has_open || !g.open.contains_key(&a)) && !busy(&a) {
+                                                        pre_alias_pages.push(a);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                let is_hot = hot_idx < all_hot.len() && all_hot[hot_idx] == p;
-                                if let Some(takes) = open_takes
-                                    && takes.load(Ordering::Relaxed) + 1 < RECHECK
-                                {
-                                    takes.fetch_add(1, Ordering::Relaxed);
-                                    OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-                                } else if !is_hot
-                                    && is_guarded
-                                    && !busy(&p)
-                                    && aliases.is_none_or(|o| {
-                                        o.iter().all(|a| {
-                                            g.protected.contains(a) && unix_page_still_guarded(*a) && !busy(a)
-                                        })
-                                    })
-                                {
-                                    read_taken.push(p);
-                                } else {
-                                    need_write.push(p);
-                                }
+                                i = j;
                             }
-                            i = j;
-                        }
-                    } else {
-                        need_write.extend_from_slice(chunk);
-                    }
-                    if !read_taken.is_empty() {
-                        debug_assert!(read_taken.is_sorted());
-                        clear_taken(&read_taken);
-                    }
-                    if need_write.len() > chunk_need_start {
-                        let guarded = |p: &usize| g.protected.contains(p) && unix_page_still_guarded(*p);
-                        let need_ask =
-                            |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && g.vetted.contains_key(p));
-                        for &p in &need_write[chunk_need_start..] {
-                            if !stays_open(&p) {
-                                if need_ask(&p) {
-                                    unknown.push(p);
-                                }
-                                if let Some(others) = g.alias_of.get(&p) {
-                                    for &a in others {
-                                        if need_ask(&a) {
-                                            unknown.push(a);
+                            if !read_taken.is_empty() {
+                                debug_assert!(read_taken.is_sorted());
+                                clear_taken(&read_taken);
+                            }
+                        } else {
+                            saw_opened = true;
+                            any_recheck |= check_open;
+                            let chunk_need_start = need_guard.len();
+                            need_guard.extend_from_slice(chunk);
+                            let guarded = |p: &usize| g.protected.contains(p) && unix_page_still_guarded(*p);
+                            let need_ask =
+                                |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && g.vetted.contains_key(p));
+                            for &p in &need_guard[chunk_need_start..] {
+                                if !stays_open(&p) {
+                                    if need_ask(&p) {
+                                        unknown.push(p);
+                                    }
+                                    if let Some(others) = g.alias_of.get(&p) {
+                                        for &a in others {
+                                            if need_ask(&a) {
+                                                unknown.push(a);
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        drop(g);
+                        if !read_taken.is_empty() && unix_faults_pending() {
+                            // A lock-free Unix SIGSEGV fault raced during `clear_taken`; drain and re-mark it dirty.
+                            let _ = guards();
+                        }
                     }
-                    drop(g);
-                    if !read_taken.is_empty() && unix_faults_pending() {
-                        // A lock-free Unix SIGSEGV fault raced during `clear_taken`; drain and re-mark it dirty.
-                        let _ = guards();
+                    if let Some(t0) = t_rd {
+                        TM_DIAG[2].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                     }
-                }
-                if let Some(t0) = t_rd {
-                    TM_DIAG[2].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }
-                if need_write.is_empty() {
-                    crate::nmt_copies::add(crate::nmt_copies::C::ReadTakes, 1);
-                    (Vec::new(), Vec::new())
+                    if alias_only_guarded.is_empty() && need_guard.is_empty() {
+                        crate::nmt_copies::add(crate::nmt_copies::C::ReadTakes, 1);
+                        (Vec::new(), Vec::new(), Vec::new(), false, Vec::new(), false)
+                    } else {
+                        crate::nmt_copies::add(crate::nmt_copies::C::SentOn, 1);
+                        unknown.sort_unstable();
+                        unknown.dedup();
+                        crate::nmt_copies::add(crate::nmt_copies::C::AskedOutside, unknown.len() as u64);
+                        let t_ask = timed.then(std::time::Instant::now);
+                        let asked_res = ask_outside(&unknown);
+                        if let Some(t0) = t_ask {
+                            TM_DIAG[3].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            TM_DIAG[6].fetch_add(unknown.len() as u64, Ordering::Relaxed);
+                        }
+                        (alias_only_guarded, need_guard, pre_alias_pages, saw_opened, asked_res, any_recheck)
+                    }
                 } else {
-                    crate::nmt_copies::add(crate::nmt_copies::C::SentOn, 1);
-                    unknown.sort_unstable();
-                    unknown.dedup();
-                    crate::nmt_copies::add(crate::nmt_copies::C::AskedOutside, unknown.len() as u64);
-                    let t_ask = timed.then(std::time::Instant::now);
-                    let asked_res = ask_outside(&unknown);
-                    if let Some(t0) = t_ask {
-                        TM_DIAG[3].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                        TM_DIAG[6].fetch_add(unknown.len() as u64, Ordering::Relaxed);
-                    }
-                    (need_write, asked_res)
-                }
-            } else {
-                (all_pages, Vec::new())
-            };
+                    (Vec::new(), all_pages, Vec::new(), true, Vec::new(), hot_k.is_some())
+                };
 
-            if !need_write.is_empty() {
+            let total_need_write = alias_only_guarded.len() + need_guard.len();
+            if total_need_write > 0 {
                 let t_prt = timed.then(std::time::Instant::now);
                 if timed {
-                    TM_DIAG[7].fetch_add(need_write.len() as u64, Ordering::Relaxed);
+                    TM_DIAG[7].fetch_add(total_need_write as u64, Ordering::Relaxed);
                 }
-                // Step 1: update `MACBOX_HOT_OPEN` and collect unguarded alias pages
-                // in one microsecond `GUARDS` hold (zero `VirtualProtect` inside `GUARDS`).
-                let (opening, to_open_vp, alias_pages) = {
+                // Step 1: update `MACBOX_HOT_OPEN` only when hot pages or open
+                // rechecks are present; otherwise reuse alias pages already
+                // collected during the `rd` pass without an extra `GUARDS` lock.
+                let need_hot_write = hot_k.is_some() && (!all_hot.is_empty() || any_recheck);
+                let fast_split = !need_hot_write && !saw_opened;
+                let mut need_write: Vec<usize> = if fast_split {
+                    Vec::new()
+                } else if alias_only_guarded.is_empty() {
+                    std::mem::take(&mut need_guard)
+                } else if need_guard.is_empty() {
+                    std::mem::take(&mut alias_only_guarded)
+                } else {
+                    let mut merged = Vec::with_capacity(total_need_write);
+                    merged.extend_from_slice(&need_guard);
+                    merged.extend_from_slice(&alias_only_guarded);
+                    merged.sort_unstable();
+                    need_guard.clear();
+                    alias_only_guarded.clear();
+                    merged
+                };
+                let (opening, to_open_vp, alias_pages) = if fast_split {
+                    pre_alias_pages.sort_unstable();
+                    pre_alias_pages.dedup();
+                    (Vec::new(), Vec::new(), std::mem::take(&mut pre_alias_pages))
+                } else {
                     let mut g = guards();
                     let (opening, to_open_vp) =
                         if hot_k.is_some() { keep_open(&mut g, &mut need_write, &all_hot) } else { (Vec::new(), Vec::new()) };
@@ -2533,16 +2615,17 @@ impl Tracked {
                 if !alias_pages.is_empty() {
                     let _ = protect_pages_by_stripe(&alias_pages, &pre_asked, &mut alias_unmapped);
                     alias_unmapped.sort_unstable();
-                    // Pages in `need_write` that were already guarded (only queued
-                    // because their alias was unguarded) can now clear under a
-                    // single shared `GUARDS.read()` without locking `PAGE_LOCKS`.
-                    if use_locks && !need_write.is_empty() && !has_pending_opens() {
+                    // Pages that were already guarded (only queued because their
+                    // alias was unguarded) can now clear under a single shared
+                    // `GUARDS.read()` without locking `PAGE_LOCKS`.
+                    let ard_src = if fast_split { &alias_only_guarded } else { &need_write };
+                    if use_locks && !ard_src.is_empty() && !has_pending_opens() {
                         let mut ready = Vec::new();
                         let mut rest = Vec::new();
                         {
                             let g = guards_read();
                             let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
-                            for &p in &need_write {
+                            for &p in ard_src {
                                 if g.protected.contains(&p)
                                     && unix_page_still_guarded(p)
                                     && !busy(&p)
@@ -2571,7 +2654,23 @@ impl Tracked {
                         if crate::nmt_copies::counting() && !ready.is_empty() {
                             count_aliased(&ready);
                         }
-                        need_write = rest;
+                        if fast_split {
+                            alias_only_guarded = rest;
+                        } else {
+                            need_write = rest;
+                        }
+                    }
+                }
+                if fast_split {
+                    if alias_only_guarded.is_empty() {
+                        need_write = need_guard;
+                    } else if need_guard.is_empty() {
+                        need_write = alias_only_guarded;
+                    } else {
+                        need_write = Vec::with_capacity(need_guard.len() + alias_only_guarded.len());
+                        need_write.extend_from_slice(&need_guard);
+                        need_write.extend_from_slice(&alias_only_guarded);
+                        need_write.sort_unstable();
                     }
                 }
                 // Step 2: guard each 4 MiB stripe outside `GUARDS` under `PAGE_LOCKS[s]`,
@@ -3031,9 +3130,9 @@ fn plan_stripe_protect(
     asked: &[(usize, Option<usize>)],
     check_aliases: bool,
     alias_unmapped: &[usize],
+    allowed: &mut RuntimeRegions,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
     let vetted = vetted_pages();
-    let mut allowed = RuntimeRegions::default();
     let mut eligible = Vec::with_capacity(spages.len());
     for &p in spages {
         if !g.is_watched(p) || g.busy.iter().any(|&(a, b)| (a..b).contains(&p)) {
@@ -3092,13 +3191,14 @@ fn protect_pages_by_stripe(
         return Vec::new();
     }
     let vetted = vetted_pages();
+    let mut allowed = RuntimeRegions::default();
     let mut taken = Vec::with_capacity(pages.len());
     for (stripe, spages) in group_by_stripe(pages) {
         let _pl = page_lock(stripe);
         let _ps = ProtectingStripe::enter(stripe);
         let (already, to_guard) = {
             let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
-            plan_stripe_protect(&g, &spages, asked, false, &[])
+            plan_stripe_protect(&g, &spages, asked, false, &[], &mut allowed)
         };
         if to_guard.is_empty() {
             taken.extend(already);
@@ -3147,13 +3247,14 @@ fn protect_and_clear_by_stripe(
         return Vec::new();
     }
     let vetted = vetted_pages();
+    let mut allowed = RuntimeRegions::default();
     let mut all_taken = Vec::with_capacity(pages.len());
     for (stripe, spages) in group_by_stripe(pages) {
         let _pl = page_lock(stripe);
         let _ps = ProtectingStripe::enter(stripe);
         let (already, to_guard) = {
             let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
-            let (already, to_guard) = plan_stripe_protect(&g, &spages, asked, true, alias_unmapped);
+            let (already, to_guard) = plan_stripe_protect(&g, &spages, asked, true, alias_unmapped, &mut allowed);
             if to_guard.is_empty() {
                 if !already.is_empty() {
                     on_taken(&already);
@@ -5641,5 +5742,49 @@ pub(crate) mod tests {
         assert!(!guards().protected.contains(&(alias_c / PAGE)));
         drop(tc2);
         title_memory_remapped(alias_c, PAGE);
+    }
+
+    #[test]
+    fn take_many_mixed_guarded_and_unguarded_aliases() {
+        crate::nmt_copies::tests::set(Some("locks"));
+        let base = pool(3);
+        let alias = pool(3);
+        let t0 = track_many(&[(base, PAGE, false)]).into_iter().next().flatten().expect("t0");
+        let t1 = track_many(&[(base + PAGE, PAGE, false)]).into_iter().next().flatten().expect("t1");
+        let t2 = track_many(&[(base + 2 * PAGE, PAGE, false)]).into_iter().next().flatten().expect("t2");
+        let _ = Tracked::take_many(&[(&t0, base, base + PAGE), (&t1, base + PAGE, base + 2 * PAGE)]);
+        assert!(read_only(base) && read_only(base + PAGE) && writable(base + 2 * PAGE));
+
+        title_memory_aliased_many(&[
+            (alias, vec![base]),
+            (alias + PAGE, vec![base + PAGE]),
+            (alias + 2 * PAGE, vec![base + 2 * PAGE]),
+        ]);
+        assert!(read_only(alias) && read_only(alias + PAGE) && writable(alias + 2 * PAGE));
+
+        // Fault on `alias + PAGE` so `alias + PAGE` opens while `base + PAGE` stays guarded,
+        // exercising the `alias_only_guarded` fast path alongside `need_guard` (`base + 2*PAGE`).
+        // SAFETY: guarded page owned by this test; write faults and reopens `alias + PAGE`.
+        unsafe { ((alias + PAGE) as *mut u8).write_volatile(0x55) };
+        assert!(writable(alias + PAGE) && read_only(base + PAGE));
+        assert!(!t1.clean() && !t2.clean());
+
+        let taken = Tracked::take_many(&[
+            (&t0, base, base + PAGE),
+            (&t1, base + PAGE, base + 2 * PAGE),
+            (&t2, base + 2 * PAGE, base + 3 * PAGE),
+        ]);
+        assert_eq!(taken[1].0, vec![(base + PAGE, base + 2 * PAGE)]);
+        assert_eq!(taken[2].0, vec![(base + 2 * PAGE, base + 3 * PAGE)]);
+        assert!(t0.clean() && t1.clean() && t2.clean());
+        assert!(read_only(base) && read_only(base + PAGE) && read_only(base + 2 * PAGE));
+        assert!(read_only(alias) && read_only(alias + PAGE) && read_only(alias + 2 * PAGE));
+
+        Tracked::drop_many(vec![t0, t1, t2]);
+        title_memory_remapped(alias, 3 * PAGE);
+        title_memory_remapped(base, 3 * PAGE);
+        crate::nmt_copies::tests::set(None);
+        free(alias);
+        free(base);
     }
 }
