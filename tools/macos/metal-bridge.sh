@@ -2040,6 +2040,9 @@ static u64 mfx_fg_use_clock;
 // Guarded by `submit_lock`; `fg_snap_valid` and `fg_prev_ready` are atomic for
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
+// Set by the first depth/motion snapshot `K_TEMPORAL_UPSCALE` takes; until then
+// frame interpolation has no inputs (see `fg_idle_note`).
+static _Atomic int fg_snap_ever;
 static _Atomic int fg_prev_ready;
 static _Atomic int fg_inflight_drawables;
 static _Atomic u64 fg_present_prev_ns;
@@ -2127,6 +2130,30 @@ static double fgp_current_bias(void)
     if (b < 0.0) b = 0.0;
     if (b > 0.035) b = 0.035;
     return b;
+}
+
+// `MACBOX_METALFX_FG=1` interpolates from the depth and motion vectors that a
+// title's FidelityFX temporal upscale hands `K_TEMPORAL_UPSCALE`. A title that
+// never runs one leaves FG idle for the whole session (`interp=0` in every
+// `fg pacing` line); say so once, after 60 s of presented frames, so a user
+// does not read the flag as having no effect for another reason.
+static void fg_idle_note(double report_s, u64 interp_shown)
+{
+    static double idle_s;
+    static int said;
+    if (said || atomic_load_explicit(&fg_snap_ever, memory_order_relaxed) || interp_shown) {
+        idle_s = 0.0;
+        return;
+    }
+    idle_s += report_s;
+    if (idle_s < 60.0) return;
+    said = 1;
+    fprintf(stderr,
+            "macbox_metal: MetalFX frame interpolation is on (MACBOX_METALFX_FG=1) but idle: in %.0f s of "
+            "presented frames the title ran no FidelityFX temporal upscale, which is where interpolation takes "
+            "its depth and motion vectors, so no frame was interpolated; MACBOX_METALFX_FG=0 (--no-fg) skips "
+            "the idle FG bookkeeping\n",
+            idle_s);
 }
 
 static void fgp_note(int kind, double t, double req_hold_s)
@@ -2238,6 +2265,7 @@ static void fgp_note(int kind, double t, double req_hold_s)
                 rep_hold_n ? rep_hold_sum / (double)rep_hold_n * 1000.0 : 0.0,
                 rep_hold_n ? rep_bias_sum / (double)rep_hold_n * 1000.0 : 0.0);
 #undef FGP_TR
+        fg_idle_note(rep_dt, rep_shown[1]);
     }
 }
 
@@ -7351,6 +7379,7 @@ static NTSTATUS submit(void *p)
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
+                                atomic_store_explicit(&fg_snap_ever, 1, memory_order_relaxed);
                             }
                         }
                     }
