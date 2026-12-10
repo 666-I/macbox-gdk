@@ -446,27 +446,12 @@ fn lowered_wave64(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: vec![],
-        outputs: vec![],
-        prims: vec![],
-        mesh_stride: 0,
-        view_marks: false,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        narrow_waves: false,
         halves_local: lower::HalvesLocal {
             reads: local,
             lds: false,
         },
-        mac: Default::default(),
         host_wave32,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
 }
 

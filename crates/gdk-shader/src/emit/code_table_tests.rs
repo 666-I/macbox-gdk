@@ -107,27 +107,11 @@ fn lowered(native: &NativeProgram, code_table_loads: bool) -> Result<lower::Lowe
         resource::track(&p, &native.layout, native.stage, Some(&st)).map_err(|e| e.to_string())?;
     let io = io::raise(&p, native).map_err(|e| e.to_string())?;
     lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        view_marks: false,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac: Mac {
             code_table_loads,
             ..Mac::default()
         },
+        ..lower::Parts::for_test(native, &p, &st, &io, &res)
     })
     .map_err(|e| e.to_string())
 }
