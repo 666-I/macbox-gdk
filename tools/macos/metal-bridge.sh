@@ -681,12 +681,21 @@ static void gprof_note_cpipe(u64 handle, const uint8_t *dxil, u64 len, u64 tx, u
     u64 h = 14695981039346656037ull;
     for (u64 i = 0; i < len && i < 4096; i++) { h ^= dxil[i]; h *= 1099511628211ull; }
     h ^= len * 1099511628211ull;
+    struct gprof_cmeta rec = {
+        .handle = handle, .hash = h, .dxil_len = (uint32_t)len,
+        .tx = (uint16_t)tx, .ty = (uint16_t)ty, .tz = (uint16_t)tz,
+    };
     os_unfair_lock_lock(&gprof_hot_lock);
-    if (gprof_cmeta_n < GPROF_CMETA_MAX) {
-        gprof_cmeta_tab[gprof_cmeta_n++] = (struct gprof_cmeta){
-            .handle = handle, .hash = h, .dxil_len = (uint32_t)len,
-            .tx = (uint16_t)tx, .ty = (uint16_t)ty, .tz = (uint16_t)tz,
-        };
+    int updated = 0;
+    for (u64 m = gprof_cmeta_n; m > 0; m--) {
+        if (gprof_cmeta_tab[m - 1].handle == handle) {
+            gprof_cmeta_tab[m - 1] = rec;
+            updated = 1;
+            break;
+        }
+    }
+    if (!updated && gprof_cmeta_n < GPROF_CMETA_MAX) {
+        gprof_cmeta_tab[gprof_cmeta_n++] = rec;
     }
     os_unfair_lock_unlock(&gprof_hot_lock);
 }
@@ -712,19 +721,83 @@ static int stats_enabled(void)
 // Opt-in Metal encoder execution status (`MACBOX_METAL_ERROR_INFO`):
 // - 0 (default): zero overhead, standard unretained/retained command buffers.
 // - 1: sets MTLCommandBufferErrorOptionEncoderExecutionStatus, labels each
-//   encoder and inserts debug signposts on compute pipeline switches, and logs
-//   MTLCommandBufferEncoderInfoErrorKey on GPU failures.
-// - 2: also splits compute encoders on compute pipeline switches so a faulted
-//   encoder names the single pipeline hash that faulted.
+//   encoder and inserts debug signposts on compute pipeline switches and
+//   internal helper compute dispatches, and logs MTLCommandBufferEncoderInfoErrorKey
+//   on GPU failures.
+// - 2: also splits compute encoders on title and internal helper compute pipeline
+//   switches so a faulted encoder names the single pipeline/helper that faulted.
 static int error_info_level(void)
 {
-    static int lvl = -1;
-    if (lvl < 0) {
-        const char *v = getenv("MACBOX_METAL_ERROR_INFO");
-        lvl = (v && v[0]) ? atoi(v) : 0;
-        if (lvl < 0) lvl = 0;
+    static _Atomic int lvl = -1;
+    int v = atomic_load_explicit(&lvl, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("MACBOX_METAL_ERROR_INFO");
+        v = (e && e[0]) ? atoi(e) : 0;
+        if (v < 0) v = 0;
+        atomic_store_explicit(&lvl, v, memory_order_relaxed);
     }
-    return lvl;
+    return v;
+}
+
+static id<MTLCommandBuffer> new_command_buffer(id<MTLCommandQueue> q, int retained, NSString *label)
+{
+    if (!error_info_level()) {
+        return retained ? [q commandBuffer] : [q commandBufferWithUnretainedReferences];
+    }
+    MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new];
+    d.retainedReferences = retained ? YES : NO;
+    d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    id<MTLCommandBuffer> cb = [q commandBufferWithDescriptor:d];
+    if (cb && label) cb.label = label;
+    return cb;
+}
+
+static void log_one_encoder_info(id<MTLCommandBufferEncoderInfo> info, NSUInteger i, NSUInteger total)
+{
+    static const char *const state_names[] = { "unknown", "completed", "affected", "pending", "faulted" };
+    MTLCommandEncoderErrorState st = info.errorState;
+    const char *sn = ((NSUInteger)st < 5) ? state_names[st] : "?";
+    NSString *lbl = info.label.length ? info.label : @"(unlabeled)";
+    NSArray<NSString *> *sp = info.debugSignposts;
+    if (sp.count > 0) {
+        const NSUInteger max_sp = 24;
+        NSUInteger start = sp.count > max_sp ? (sp.count - max_sp) : 0;
+        NSString *joined = [[sp subarrayWithRange:NSMakeRange(start, sp.count - start)] componentsJoinedByString:@", "];
+        fprintf(stderr, "macbox_metal:   encoder[%lu/%lu] state=%s label=\"%s\" signposts(%lu)=[%s%s]\n",
+                (unsigned long)i, (unsigned long)total, sn, lbl.UTF8String, (unsigned long)sp.count,
+                start > 0 ? "..., " : "", joined.UTF8String);
+    } else {
+        fprintf(stderr, "macbox_metal:   encoder[%lu/%lu] state=%s label=\"%s\"\n",
+                (unsigned long)i, (unsigned long)total, sn, lbl.UTF8String);
+    }
+}
+
+static void log_encoder_infos(NSError *e)
+{
+    if (!e || !error_info_level()) return;
+    NSArray<id<MTLCommandBufferEncoderInfo>> *infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+    if (!infos || infos.count == 0) return;
+    NSUInteger total = infos.count, shown = 0, faulted = 0;
+    // Print every faulted encoder first so capping non-faulted encoders never hides it.
+    for (NSUInteger i = 0; i < total; i++) {
+        if (infos[i].errorState == MTLCommandEncoderErrorStateFaulted) {
+            log_one_encoder_info(infos[i], i, total);
+            faulted++;
+            shown++;
+        }
+    }
+    for (NSUInteger i = 0; i < total; i++) {
+        MTLCommandEncoderErrorState st = infos[i].errorState;
+        if (st == MTLCommandEncoderErrorStateFaulted) continue;
+        if (st == MTLCommandEncoderErrorStateCompleted && (faulted > 0 || i + 1 < total)) continue;
+        if (shown >= 16) {
+            fprintf(stderr, "macbox_metal:   ... (additional non-faulted encoders omitted; total=%lu)\n",
+                    (unsigned long)total);
+            break;
+        }
+        log_one_encoder_info(infos[i], i, total);
+        shown++;
+    }
 }
 
 static id<MTLCounterSampleBuffer> gprof_acquire_sb(int *out_slot, u64 *out_cap)
@@ -3034,11 +3107,12 @@ static NTSTATUS present(void *p)
                                 float far_p = (isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
                                 float fov_d = (isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
-                                id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-async");
                                 if (ap_slot_done_val[slot] > 0) {
                                     [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
+                                if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
                                 [fg_blit waitForFence:fence];
                                 if (rfence_armed) {
                                     [fg_blit waitForFence:rfence];
@@ -3110,9 +3184,11 @@ static NTSTATUS present(void *p)
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         static _Atomic u64 fgsaid;
-                                        if (atomic_fetch_add(&fgsaid, 1) < 4)
+                                        if (atomic_fetch_add(&fgsaid, 1) < 4) {
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
                                                     (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                                            log_encoder_infos(done.error);
+                                        }
                                     } else if (done.status == MTLCommandBufferStatusCompleted
                                                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                         if (st_on) note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
@@ -3330,8 +3406,9 @@ static NTSTATUS present(void *p)
                                 float far_p = (isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
                                 float fov_d = (isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
-                                id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-sync");
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
+                                if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
                                 [fg_blit waitForFence:fence];
                                 if (rfence_armed) {
                                     [fg_blit waitForFence:rfence];
@@ -3399,6 +3476,7 @@ static NTSTATUS present(void *p)
                                     ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                                 }
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
+                                if (error_info_level() > 0) ienc.label = @"fg-present";
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
                                 if (iletterboxed) {
                                     [ienc setViewport:ivp];
@@ -3429,9 +3507,11 @@ static NTSTATUS present(void *p)
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         static _Atomic u64 fgsaid;
-                                        if (atomic_fetch_add(&fgsaid, 1) < 4)
+                                        if (atomic_fetch_add(&fgsaid, 1) < 4) {
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
                                                     (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                                            log_encoder_infos(done.error);
+                                        }
                                     } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                         u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
@@ -3478,10 +3558,11 @@ static NTSTATUS present(void *p)
                 drawable_interp = nil;
             }
         }
-        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
+            if (error_info_level() > 0) sblit.label = @"present-seed-blit";
             [sblit waitForFence:fence];
             if (rfence_armed) {
                 [sblit waitForFence:rfence];
@@ -3497,6 +3578,7 @@ static NTSTATUS present(void *p)
             [sblit endEncoding];
         }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (error_info_level() > 0) encoder.label = @"present-render";
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
@@ -3536,9 +3618,11 @@ static NTSTATUS present(void *p)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
-                if (atomic_fetch_add(&psaid, 1) < 4)
+                if (atomic_fetch_add(&psaid, 1) < 4) {
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                    log_encoder_infos(done.error);
+                }
             }
         }];
         track_drawable_gpu(commands);
@@ -5504,32 +5588,19 @@ static MTLClearColor make_clear_color(MTLPixelFormat fmt, u64 w0, u64 w1)
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
-static id<MTLCommandBuffer> new_command_buffer(id<MTLCommandQueue> q, int retained, NSString *label)
-{
-    if (!error_info_level()) {
-        return retained ? [q commandBuffer] : [q commandBufferWithUnretainedReferences];
-    }
-    MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new];
-    d.retainedReferences = retained ? YES : NO;
-    d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
-    id<MTLCommandBuffer> cb = [q commandBufferWithDescriptor:d];
-    if (cb && label) cb.label = label;
-    return cb;
-}
-
 static NSString *cpipe_debug_label(u64 handle, const char *tag)
 {
     u64 h = 0;
     uint32_t dl = 0;
     uint16_t tx = 0, ty = 0, tz = 0;
     os_unfair_lock_lock(&gprof_hot_lock);
-    for (u64 m = 0; m < gprof_cmeta_n; m++) {
-        if (gprof_cmeta_tab[m].handle == handle) {
-            h = gprof_cmeta_tab[m].hash;
-            dl = gprof_cmeta_tab[m].dxil_len;
-            tx = gprof_cmeta_tab[m].tx;
-            ty = gprof_cmeta_tab[m].ty;
-            tz = gprof_cmeta_tab[m].tz;
+    for (u64 m = gprof_cmeta_n; m > 0; m--) {
+        if (gprof_cmeta_tab[m - 1].handle == handle) {
+            h = gprof_cmeta_tab[m - 1].hash;
+            dl = gprof_cmeta_tab[m - 1].dxil_len;
+            tx = gprof_cmeta_tab[m - 1].tx;
+            ty = gprof_cmeta_tab[m - 1].ty;
+            tz = gprof_cmeta_tab[m - 1].tz;
             break;
         }
     }
@@ -5539,40 +5610,6 @@ static NSString *cpipe_debug_label(u64 handle, const char *tag)
                 tag, (unsigned long long)h, (unsigned)tx, (unsigned)ty, (unsigned)tz, (unsigned)dl];
     }
     return [NSString stringWithFormat:@"%s:0x%llx", tag, (unsigned long long)handle];
-}
-
-static void log_encoder_infos(NSError *e)
-{
-    if (!e || !error_info_level()) return;
-    NSArray<id<MTLCommandBufferEncoderInfo>> *infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
-    if (!infos || infos.count == 0) return;
-    static const char *const state_names[] = { "unknown", "completed", "affected", "pending", "faulted" };
-    NSUInteger shown = 0, total = infos.count;
-    for (NSUInteger i = 0; i < total; i++) {
-        id<MTLCommandBufferEncoderInfo> info = infos[i];
-        MTLCommandEncoderErrorState st = info.errorState;
-        if (st == MTLCommandEncoderErrorStateCompleted && i + 1 < total) continue;
-        const char *sn = ((NSUInteger)st < 5) ? state_names[st] : "?";
-        NSString *lbl = info.label.length ? info.label : @"(unlabeled)";
-        NSArray<NSString *> *sp = info.debugSignposts;
-        if (sp.count > 0) {
-            NSUInteger cap = sp.count > 8 ? 8 : sp.count;
-            NSString *joined = [[sp subarrayWithRange:NSMakeRange(0, cap)] componentsJoinedByString:@", "];
-            fprintf(stderr, "macbox_metal:   encoder[%lu/%lu] state=%s label=\"%s\" signposts=[%s%s]\n",
-                    (unsigned long)i, (unsigned long)total, sn, lbl.UTF8String,
-                    joined.UTF8String, sp.count > cap ? ", ..." : "");
-        } else {
-            fprintf(stderr, "macbox_metal:   encoder[%lu/%lu] state=%s label=\"%s\"\n",
-                    (unsigned long)i, (unsigned long)total, sn, lbl.UTF8String);
-        }
-        if (++shown >= 16) {
-            if (i + 1 < total) {
-                fprintf(stderr, "macbox_metal:   ... (%lu more encoders omitted)\n",
-                        (unsigned long)(total - i - 1));
-            }
-            break;
-        }
-    }
 }
 
 // Report the first few command buffers that caused GPU errors (not the victims
@@ -5587,8 +5624,14 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
         return;
     }
     say_memory("a GPU error");
-    fprintf(stderr, "macbox_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
-            e.localizedDescription.UTF8String ?: "?");
+    NSString *cbl = done.label;
+    if (cbl.length) {
+        fprintf(stderr, "macbox_metal: command buffer %llu (%s) failed: code %ld, %s\n",
+                serial, cbl.UTF8String, (long)e.code, e.localizedDescription.UTF8String ?: "?");
+    } else {
+        fprintf(stderr, "macbox_metal: command buffer %llu failed: code %ld, %s\n",
+                serial, (long)e.code, e.localizedDescription.UTF8String ?: "?");
+    }
     log_encoder_infos(e);
 }
 
@@ -5620,7 +5663,7 @@ static NTSTATUS submit(void *p)
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
-        int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
+        int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0}, err_cenc_used = 0;
         MTLPixelFormat packed_color_target = MTLPixelFormatInvalid;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
@@ -5781,13 +5824,22 @@ static NTSTATUS submit(void *p)
                 && ((gprof_recs[gprof_cur].cpipe && gprof_recs[gprof_cur].cpipe != (pipe)) \
                     || (gprof_recs[gprof_cur].flags & 6) != 0)) { \
                 END_COMPUTE \
-            } else if (__builtin_expect(err_info >= 2, 0) && compute && cur_cpipe && cur_cpipe != (pipe)) { \
+            } else if (__builtin_expect(err_info >= 2, 0) && compute && err_cenc_used && cur_cpipe != (pipe)) { \
                 END_COMPUTE \
             } \
         } while (0)
-#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
+#define ERR_AUX_COMPUTE(tag) do { \
+            if (__builtin_expect(err_info > 0, 0)) { \
+                if (err_info >= 2 && compute && err_cenc_used) { END_COMPUTE } \
+                COMPUTE \
+                if (err_info >= 2) compute.label = @(tag); \
+                else [compute insertDebugSignpost:@(tag)]; \
+                err_cenc_used = 1; \
+            } \
+        } while (0)
+#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
@@ -6026,6 +6078,7 @@ static NTSTATUS submit(void *p)
                                 else [compute insertDebugSignpost:cl];
                             }
                         }
+                        err_cenc_used = 1;
                         if (o[9] && cur_ch0 != o[9]) { fn_c_buf(compute, sel_c_buf, OBJ(o[9]), 0, 0); cur_ch0 = o[9]; }
                         if (o[10] && cur_ch1 != o[10]) { fn_c_buf(compute, sel_c_buf, OBJ(o[10]), 0, 1); cur_ch1 = o[10]; }
                         if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -6117,6 +6170,7 @@ static NTSTATUS submit(void *p)
                                 }
                                 si += sl;
                             }
+                            ERR_AUX_COMPUTE("aux:clamp-c");
                             if (compute_dirty & 1) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 compute_dirty &= ~1;
@@ -6151,6 +6205,7 @@ static NTSTATUS submit(void *p)
                             else [compute insertDebugSignpost:cl];
                         }
                     }
+                    err_cenc_used = 1;
                     if (o[9] && cur_ch0 != o[9]) { fn_c_buf(compute, sel_c_buf, OBJ(o[9]), 0, 0); cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { fn_c_buf(compute, sel_c_buf, OBJ(o[10]), 0, 1); cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -6252,6 +6307,7 @@ static NTSTATUS submit(void *p)
                         else [compute insertDebugSignpost:cl];
                     }
                 }
+                err_cenc_used = 1;
                 if (o[1] && cur_ch0 != o[1]) { fn_c_buf(compute, sel_c_buf, OBJ(o[1]), 0, 0); cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { fn_c_buf(compute, sel_c_buf, OBJ(o[2]), 0, 1); cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -6348,6 +6404,7 @@ static NTSTATUS submit(void *p)
                     && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
                     __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
                     if (cp) {
+                        ERR_AUX_COMPUTE("aux:copy");
                         __unsafe_unretained id<MTLBuffer> src_b = OBJ(o[0]);
                         __unsafe_unretained id<MTLBuffer> dst_b = OBJ(o[2]);
                         if (compute_dirty & 1) {
@@ -6388,6 +6445,7 @@ static NTSTATUS submit(void *p)
                 if (compute && o[2] > 0 && o[2] <= 262144 && ((o[1] | o[2]) & 3) == 0) {
                     __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
                     if (fp) {
+                        ERR_AUX_COMPUTE("aux:fill");
                         __unsafe_unretained id<MTLBuffer> dst_b = OBJ(o[0]);
                         if (compute_dirty & 1) {
                             if (res_barrier && dst_b) {
@@ -6501,6 +6559,7 @@ static NTSTATUS submit(void *p)
                             }
                             i += l;
                         }
+                        ERR_AUX_COMPUTE("aux:clamp-r");
                         COMPUTE
                         if (compute_dirty & 1) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -6523,6 +6582,7 @@ static NTSTATUS submit(void *p)
                         if (n_rects_pass > 0) {
                             id<MTLComputePipelineState> ep = expand_rects_pipeline(0);
                             id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
+                            ERR_AUX_COMPUTE("aux:rect-expand");
                             COMPUTE
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
@@ -7001,13 +7061,14 @@ static NTSTATUS submit(void *p)
                     u64 pidx = mode == 1 ? 1 : (mode == 3 ? 2 : 3);
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
+                    ERR_AUX_COMPUTE("aux:sync-depth-r");
                     COMPUTE
                     if (compute_dirty) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         compute_dirty = 0;
                     }
                     [compute setComputePipelineState:sp];
-                    cur_cpipe = 0;
+                    RESET_COMPUTE_CACHE();
                     [compute setTexture:OBJ(o[1]) atIndex:0];
                     [compute setTexture:OBJ(o[2]) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((dw + 7) / 8, (dh + 7) / 8, 1)
@@ -7083,6 +7144,7 @@ static NTSTATUS submit(void *p)
                     if (n_items > 0) {
                         __unsafe_unretained id<MTLComputePipelineState> sp_up = any_upgraded ? sync_depth_pipeline(0) : nil;
                         if (any_upgraded && sp_up) {
+                            ERR_AUX_COMPUTE("aux:sync-depth-w");
                             COMPUTE
                             if (compute_dirty) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -7153,6 +7215,7 @@ static NTSTATUS submit(void *p)
                 id<MTLComputePipelineState> pipeline = spatial_upscale_pipeline(dst_rgb9e5);
                 if (!pipeline) { ok = 0; break; }
                 uint32_t sizes[] = { (uint32_t)o[2], (uint32_t)o[3], (uint32_t)o[4], (uint32_t)o[5] };
+                ERR_AUX_COMPUTE("aux:spatial-up");
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:pipeline];
@@ -7329,6 +7392,7 @@ static NTSTATUS submit(void *p)
                                         exp_r16 = ensure_mfx_exp();
                                         id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
                                         if (exp_r16 && ep) {
+                                            ERR_AUX_COMPUTE("aux:mfx-exp");
                                             COMPUTE
                                             if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                             [compute setComputePipelineState:ep];
@@ -7394,6 +7458,7 @@ static NTSTATUS submit(void *p)
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+                                ERR_AUX_COMPUTE("aux:mfx-finish");
                                 COMPUTE
                                 [compute setComputePipelineState:fp];
                                 RESET_COMPUTE_CACHE();
@@ -7453,6 +7518,7 @@ static NTSTATUS submit(void *p)
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
                                     0u,
                                 };
+                                ERR_AUX_COMPUTE("aux:fg-snap");
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 [compute setComputePipelineState:spso];
@@ -7552,6 +7618,7 @@ static NTSTATUS submit(void *p)
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+                                ERR_AUX_COMPUTE("aux:mfx-finish");
                                 COMPUTE
                                 [compute setComputePipelineState:fp];
                                 RESET_COMPUTE_CACHE();
@@ -7573,6 +7640,7 @@ static NTSTATUS submit(void *p)
                     id<MTLComputePipelineState> pipeline = spatial_upscale_pipeline(dst_rgb9e5);
                     if (!pipeline) { ok = 0; break; }
                     uint32_t sizes[] = { in_w, in_h, out_w, out_h };
+                    ERR_AUX_COMPUTE("aux:mfx-fallback");
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:pipeline];
@@ -7639,6 +7707,7 @@ static NTSTATUS submit(void *p)
                                         depth_rev ? 1u : 0u,
                                         0u,
                                     };
+                                    ERR_AUX_COMPUTE("aux:fg-cmd-snap");
                                     COMPUTE
                                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                     [compute setComputePipelineState:spso];
@@ -7770,6 +7839,7 @@ static NTSTATUS submit(void *p)
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
+                    ERR_AUX_COMPUTE("aux:clear-uav-buf");
                     COMPUTE
                     __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
                     if (compute_dirty & 1) [compute memoryBarrierWithResources:&r count:1];
@@ -7784,6 +7854,7 @@ static NTSTATUS submit(void *p)
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
+                    ERR_AUX_COMPUTE("aux:clear-uav-tex");
                     COMPUTE
                     __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
                     if (compute_dirty & 2) [compute memoryBarrierWithResources:&r count:1];
@@ -7999,6 +8070,7 @@ static NTSTATUS submit(void *p)
         free(clamped_at);
         free(rect_offs);
 #undef GPROF_SPLIT_COMPUTE
+#undef ERR_AUX_COMPUTE
 #undef GPROF_DISP
 #undef GPROF_CPIPE
 #undef GPROF_TAG
@@ -9010,16 +9082,18 @@ static NTSTATUS rt_build(void *p)
         }
 
         id<MTLCommandBuffer> cb = nil;
+        int rt_err_info = error_info_level();
         if (a->kind == 1) {
             u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
             u64 prev_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
             pthread_mutex_lock(&submit_lock);
-            cb = [queue commandBuffer];
+            cb = new_command_buffer(queue, 1, do_refit ? @"rt-tlas-refit" : @"rt-tlas-build");
             if (rt_event && wait_val > prev_waited) {
                 [cb encodeWaitForEvent:rt_event value:wait_val];
                 atomic_store_explicit(&rt_event_waited, wait_val, memory_order_release);
             }
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) enc.label = do_refit ? @"rt-tlas-refit" : @"rt-tlas-build";
             if (do_refit) {
                 [enc refitAccelerationStructure:as descriptor:desc destination:as scratchBuffer:scratch scratchBufferOffset:0];
             } else {
@@ -9027,13 +9101,26 @@ static NTSTATUS rt_build(void *p)
             }
             if (fence) [enc updateFence:fence];
             [enc endEncoding];
+            if (rt_err_info > 0) {
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusError) {
+                        static _Atomic u64 rtsaid;
+                        if (atomic_fetch_add(&rtsaid, 1) < 4) {
+                            fprintf(stderr, "macbox_metal: rt TLAS command buffer failed: code %ld, %s\n",
+                                    (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                            log_encoder_infos(done.error);
+                        }
+                    }
+                }];
+            }
             [cb commit];
             pthread_mutex_unlock(&submit_lock);
         } else {
             os_unfair_lock_lock(&rt_queue_lock);
             id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
-            cb = [bq commandBuffer];
+            cb = new_command_buffer(bq, 1, do_refit ? @"rt-blas-refit" : @"rt-blas-build");
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) enc.label = do_refit ? @"rt-blas-refit" : @"rt-blas-build";
             if (do_refit) {
                 [enc refitAccelerationStructure:as descriptor:desc destination:as scratchBuffer:scratch scratchBufferOffset:0];
             } else {
@@ -9046,7 +9133,14 @@ static NTSTATUS rt_build(void *p)
             }
             atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
-                (void)_cb;
+                if (rt_err_info > 0 && _cb.status == MTLCommandBufferStatusError) {
+                    static _Atomic u64 rbsaid;
+                    if (atomic_fetch_add(&rbsaid, 1) < 4) {
+                        fprintf(stderr, "macbox_metal: rt BLAS command buffer failed: code %ld, %s\n",
+                                (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
+                        log_encoder_infos(_cb.error);
+                    }
+                }
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
             [cb commit];
