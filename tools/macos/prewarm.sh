@@ -24,7 +24,17 @@ case "$TIMEOUT" in
 esac
 [ "$TIMEOUT" -gt 0 ] 2>/dev/null || { echo "macbox prewarm: MACBOX_PREWARM_TIMEOUT must be a positive number of seconds" >&2; exit 1; }
 LOG="$(mktemp -t macbox-prewarm.XXXXXX.log)"
-trap 'rm -f "$LOG"' EXIT
+PID=""
+cleanup() {
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        kill -TERM "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    rm -f "$LOG"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "macbox prewarm: launching with MACBOX_PREWARM_ALL=1 (timeout=${TIMEOUT}s)..."
 echo "macbox prewarm: waiting for title to create and compile all pipelines..."
