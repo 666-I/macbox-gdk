@@ -123,13 +123,16 @@ def parse_run_log(path):
                     data["stats_frame"].append(rec)
             elif "macbox_metal: residency churn" in line:
                 data["res_churn"].append(line)
-            elif "macbox_metal: gpu_hot/frame:" in line:
+            elif "macbox_metal: gpu_hot/frame" in line:
+                # The bridge prints `gpu_hot/frame (uniq_c=.. sum_c=..ms drop=..): comp=[..]` with
+                # `<hash>(<tx>x<ty>x<tz>,<dxil>B):<ms>ms(<encs>e/<disps>d)` per pipeline, or
+                # `multi:<ms>ms(<encs>e/<disps>d)` for encoders that ran several.
                 mc = re.search(r"comp=\[(.*?)\]", line)
                 if mc:
                     for tok in mc.group(1).split():
-                        m = re.match(r"([^:]+):([0-9.]+)ms\(([0-9.]+)(?:,([^)]+))?\)", tok)
+                        m = re.match(r"([^:(]+)(?:\(([^)]*)\))?:([0-9.]+)ms\(([0-9.]+)e/[0-9.]+d\)", tok)
                         if m:
-                            data["gpu_hot_comp"][m.group(1)].append((float(m.group(2)), float(m.group(3)), m.group(4) or ""))
+                            data["gpu_hot_comp"][m.group(1)].append((float(m.group(3)), float(m.group(4)), m.group(2) or ""))
                 mr = re.search(r"rend=\[(.*?)\]", line)
                 if mr:
                     for tok in mr.group(1).split():
