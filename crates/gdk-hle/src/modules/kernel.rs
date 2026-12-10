@@ -247,10 +247,12 @@ pub extern "C" fn exit(code: i32) -> ! {
 }
 
 /// The title ends the process: a frame capture under way (`MACBOX_RECORD`,
-/// docs/replay.md) gets to write down what it is in the middle of.
+/// docs/replay.md) gets to write down what it is in the middle of, and Metal
+/// tears down shared events and residency before termination.
 fn recorder_ending() {
     #[cfg(windows)]
     gdk_gpu::replay::record::ending();
+    gdk_gpu::shutdown();
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
@@ -271,6 +273,7 @@ pub extern "C" fn terminate() -> ! {
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    recorder_ending();
     host::abort()
 }
 

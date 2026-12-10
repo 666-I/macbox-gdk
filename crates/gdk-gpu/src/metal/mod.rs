@@ -20,7 +20,7 @@ pub(crate) mod texture;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,8 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
-    WaitArgs, WrapArgs,
+    Bridge, Call, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs,
+    ShutdownArgs, SubmitArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -52,10 +52,11 @@ pub(crate) struct Metal {
     presenting: Mutex<Presenting>,
 }
 
+static METAL: OnceLock<Option<Metal>> = OnceLock::new();
+
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
 pub(crate) fn metal() -> Option<&'static Metal> {
-    static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
         .get_or_init(|| match make() {
             Ok(metal) => Some(metal),
@@ -65,6 +66,19 @@ pub(crate) fn metal() -> Option<&'static Metal> {
             }
         })
         .as_ref()
+}
+
+/// Unblocks Metal shared events and ends residency before process exit so
+/// macOS never wedges `AGXDeviceUserClient` teardown. No-op if Metal was
+/// never initialized, and idempotent across repeated calls.
+pub(crate) fn shutdown() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(Some(m)) = METAL.get() {
+        m.shutdown();
+    }
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -614,6 +628,20 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Sampler, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// Runs [`Call::Shutdown`] to drain in-flight work, unblock shared events,
+    /// and end residency before process exit.
+    fn shutdown(&self) -> ShutdownArgs {
+        let mut a = ShutdownArgs::default();
+        // SAFETY: `ShutdownArgs` matches `struct shutdown_args` in `metal-bridge.sh`.
+        unsafe { self.bridge.call(Call::Shutdown, &mut a) };
+        a
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_for_test(&self) -> ShutdownArgs {
+        self.shutdown()
     }
 
     /// The pipeline archive's counters; with `flush`, after queued
