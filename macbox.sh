@@ -56,8 +56,10 @@ GPU, Shaders & Streaming:
   --prewarm                       Translate and compile every pipeline the title creates as it
                                   creates it (MACBOX_PREWARM_ALL=1). Run once after a rebuild that
                                   changed the shader translator, with the same flags you play with,
-                                  wait at the title screen until the log says
-                                  'host pipelines all made', then quit and play normally.
+                                  wait at the title screen until 'host pipelines all made'
+                                  stops coming back (it is logged after every batch, the first
+                                  within seconds), then quit and play normally.
+                                  tools/macos/prewarm.sh waits for that on its own.
 
 Paths & Caches:
   --cache-dir <dir>               Shader/pipeline cache dir (default: ~/Library/Caches/macbox-gdk/cache)
@@ -572,7 +574,8 @@ export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
 export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
 if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
     echo "macbox: prewarm: every pipeline the title creates is translated and compiled now;"
-    echo "macbox: prewarm: wait at the title screen for 'host pipelines all made', then quit and relaunch without --prewarm"
+    echo "macbox: prewarm: 'host pipelines all made' is logged after every batch; wait at the title screen until it stops"
+    echo "macbox: prewarm: coming back and the pipeline counts stop growing, then quit and relaunch without --prewarm"
 fi
 
 # Build gdk-run argument list while preserving any trailing `-- <title-args>` verbatim.
