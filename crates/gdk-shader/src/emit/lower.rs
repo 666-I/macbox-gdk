@@ -3089,17 +3089,20 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
-        let flushed = self.known.flushed.contains(&f);
+        let flushed = self.is_flushed(f);
+        let finite = self.is_finite(f);
+        let bounded = self.is_bounded(f);
+        let mut non_neg = self.is_non_neg(f);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
+            non_neg = true;
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            non_neg = false;
         }
-        if flushed {
-            self.note_flushed(f);
-        }
+        self.note_float_props(f, flushed, finite, bounded, non_neg);
         Ok(f)
     }
 
@@ -3591,24 +3594,15 @@ impl<'a> Lower<'a> {
     }
 
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
-    /// as zero, so the test is on the exponent bits rather than a float
-    /// compare (whose result would depend on the host's denormal mode).
+    /// as zero, so the test is on the exponent bits (or `fcmp oeq` on Apple
+    /// GPUs where denormals compare equal to zero).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         if let Some(r) = self.legacy_mul_known(a, b) {
             return r;
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let exp = self.s.m.i32(0x7F80_0000);
-        let izero = self.s.m.i32(0);
-        let is_zero = |l: &mut Self, v: V| {
-            let bits = l.as_int(v);
-            let e = l.s.m.bin(c, Bin::And, bits, exp);
-            l.s.m.cmp(c, pred::EQ, e, izero)
-        };
-        let az = is_zero(self, a);
-        let bz = is_zero(self, b);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = self.legacy_zero_cond(a, b);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, z, zero, m)
     }
@@ -3908,36 +3902,16 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        // The host flushes its float arithmetic's denormal results (Apple GPUs).
-        if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
-            self.note_flushed(f);
-        }
-        let mut f = f;
-        match v.omod {
-            0 => {}
-            k => {
-                // On the flushed result; a zero or denormal product comes out
-                // +0 (measured on RDNA2 with IEEE mode off).
-                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                let c = self.cur;
-                let k = self.s.m.f32(factor.to_bits());
-                let r = self.ftz(f);
-                let r = self.s.m.bin(c, Bin::Mul, r, k);
-                let x = self.as_int(r);
-                let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-                let e = self.s.m.bin(c, Bin::And, x, exp);
-                let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
-                let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
-                self.note_flushed(f);
-            }
-        }
+        let mut f = self.apply_omod_and_flush(f, v.omod);
         if v.clamp {
             f = self.saturate_known(f);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
+        if self.write_f_guarded(inst, reg, f, guard) {
+            return Ok(());
+        }
         let x = self.as_int(f);
         self.write(inst, Reg::V(reg), x, guard);
         if guard.is_none()
@@ -7321,12 +7295,28 @@ impl<'a> Lower<'a> {
                     "v_max_f32" => self.max_min_for(inst, true, a, bb),
                     _ => self.max_min_for(inst, false, a, bb),
                 };
+                if matches!(name, "v_max_f32" | "v_min_f32") {
+                    if self.is_bounded(a) && self.is_bounded(bb) {
+                        self.known.bounded.insert(r);
+                        self.known.finite.insert(r);
+                    } else if self.is_finite(a) && self.is_finite(bb) {
+                        self.known.finite.insert(r);
+                    }
+                    if self.is_non_neg(a) && self.is_non_neg(bb) {
+                        self.known.non_neg.insert(r);
+                    }
+                } else if self.is_bounded(a) && self.is_bounded(bb) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
@@ -7354,6 +7344,9 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(acc) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
@@ -7366,11 +7359,23 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.max_min3_for(inst, name, a, bb, cc);
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+                    self.known.bounded.insert(r);
+                    self.known.finite.insert(r);
+                } else if self.is_finite(a) && self.is_finite(bb) && self.is_finite(cc) {
+                    self.known.finite.insert(r);
+                }
+                if self.is_non_neg(a) && self.is_non_neg(bb) && self.is_non_neg(cc) {
+                    self.known.non_neg.insert(r);
+                }
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
@@ -8025,13 +8030,20 @@ impl<'a> Lower<'a> {
         };
         let h = self.half_src(inst, k)?;
         let mut f = self.f16_to_f32(self.cur, h);
+        let flushed = self.is_flushed(f);
+        let finite = self.is_finite(f);
+        let bounded = self.is_bounded(f);
+        let mut non_neg = self.is_non_neg(f);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
+            non_neg = true;
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            non_neg = false;
         }
+        self.note_float_props(f, flushed, finite, bounded, non_neg);
         Ok(f)
     }
 
