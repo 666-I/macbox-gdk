@@ -808,10 +808,12 @@ impl PadRearm {
 mod helper {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock, mpsc};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputEnable};
+    use windows_sys::Win32::UI::Input::XboxController::{
+        XINPUT_STATE, XInputEnable, XInputGetState,
+    };
 
     pub(super) type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
 
@@ -867,6 +869,22 @@ mod helper {
             std::thread::Builder::new()
                 .name("pad rearm".into())
                 .spawn(move || {
+                    // Wine's `setupapi.dll` (`create_device`) writes
+                    // `devinst_table_size = 256` before `calloc` stores
+                    // `devinst_table`, with no lock. If `xinput1_4.dll` and
+                    // `xinput1_3.dll` run their initial `SetupDiGetClassDevsW`
+                    // concurrently, the second thread dereferences a NULL
+                    // `devinst_table` (`setupapi+0x2b16a`). Prime `xinput1_4`
+                    // first — its `InitOnceExecuteOnce` blocks until its first
+                    // `update_controller_list` completes — then stagger the
+                    // second module by half of Wine's 2 s HID poll interval so
+                    // periodic scans stay out of phase too.
+                    let mut prime = XINPUT_STATE::default();
+                    // SAFETY: plain query into valid stack storage.
+                    unsafe {
+                        XInputGetState(0, &mut prime);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
                     let _ = module.set(load_second());
                     // `XInputEnable(TRUE)` issues each pad's next read from
                     // this thread, and Wine cancels the reads of a thread
