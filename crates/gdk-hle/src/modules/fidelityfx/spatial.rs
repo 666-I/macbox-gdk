@@ -327,10 +327,10 @@ mod tests {
 
     #[test]
     fn native_renders_every_quality_at_output_size() {
-        assert_eq!(ratio_for(3, false), Some(2.0));
-        assert_eq!(ratio_for(3, true), Some(1.0));
-        assert_eq!(ratio_for(4, true), Some(1.0));
-        assert_eq!(ratio_for(5, true), None);
+        assert_eq!(ratio_for(3, false, 1.0), Some(2.0));
+        assert_eq!(ratio_for(3, true, 1.0), Some(1.0));
+        assert_eq!(ratio_for(4, true, 1.0), Some(1.0));
+        assert_eq!(ratio_for(5, true, 1.0), None);
     }
 
     #[test]
