@@ -1414,12 +1414,18 @@ static CGSize fit_layer(void)
 // Native AppKit relative mouse-look capture (`MACBOX_MOUSE_PAD`, on unless 0):
 // clicking inside the game window hides the cursor and disassociates cursor
 // position so `event.deltaX/deltaY` deliver true sub-pixel relative motion
-// without screen-edge clamping; Esc, F8, or losing window focus releases it.
+// without screen-edge clamping; F8, Option+Esc, any Cmd shortcut, Mission
+// Control / Spotlight overlays, trackpad gestures, Space switches, or losing
+// window focus releases it.
 static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
 static double mouse_dx, mouse_dy, mouse_scroll_y;
 static uint32_t mouse_held, mouse_pressed;
-static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
+static _Atomic int mouse_captured;
+static _Atomic uint32_t mouse_window_id;
+static _Atomic uint64_t mouse_capture_gen;
+static int mouse_cursor_hidden, mouse_monitor_installed;
 static __weak NSWindow *mouse_window;
+static dispatch_source_t mouse_guard_timer;
 
 static int mouse_pad_enabled(void)
 {
@@ -1431,17 +1437,109 @@ static int mouse_pad_enabled(void)
     return on;
 }
 
-static void set_mouse_captured_main(int on)
+static NSWindow *mouse_resolve_window_main(void)
 {
-    if (on && !mouse_captured) {
-        mouse_captured = 1;
+    NSWindow *gw = mouse_window;
+    if (!gw && metal_view) {
+        NSView *v = (__bridge NSView *)metal_view;
+        if ([v isKindOfClass:[NSView class]]) {
+            gw = v.window;
+            mouse_window = gw;
+        }
+    }
+    if (gw && gw.windowNumber > 0) atomic_store(&mouse_window_id, (uint32_t)gw.windowNumber);
+    return gw;
+}
+
+static int mouse_system_overlay_active(CGWindowID game_wid)
+{
+    CGWindowListOption opts = kCGWindowListExcludeDesktopElements
+        | (game_wid ? kCGWindowListOptionOnScreenAboveWindow : kCGWindowListOptionOnScreenOnly);
+    NSArray *wins = CFBridgingRelease(CGWindowListCopyWindowInfo(opts, game_wid));
+    for (NSDictionary *w in wins) {
+        NSString *owner = w[(id)kCGWindowOwnerName];
+        if (!owner) continue;
+        CGRect r = CGRectZero;
+        if ([owner isEqualToString:@"WindowManager"]) {
+            // Mission Control / App Expose (ExposeShieldWindow at layer 19 on macOS 15+).
+            int layer = [w[(id)kCGWindowLayer] intValue];
+            if (layer >= 18 && CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(id)kCGWindowBounds], &r)) {
+                if (r.size.width >= 400.0 && r.size.height >= 200.0) return 1;
+            }
+        } else if ([owner isEqualToString:@"Dock"]) {
+            // Strictly layer 18 (legacy Expose); never layer 20 (kCGDockWindowLevel),
+            // which is the always-on-screen normal Dock when auto-hide is off.
+            int layer = [w[(id)kCGWindowLayer] intValue];
+            if (layer == 18 && CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(id)kCGWindowBounds], &r)) {
+                if (r.size.width >= 400.0 && r.size.height >= 200.0) return 1;
+            }
+        } else if ([owner isEqualToString:@"Spotlight"]) {
+            if (CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(id)kCGWindowBounds], &r)
+                && r.size.width >= 200.0 && r.size.height >= 40.0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void mouse_release_atexit(void)
+{
+    if (atomic_load(&mouse_captured)) CGAssociateMouseAndMouseCursorPosition(true);
+}
+
+static void set_mouse_captured_main(int on, const char *reason);
+
+static void mouse_guard_stop_main(void)
+{
+    if (mouse_guard_timer) {
+        dispatch_source_cancel(mouse_guard_timer);
+        mouse_guard_timer = nil;
+    }
+}
+
+static void mouse_guard_start_main(void)
+{
+    if (mouse_guard_timer) return;
+    // Poll off the main queue so CGWindowListCopyWindowInfo (~1-2 ms WindowServer IPC)
+    // never stalls AppKit event delivery, and only hop back to main when an overlay appears.
+    dispatch_source_t t = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), 150 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{
+        if (!atomic_load(&mouse_captured)) return;
+        uint64_t gen = atomic_load(&mouse_capture_gen);
+        CGWindowID wid = (CGWindowID)atomic_load(&mouse_window_id);
+        if (mouse_system_overlay_active(wid)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (atomic_load(&mouse_captured) && atomic_load(&mouse_capture_gen) == gen) {
+                    set_mouse_captured_main(0, "system-overlay");
+                }
+            });
+        }
+    });
+    mouse_guard_timer = t;
+    dispatch_resume(t);
+}
+
+static void set_mouse_captured_main(int on, const char *reason)
+{
+    int was = atomic_load(&mouse_captured);
+    if (on && !was) {
+        mouse_resolve_window_main();
+        atomic_fetch_add(&mouse_capture_gen, 1);
+        atomic_store(&mouse_captured, 1);
         CGAssociateMouseAndMouseCursorPosition(false);
         if (!mouse_cursor_hidden) {
             [NSCursor hide];
             mouse_cursor_hidden = 1;
         }
-    } else if (!on && mouse_captured) {
-        mouse_captured = 0;
+        mouse_guard_start_main();
+        fprintf(stderr, "macbox_metal: cursor capture ON (%s)\n", reason ?: "?");
+    } else if (!on && was) {
+        atomic_fetch_add(&mouse_capture_gen, 1);
+        atomic_store(&mouse_captured, 0);
+        mouse_guard_stop_main();
         CGAssociateMouseAndMouseCursorPosition(true);
         if (mouse_cursor_hidden) {
             [NSCursor unhide];
@@ -1454,6 +1552,7 @@ static void set_mouse_captured_main(int on)
         mouse_held = 0;
         mouse_pressed = 0;
         os_unfair_lock_unlock(&mouse_lock);
+        fprintf(stderr, "macbox_metal: cursor capture OFF (%s)\n", reason ?: "?");
     }
 }
 
@@ -1461,24 +1560,65 @@ static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed) return;
     mouse_monitor_installed = 1;
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *win = [view isKindOfClass:[NSView class]] ? view.window : nil;
-    mouse_window = win;
+    atexit(mouse_release_atexit);
+    mouse_resolve_window_main();
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:NSApplicationWillResignActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    fprintf(stderr, "macbox_metal: app focus lost (will-resign-active)\n");
+                    set_mouse_captured_main(0, "will-resign-active");
+                }];
     [nc addObserverForName:NSApplicationDidResignActiveNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
-                    set_mouse_captured_main(0);
+                    set_mouse_captured_main(0, "did-resign-active");
                 }];
-    if (win) {
-        [nc addObserverForName:NSWindowDidResignKeyNotification
-                        object:win
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification *note) {
-                        set_mouse_captured_main(0);
-                    }];
-    }
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    fprintf(stderr, "macbox_metal: app focus gained\n");
+                }];
+    void (^winReleaseBlock)(NSNotification *, const char *) = ^(NSNotification *note, const char *why) {
+        NSWindow *gw = mouse_resolve_window_main();
+        if ([note.object isKindOfClass:[NSWindow class]] && gw && note.object != gw) return;
+        set_mouse_captured_main(0, why);
+    };
+    [nc addObserverForName:NSWindowDidResignKeyNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    NSWindow *gw = mouse_resolve_window_main();
+                    if ([note.object isKindOfClass:[NSWindow class]] && gw && note.object != gw) return;
+                    fprintf(stderr, "macbox_metal: window focus lost (resign-key)\n");
+                    set_mouse_captured_main(0, "resign-key");
+                }];
+    [nc addObserverForName:NSWindowDidBecomeKeyNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    NSWindow *gw = mouse_resolve_window_main();
+                    if ([note.object isKindOfClass:[NSWindow class]] && gw && note.object != gw) return;
+                    fprintf(stderr, "macbox_metal: window focus gained (become-key)\n");
+                }];
+    [nc addObserverForName:NSWindowWillMiniaturizeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) { winReleaseBlock(note, "miniaturize"); }];
+    [nc addObserverForName:NSWindowWillCloseNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) { winReleaseBlock(note, "window-close"); }];
+    [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    set_mouse_captured_main(0, "space-change");
+                }];
     NSEventMask mask = NSEventMaskMouseMoved
         | NSEventMaskLeftMouseDragged
         | NSEventMaskRightMouseDragged
@@ -1490,27 +1630,30 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskOtherMouseDown
         | NSEventMaskOtherMouseUp
         | NSEventMaskScrollWheel
+        | NSEventMaskSwipe
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         if (!mouse_pad_enabled()) return event;
-        NSWindow *gw = mouse_window;
-        if (!gw && metal_view) {
-            NSView *v = (__bridge NSView *)metal_view;
-            if ([v isKindOfClass:[NSView class]]) {
-                gw = v.window;
-                mouse_window = gw;
-            }
-        }
+        NSWindow *gw = mouse_resolve_window_main();
         NSEventType type = event.type;
+        int captured = atomic_load(&mouse_captured);
+        if (type == NSEventTypeSwipe) {
+            if (captured) set_mouse_captured_main(0, "gesture");
+            return event;
+        }
         if (type == NSEventTypeKeyDown) {
             unsigned short kc = event.keyCode;
-            if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
-                if (mouse_captured) set_mouse_captured_main(0);
+            NSEventModifierFlags mods = event.modifierFlags;
+            if (mods & NSEventModifierFlagCommand) {
+                if (captured) set_mouse_captured_main(0, "cmd-shortcut");
+            } else if (kc == 53 && (mods & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
+                if (captured) set_mouse_captured_main(0, "option-esc");
             } else if (kc == 100) { // F8 toggles capture
-                if (mouse_captured) {
-                    set_mouse_captured_main(0);
+                if (captured) {
+                    set_mouse_captured_main(0, "f8");
                 } else if (gw && gw.isKeyWindow && NSApp.isActive) {
-                    set_mouse_captured_main(1);
+                    CGWindowID wid = gw.windowNumber > 0 ? (CGWindowID)gw.windowNumber : kCGNullWindowID;
+                    if (!mouse_system_overlay_active(wid)) set_mouse_captured_main(1, "f8");
                 }
             }
             return event;
@@ -1534,22 +1677,24 @@ static void install_mouse_monitor_main(void)
             return event;
         }
         if (type == NSEventTypeLeftMouseDown) {
-            if (mouse_captured) {
+            if (captured) {
                 os_unfair_lock_lock(&mouse_lock);
                 mouse_held |= 1u;
                 mouse_pressed |= 1u;
                 os_unfair_lock_unlock(&mouse_lock);
-            } else if (gw && event.window == gw && gw.isKeyWindow && NSApp.isActive) {
+            } else if (gw && event.window == gw && gw.isKeyWindow && NSApp.isActive
+                && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl))) {
+                CGWindowID wid = gw.windowNumber > 0 ? (CGWindowID)gw.windowNumber : kCGNullWindowID;
                 NSView *cv = gw.contentView;
                 NSPoint pt = cv ? [cv convertPoint:event.locationInWindow fromView:nil] : NSZeroPoint;
-                if (cv && NSPointInRect(pt, cv.bounds)) {
-                    set_mouse_captured_main(1);
+                if (cv && NSPointInRect(pt, cv.bounds) && !mouse_system_overlay_active(wid)) {
+                    set_mouse_captured_main(1, "click");
                 }
             }
             return event;
         }
         if (type == NSEventTypeRightMouseDown) {
-            if (mouse_captured) {
+            if (captured) {
                 os_unfair_lock_lock(&mouse_lock);
                 mouse_held |= 2u;
                 mouse_pressed |= 2u;
@@ -1558,7 +1703,7 @@ static void install_mouse_monitor_main(void)
             return event;
         }
         if (type == NSEventTypeOtherMouseDown) {
-            if (mouse_captured) {
+            if (captured) {
                 os_unfair_lock_lock(&mouse_lock);
                 mouse_held |= 4u;
                 mouse_pressed |= 4u;
@@ -1566,9 +1711,9 @@ static void install_mouse_monitor_main(void)
             }
             return event;
         }
-        if (!mouse_captured) return event;
+        if (!captured) return event;
         if (gw && (!gw.isKeyWindow || !NSApp.isActive)) {
-            set_mouse_captured_main(0);
+            set_mouse_captured_main(0, "inactive");
             return event;
         }
         if (type == NSEventTypeScrollWheel) {
@@ -8582,7 +8727,7 @@ static NTSTATUS poll_mouse(void *p)
     a->dy = mouse_dy;
     a->scroll_y = mouse_scroll_y;
     a->buttons = (u64)(mouse_held | mouse_pressed);
-    a->captured = (u64)mouse_captured;
+    a->captured = (u64)atomic_load(&mouse_captured);
     mouse_dx = 0.0;
     mouse_dy = 0.0;
     mouse_scroll_y = 0.0;
@@ -8599,6 +8744,7 @@ struct poll_gamepad_args {
     double lt, rt, lx, ly, rx, ry;
 };
 static int gc_inited = 0;
+static _Atomic uint32_t gc_connected_mask;
 static NTSTATUS poll_gamepad(void *p)
 {
     struct poll_gamepad_args *a = p;
@@ -8614,10 +8760,12 @@ static NTSTATUS poll_gamepad(void *p)
         }
         NSArray<GCController *> *list = [GCController controllers];
         u64 idx = 0;
+        NSString *matched_name = nil;
         for (GCController *ctrl in list) {
             GCExtendedGamepad *gp = ctrl.extendedGamepad;
             if (!gp) continue;
             if (idx++ != a->slot) continue;
+            matched_name = ctrl.vendorName ?: ctrl.productCategory ?: @"controller";
             u64 b = 0;
             if (gp.buttonMenu.pressed) b |= 0x1;
             if (gp.buttonOptions.pressed) b |= 0x2;
@@ -8647,6 +8795,21 @@ static NTSTATUS poll_gamepad(void *p)
             a->ry = (double)gp.rightThumbstick.yAxis.value;
             a->connected = 1;
             break;
+        }
+        if (a->slot < 32) {
+            uint32_t bit = 1u << (uint32_t)a->slot;
+            uint32_t prev = atomic_load_explicit(&gc_connected_mask, memory_order_relaxed);
+            if (a->connected && !(prev & bit)) {
+                if ((atomic_fetch_or(&gc_connected_mask, bit) & bit) == 0) {
+                    fprintf(stderr, "macbox_metal: gamepad slot %llu connected (%s)\n",
+                            (unsigned long long)a->slot, matched_name.UTF8String ?: "controller");
+                }
+            } else if (!a->connected && (prev & bit)) {
+                if ((atomic_fetch_and(&gc_connected_mask, ~bit) & bit) != 0) {
+                    fprintf(stderr, "macbox_metal: gamepad slot %llu disconnected\n",
+                            (unsigned long long)a->slot);
+                }
+            }
         }
     }
     return 0;
