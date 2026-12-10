@@ -108,29 +108,12 @@ fn lowered() -> lower::Lowered {
 fn shader() -> HostShader {
     let lowered = lowered();
     HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
         static_samplers: lowered
             .samplers
             .iter()
             .map(|&w| super::StaticSampler::from_words(w))
             .collect(),
-        samplers: lowered.samplers,
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
+        ..crate::emit::test_host_shader(lowered, HwStage::Cs)
     }
 }
 
