@@ -25,7 +25,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB), enables native Apple Metal + PC keyboard/mouse controls, and keeps your shader cache cleanly pruned on your main SSD:
+`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and keeps your shader cache cleanly pruned on your main SSD:
 
 ```bash
 # Easiest: opens a macOS file picker (and remembers your last title next time!)
