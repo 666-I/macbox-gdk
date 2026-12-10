@@ -121,7 +121,7 @@ static NTSTATUS submit(void *p)
         u64 cur_vb_buf[32] = {0}, cur_vb_off[32] = {0}, cur_vb_str[32] = {0};
         uint8_t cur_vb_set[32] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
-        int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0, in_shadow_sync = 0;
+        int compute_dirty = 0, typed_read_inval_pending = 0, buf_wrote_since_tex_bar = 0, render_dirty = 0, rect_expanded_next = 0, in_shadow_sync = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
         // - default (`0`): full `MTLDispatchTypeConcurrent` (only explicit
         //   D3D12 barriers synchronize dispatches; independent dispatches
@@ -287,7 +287,17 @@ static NTSTATUS submit(void *p)
         struct metal_barrier_batch rbar_clean = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; typed_read_inval_pending = 0; buf_wrote_since_tex_bar = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define FLUSH_TYPED_READ_INVAL(hdr) do { \
+            if (__builtin_expect(typed_read_inval_pending, 0) && compute \
+                && (!((hdr) & K_DISPATCH_HAS_WRITE_MASK) || ((hdr) & K_DISPATCH_READ_TYPED))) { \
+                fn_c_bar(compute, sel_c_bar, MTLBarrierScopeTextures); \
+                st_bc++; st_bc_narrow++; \
+                compute_dirty &= ~6; \
+                typed_read_inval_pending = 0; \
+                buf_wrote_since_tex_bar = 0; \
+            } \
+        } while (0)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
@@ -560,9 +570,12 @@ static NTSTATUS submit(void *p)
                             fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
                             st_bc_imp++;
                             compute_dirty = 0;
+                            typed_read_inval_pending = 0;
+                            buf_wrote_since_tex_bar = 0;
                         }
                         GPROF_SPLIT_COMPUTE(o[8]);
                         COMPUTE
+                        FLUSH_TYPED_READ_INVAL(header);
                         st_icu1++;
                         if (cur_cpipe != o[8]) {
                             fn_c_pipe(compute, sel_c_pipe, OBJ(o[8]));
@@ -593,11 +606,14 @@ static NTSTATUS submit(void *p)
                         st_icc += 1;
                         if (header & K_DISPATCH_HAS_WRITE_MASK) {
                             int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
-                                      | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                                      | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
+                                      | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                             compute_dirty |= wmask;
+                            if (wmask & 1) buf_wrote_since_tex_bar = 1;
                             if (wmask) compute_wrote_since_enc = 1;
                         } else {
-                            compute_dirty = 3;
+                            compute_dirty = 7;
+                            buf_wrote_since_tex_bar = 1;
                             compute_wrote_since_enc = 1;
                         }
                         break;
@@ -666,7 +682,12 @@ static NTSTATUS submit(void *p)
                                 si += sl;
                             }
                             ERR_AUX_COMPUTE("aux:clamp-c");
-                            if (compute_dirty & 1) {
+                            if (compute_dirty & 4) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                compute_dirty = 0;
+                                typed_read_inval_pending = 0;
+                                buf_wrote_since_tex_bar = 0;
+                            } else if (compute_dirty & 1) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 compute_dirty &= ~1;
                             }
@@ -689,7 +710,10 @@ static NTSTATUS submit(void *p)
                         fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
                         st_bc_imp++;
                         compute_dirty = 0;
+                        typed_read_inval_pending = 0;
+                        buf_wrote_since_tex_bar = 0;
                     }
+                    FLUSH_TYPED_READ_INVAL(header);
                     if (o[5] == 0 && records == 1) st_icu1++;
                     if (cur_cpipe != o[8]) {
                         fn_c_pipe(compute, sel_c_pipe, OBJ(o[8]));
@@ -722,11 +746,14 @@ static NTSTATUS submit(void *p)
                     st_icc += records;
                     if (header & K_DISPATCH_HAS_WRITE_MASK) {
                         int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
-                                  | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                                  | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
+                                  | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                         compute_dirty |= wmask;
+                        if (wmask & 1) buf_wrote_since_tex_bar = 1;
                         if (wmask) compute_wrote_since_enc = 1;
                     } else {
-                        compute_dirty = 3;
+                        compute_dirty = 7;
+                        buf_wrote_since_tex_bar = 1;
                         compute_wrote_since_enc = 1;
                     }
                     break;
@@ -787,14 +814,22 @@ static NTSTATUS submit(void *p)
                         st_bc_skip++;
                     } else {
                         MTLBarrierScope iscope = 0;
-                        if (compute_dirty & 1) iscope |= MTLBarrierScopeBuffers;
-                        if (compute_dirty & 2) iscope |= MTLBarrierScopeTextures;
-                        if (compute_dirty != 3) st_bc_narrow++;
+                        int reads_typed = !(header & K_DISPATCH_HAS_WRITE_MASK) || (header & K_DISPATCH_READ_TYPED);
+                        if (compute_dirty & 5) iscope |= MTLBarrierScopeBuffers;
+                        if ((compute_dirty & 6) || (reads_typed && (typed_read_inval_pending || (compute_dirty & 1)))) {
+                            iscope |= MTLBarrierScopeTextures;
+                        }
+                        if (iscope != (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) st_bc_narrow++;
                         fn_c_bar(compute, sel_c_bar, iscope);
                         st_bc_imp++;
                         compute_dirty = 0;
+                        if (iscope & MTLBarrierScopeTextures) {
+                            typed_read_inval_pending = 0;
+                            buf_wrote_since_tex_bar = 0;
+                        }
                     }
                 }
+                FLUSH_TYPED_READ_INVAL(header);
                 if (cur_cpipe != o[0]) {
                     fn_c_pipe(compute, sel_c_pipe, OBJ(o[0]));
                     cur_cpipe = o[0];
@@ -824,11 +859,14 @@ static NTSTATUS submit(void *p)
                 st_disp++;
                 if (header & K_DISPATCH_HAS_WRITE_MASK) {
                     int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
-                              | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0);
+                              | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
+                              | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                     compute_dirty |= wmask;
+                    if (wmask & 1) buf_wrote_since_tex_bar = 1;
                     if (wmask) compute_wrote_since_enc = 1;
                 } else {
-                    compute_dirty = 3;
+                    compute_dirty = 7;
+                    buf_wrote_since_tex_bar = 1;
                     compute_wrote_since_enc = 1;
                 }
                 break;
@@ -848,88 +886,150 @@ static NTSTATUS submit(void *p)
                         bres[ri] = obj;
                     }
                 }
-                if (compute && compute_dirty) {
+                if (compute && (compute_dirty || (header & K_BARRIER_TYPED_TEX))) {
+                    int rbar_scope = 0;
                     if (header & K_BARRIER_NO_COMPUTE) {
                         st_bc_skip++;
-                    } else {
-                        int wanted = (header & K_BARRIER_SCOPE_TEX_ONLY) ? 2
-                            : ((header & K_BARRIER_SCOPE_BUF_ONLY) ? 1 : 3);
-                        int eff = compute_dirty & wanted;
-                        if (eff == 0) {
-                            st_bc_skip++;
-                        } else if (n_res) {
-                            struct metal_barrier_batch batch = {0};
-                            for (u64 ri = 0; ri < n_res; ri++)
-                                metal_barrier_add(&batch, (uintptr_t)(__bridge void *)bres[ri]);
-                            int batch_scope = wanted;
-                            int subsumed = 0;
-                            // Only batch within an uninterrupted barrier run. Render
-                            // and blit barriers have side effects outside this path.
-                            if (!render && !blit) {
-                                while (at + len < a->words) {
-                                    u64 nh = w[at + len], nl = (nh >> 16) & 0xffff;
-                                    if ((nh & 0xffff) != K_BARRIER || !nl ||
-                                        nl > 9 || nl > a->words - (at + len)) break;
-                                    if (!(nh & K_BARRIER_NO_COMPUTE)) {
-                                        int nwanted = (nh & K_BARRIER_SCOPE_TEX_ONLY) ? 2
-                                            : ((nh & K_BARRIER_SCOPE_BUF_ONLY) ? 1 : 3);
-                                        int neff = compute_dirty & nwanted;
-                                        if (nl == 1) {
-                                            // Leave the covering barrier in the stream so
-                                            // its normal scope/dirty handling still runs.
-                                            subsumed = metal_barrier_scope_covers(neff, batch_scope);
-                                            break;
-                                        }
-                                        if (neff) {
-                                            size_t prior_count = batch.count;
-                                            const u64 *no = w + at + len + 1;
-                                            int valid = 1;
-                                            for (u64 ri = 0; ri < nl - 1; ri++) {
-                                                __unsafe_unretained id obj = OBJ(no[ri]);
-                                                if (!metal_barrier_add(&batch, (uintptr_t)(__bridge void *)obj)) {
-                                                    valid = 0;
-                                                    break;
-                                                }
-                                            }
-                                            if (!valid) {
-                                                batch.count = prior_count;
-                                                break;
-                                            }
-                                            batch_scope |= nwanted;
-                                        }
-                                    }
-                                    if (!(nh & K_BARRIER_NO_IND)) ind_c_saw_barrier = 1;
-                                    if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
-                                        render_barrier_pending = 1;
-                                    len += nl;
-                                    st_bc_skip++;
-                                }
-                            }
-                            __unsafe_unretained id<MTLResource> pending[METAL_BARRIER_BATCH_MAX];
-                            size_t n_pending = 0;
-                            if (!subsumed) {
-                                for (size_t i = 0; i < batch.count; i++) {
-                                    uintptr_t resource = batch.resources[i];
-                                    if (metal_barrier_contains(&rbar_clean, resource)) continue;
-                                    pending[n_pending++] = (__bridge id<MTLResource>)(void *)resource;
-                                    metal_barrier_add(&rbar_clean, resource);
-                                }
-                            }
-                            if (n_pending) {
-                                fn_c_rbar(compute, sel_c_rbar, pending, (NSUInteger)n_pending);
-                                st_bc++;
-                                st_bc_res++;
+                    } else if (header & K_BARRIER_SCOPE_TEX_ONLY) {
+                        if (compute_dirty & 6) {
+                            if (n_res && !(compute_dirty & 4)) {
+                                rbar_scope = 2;
                             } else {
-                                st_bc_skip++;
+                                fn_c_bar(compute, sel_c_bar, MTLBarrierScopeTextures);
+                                st_bc++;
+                                st_bc_narrow++;
+                                compute_dirty &= ~6;
+                                typed_read_inval_pending = 0;
+                                buf_wrote_since_tex_bar = 0;
                             }
                         } else {
-                            MTLBarrierScope scope = 0;
-                            if (eff & 1) scope |= MTLBarrierScopeBuffers;
-                            if (eff & 2) scope |= MTLBarrierScopeTextures;
-                            if (eff != 3) st_bc_narrow++;
+                            st_bc_skip++;
+                        }
+                    } else if (header & K_BARRIER_SCOPE_BUF_ONLY) {
+                        if (compute_dirty & 4) {
+                            // A prior typed-buffer UAV wrote via the texture cache: flush both
+                            // caches unconditionally even if `K_BARRIER_TYPED_TEX` was missed at
+                            // command-list recording time before `sync_heaps()` materialized the view.
+                            fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+                            st_bc++;
+                            compute_dirty = 0;
+                            typed_read_inval_pending = 0;
+                            buf_wrote_since_tex_bar = 0;
+                        } else if (compute_dirty & 1) {
+                            if (n_res && !(header & K_BARRIER_TYPED_TEX)) {
+                                rbar_scope = 1;
+                            } else {
+                                fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
+                                st_bc++;
+                                st_bc_narrow++;
+                                compute_dirty &= ~1;
+                            }
+                            if (header & K_BARRIER_TYPED_TEX) {
+                                // Defer texture-cache invalidation until a typed-buffer reader runs.
+                                typed_read_inval_pending = 1;
+                            }
+                        } else {
+                            if ((header & K_BARRIER_TYPED_TEX) && buf_wrote_since_tex_bar) {
+                                typed_read_inval_pending = 1;
+                            }
+                            st_bc_skip++;
+                        }
+                    } else {
+                        MTLBarrierScope scope = 0;
+                        if (compute_dirty & 5) scope |= MTLBarrierScopeBuffers;
+                        if (compute_dirty & 6) scope |= MTLBarrierScopeTextures;
+                        if (scope == 0) {
+                            st_bc_skip++;
+                        } else if (n_res && !(compute_dirty & 4)) {
+                            // Preserve per-resource narrowing even while `typed_read_inval_pending`
+                            // is armed; `FLUSH_TYPED_READ_INVAL` still fires before typed readers.
+                            rbar_scope = ((scope & MTLBarrierScopeBuffers) ? 1 : 0)
+                                | ((scope & MTLBarrierScopeTextures) ? 2 : 0);
+                        } else {
+                            if (scope != (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) st_bc_narrow++;
                             fn_c_bar(compute, sel_c_bar, scope);
                             st_bc++;
-                            compute_dirty &= ~eff;
+                            if (scope & MTLBarrierScopeBuffers) compute_dirty &= ~1;
+                            if (scope & MTLBarrierScopeTextures) {
+                                compute_dirty &= ~6;
+                                typed_read_inval_pending = 0;
+                                buf_wrote_since_tex_bar = 0;
+                            } else if (scope & MTLBarrierScopeBuffers) {
+                                // Global barrier narrowed to Buffers: defer texture-cache invalidation
+                                // in case a later typed-buffer reader aliases a written buffer.
+                                typed_read_inval_pending = 1;
+                            }
+                        }
+                    }
+                    if (rbar_scope) {
+                        struct metal_barrier_batch batch = {0};
+                        for (u64 ri = 0; ri < n_res; ri++)
+                            metal_barrier_add(&batch, (uintptr_t)(__bridge void *)bres[ri]);
+                        int batch_scope = rbar_scope;
+                        int subsumed = 0;
+                        // Only batch within an uninterrupted barrier run. Render, blit,
+                        // and `K_BARRIER_TYPED_TEX` barriers have side effects outside this path.
+                        if (!render && !blit) {
+                            while (at + len < a->words) {
+                                u64 nh = w[at + len], nl = (nh >> 16) & 0xffff;
+                                if ((nh & 0xffff) != K_BARRIER || !nl ||
+                                    nl > 9 || nl > a->words - (at + len)) break;
+                                if (nh & K_BARRIER_TYPED_TEX) break;
+                                if (!(nh & K_BARRIER_NO_COMPUTE)) {
+                                    int nwanted = (nh & K_BARRIER_SCOPE_TEX_ONLY) ? 2
+                                        : ((nh & K_BARRIER_SCOPE_BUF_ONLY) ? 1 : 3);
+                                    int neff = (nwanted == 2)
+                                        ? ((compute_dirty & 6) ? 2 : 0)
+                                        : ((nwanted == 1)
+                                            ? ((compute_dirty & 4) ? 3 : (compute_dirty & 1))
+                                            : (((compute_dirty & 5) ? 1 : 0) | ((compute_dirty & 6) ? 2 : 0)));
+                                    if (nl == 1) {
+                                        // Leave the covering barrier in the stream so
+                                        // its normal scope/dirty handling still runs.
+                                        subsumed = metal_barrier_scope_covers(neff, batch_scope);
+                                        break;
+                                    }
+                                    if (neff) {
+                                        size_t prior_count = batch.count;
+                                        const u64 *no = w + at + len + 1;
+                                        int valid = 1;
+                                        for (u64 ri = 0; ri < nl - 1; ri++) {
+                                            __unsafe_unretained id obj = OBJ(no[ri]);
+                                            if (!metal_barrier_add(&batch, (uintptr_t)(__bridge void *)obj)) {
+                                                valid = 0;
+                                                break;
+                                            }
+                                        }
+                                        if (!valid) {
+                                            batch.count = prior_count;
+                                            break;
+                                        }
+                                        batch_scope |= nwanted;
+                                    }
+                                }
+                                if (!(nh & K_BARRIER_NO_IND)) ind_c_saw_barrier = 1;
+                                if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
+                                    render_barrier_pending = 1;
+                                len += nl;
+                                st_bc_skip++;
+                            }
+                        }
+                        __unsafe_unretained id<MTLResource> pending[METAL_BARRIER_BATCH_MAX];
+                        size_t n_pending = 0;
+                        if (!subsumed) {
+                            for (size_t i = 0; i < batch.count; i++) {
+                                uintptr_t resource = batch.resources[i];
+                                if (metal_barrier_contains(&rbar_clean, resource)) continue;
+                                pending[n_pending++] = (__bridge id<MTLResource>)(void *)resource;
+                                metal_barrier_add(&rbar_clean, resource);
+                            }
+                        }
+                        if (n_pending) {
+                            fn_c_rbar(compute, sel_c_rbar, pending, (NSUInteger)n_pending);
+                            st_bc++;
+                            st_bc_res++;
+                        } else {
+                            st_bc_skip++;
                         }
                     }
                 }
@@ -942,7 +1042,7 @@ static NTSTATUS submit(void *p)
                     } else {
                         MTLBarrierScope rscope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
                         if (header & K_BARRIER_SCOPE_TEX_ONLY) rscope = MTLBarrierScopeTextures;
-                        else if (header & K_BARRIER_SCOPE_BUF_ONLY) rscope = MTLBarrierScopeBuffers;
+                        else if ((header & K_BARRIER_SCOPE_BUF_ONLY) && !(header & K_BARRIER_TYPED_TEX)) rscope = MTLBarrierScopeBuffers;
                         fn_r_bar(render, sel_r_bar, rscope, ALL_RENDER, before);
                         st_br++;
                         if (before == ALL_RENDER) render_dirty = 0;
@@ -965,7 +1065,12 @@ static NTSTATUS submit(void *p)
                         ERR_AUX_COMPUTE("aux:copy");
                         __unsafe_unretained id<MTLBuffer> src_b = OBJ(o[0]);
                         __unsafe_unretained id<MTLBuffer> dst_b = OBJ(o[2]);
-                        if (compute_dirty & 1) {
+                        if (compute_dirty & 4) {
+                            fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+                            compute_dirty = 0;
+                            typed_read_inval_pending = 0;
+                            buf_wrote_since_tex_bar = 0;
+                        } else if (compute_dirty & 1) {
                             if (res_barrier && src_b) {
                                 __unsafe_unretained id<MTLResource> sr = src_b;
                                 fn_c_rbar(compute, sel_c_rbar, &sr, 1);
@@ -988,6 +1093,7 @@ static NTSTATUS submit(void *p)
                             fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                             compute_dirty &= ~1;
                         }
+                        buf_wrote_since_tex_bar = 1;
                         RESET_COMPUTE_CACHE();
                         compute_wrote_since_enc = 1;
                         break;
@@ -1005,7 +1111,12 @@ static NTSTATUS submit(void *p)
                     if (fp) {
                         ERR_AUX_COMPUTE("aux:fill");
                         __unsafe_unretained id<MTLBuffer> dst_b = OBJ(o[0]);
-                        if (compute_dirty & 1) {
+                        if (compute_dirty & 4) {
+                            fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+                            compute_dirty = 0;
+                            typed_read_inval_pending = 0;
+                            buf_wrote_since_tex_bar = 0;
+                        } else if (compute_dirty & 1) {
                             if (res_barrier && dst_b) {
                                 __unsafe_unretained id<MTLResource> dr = dst_b;
                                 fn_c_rbar(compute, sel_c_rbar, &dr, 1);
@@ -1028,6 +1139,7 @@ static NTSTATUS submit(void *p)
                             fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                             compute_dirty &= ~1;
                         }
+                        buf_wrote_since_tex_bar = 1;
                         RESET_COMPUTE_CACHE();
                         compute_wrote_since_enc = 1;
                         break;
@@ -1119,7 +1231,12 @@ static NTSTATUS submit(void *p)
                         }
                         ERR_AUX_COMPUTE("aux:clamp-r");
                         COMPUTE
-                        if (compute_dirty & 1) {
+                        if (compute_dirty & 4) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                            compute_dirty = 0;
+                            typed_read_inval_pending = 0;
+                            buf_wrote_since_tex_bar = 0;
+                        } else if (compute_dirty & 1) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             compute_dirty &= ~1;
                         }
@@ -1635,6 +1752,8 @@ static NTSTATUS submit(void *p)
                     if (compute_dirty) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         compute_dirty = 0;
+                        typed_read_inval_pending = 0;
+                        buf_wrote_since_tex_bar = 0;
                     }
                     [compute setComputePipelineState:sp];
                     RESET_COMPUTE_CACHE();
@@ -1718,6 +1837,8 @@ static NTSTATUS submit(void *p)
                             if (compute_dirty) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 compute_dirty = 0;
+                                typed_read_inval_pending = 0;
+                                buf_wrote_since_tex_bar = 0;
                             }
                             [compute setComputePipelineState:sp_up];
                             RESET_COMPUTE_CACHE();
@@ -2053,6 +2174,8 @@ static NTSTATUS submit(void *p)
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 GPROF_TAG(4);
                 compute_dirty = 0;
+                typed_read_inval_pending = 0;
+                buf_wrote_since_tex_bar = 0;
                 break;
             }
             case K_TEMPORAL_UPSCALE: {
@@ -2219,7 +2342,11 @@ static NTSTATUS submit(void *p)
                                         if (exp_r16 && ep) {
                                             ERR_AUX_COMPUTE("aux:mfx-exp");
                                             COMPUTE
-                                            if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                            if (compute_dirty) {
+                                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                                typed_read_inval_pending = 0;
+                                                buf_wrote_since_tex_bar = 0;
+                                            }
                                             [compute setComputePipelineState:ep];
                                             RESET_COMPUTE_CACHE();
                                             [compute setTexture:exp_tex atIndex:0];
@@ -2294,6 +2421,8 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 GPROF_TAG(4);
                                 compute_dirty = 0;
+                                typed_read_inval_pending = 0;
+                                buf_wrote_since_tex_bar = 0;
                                 did_mfx = 1;
                             }
                         }
@@ -2344,7 +2473,11 @@ static NTSTATUS submit(void *p)
                                 };
                                 ERR_AUX_COMPUTE("aux:fg-snap");
                                 COMPUTE
-                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                if (compute_dirty) {
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                    typed_read_inval_pending = 0;
+                                    buf_wrote_since_tex_bar = 0;
+                                }
                                 [compute setComputePipelineState:spso];
                                 RESET_COMPUTE_CACHE();
                                 [compute setTexture:depth_tex atIndex:0];
@@ -2454,6 +2587,8 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 GPROF_TAG(4);
                                 compute_dirty = 0;
+                                typed_read_inval_pending = 0;
+                                buf_wrote_since_tex_bar = 0;
                                 did_mfx = 1;
                             }
                         }
@@ -2477,6 +2612,8 @@ static NTSTATUS submit(void *p)
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     GPROF_TAG(4);
                     compute_dirty = 0;
+                    typed_read_inval_pending = 0;
+                    buf_wrote_since_tex_bar = 0;
                 }
                 break;
             }
@@ -2533,7 +2670,11 @@ static NTSTATUS submit(void *p)
                                     };
                                     ERR_AUX_COMPUTE("aux:fg-cmd-snap");
                                     COMPUTE
-                                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                    if (compute_dirty) {
+                                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                        typed_read_inval_pending = 0;
+                                        buf_wrote_since_tex_bar = 0;
+                                    }
                                     [compute setComputePipelineState:spso];
                                     RESET_COMPUTE_CACHE();
                                     [compute setTexture:depth_t atIndex:0];
@@ -2665,7 +2806,14 @@ static NTSTATUS submit(void *p)
                     ERR_AUX_COMPUTE("aux:clear-uav-buf");
                     COMPUTE
                     __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
-                    if (compute_dirty & 1) [compute memoryBarrierWithResources:&r count:1];
+                    if (compute_dirty & 4) {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        compute_dirty = 0;
+                        typed_read_inval_pending = 0;
+                        buf_wrote_since_tex_bar = 0;
+                    } else if (compute_dirty & 1) {
+                        [compute memoryBarrierWithResources:&r count:1];
+                    }
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:(id<MTLBuffer>)r offset:o[2] atIndex:0];
@@ -2676,13 +2824,21 @@ static NTSTATUS submit(void *p)
                     [compute memoryBarrierWithResources:&r count:1];
                     compute_dirty |= 1;
                     compute_wrote_since_enc = 1;
+                    buf_wrote_since_tex_bar = 1;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
                     ERR_AUX_COMPUTE("aux:clear-uav-tex");
                     COMPUTE
                     __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
-                    if (compute_dirty & 2) [compute memoryBarrierWithResources:&r count:1];
+                    if (compute_dirty & 4) {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        compute_dirty &= ~6;
+                        typed_read_inval_pending = 0;
+                        buf_wrote_since_tex_bar = 0;
+                    } else if (compute_dirty & 2) {
+                        [compute memoryBarrierWithResources:&r count:1];
+                    }
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setTexture:(id<MTLTexture>)r atIndex:0];
@@ -2937,6 +3093,7 @@ static NTSTATUS submit(void *p)
 #undef RESET_COMPUTE_CACHE
 #undef RESET_RENDER_CACHE
 #undef END_COMPUTE
+#undef FLUSH_TYPED_READ_INVAL
 #undef END_BLIT
 #undef END_RENDER
 #undef START_POST_MFX_CB
