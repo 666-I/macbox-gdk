@@ -447,6 +447,88 @@ fn every_lane_reaches_the_count_and_runs_nothing_there() {
     assert!(guarded("buffer_store_dword"));
 }
 
+/// An `if` body that spills and reloads live SGPRs (both the saved EXEC via
+/// `s_mov_b64` and a scalar value via `v_writelane_b32` / `v_readlane_b32`)
+/// around a wave64 ballot count still translates exact when walked, while
+/// overwriting a spilled lane read after the join or writing a non-spill VGPR
+/// with `v_writelane_b32` is rejected by `walk::idle`.
+#[test]
+fn saved_and_spilled_scalars_in_an_if_are_walked_and_unsafe_writelanes_rejected() {
+    let writelane = |v: u32, s: u32, lane: u32| [0xD761_0000 | v, ((128 + lane) << 9) | s];
+    let readlane = |s: u32, v: u32, lane: u32| [0xD760_0000 | s, ((128 + lane) << 9) | (256 + v)];
+
+    // 1. Safe: saved EXEC moved to s[8:9] and restored, s6 spilled to v5 lane 0
+    //    and reloaded inside the `if`, with an unrelated pre-spilled s7 in v5 lane 1
+    //    reloaded after the join.
+    let mut safe = start();
+    safe.extend([
+        sop1(6, 0x03, 129), // s_mov_b32 s6, 1
+        sop1(7, 0x03, 130), // s_mov_b32 s7, 2
+    ]);
+    safe.extend(writelane(5, 7, 1)); // pre-spill s7 in v5 lane 1
+    safe.extend([
+        SAVE,
+        INSIDE,
+        execz(11),
+        sop1(8, 0x04, 2),   // s_mov_b64 s[8:9], s[2:3]
+        sop1(2, 0x04, 128), // clobber s[2:3]
+        sop1(2, 0x04, 8),   // restore s[2:3]
+    ]);
+    safe.extend(writelane(5, 6, 0)); // spill s6 to v5 lane 0
+    safe.push(sop1(6, 0x03, 128));   // clobber s6
+    safe.extend(readlane(6, 5, 0));  // reload s6
+    safe.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    safe.extend(readlane(7, 5, 1));  // reload pre-spilled s7 from untouched lane 1
+    safe.extend([0x4A02_0206, 0x4A02_0207]); // v_add_nc_u32 v1, s6/s7, v1
+    safe.extend(store(1, 0));
+    safe.push(S_ENDPGM);
+    assert!(
+        halves(&safe, false, walking()).is_ok(),
+        "saved/spilled SGPRs in an if should lower exact"
+    );
+
+    // 2. Unsafe: v5 lane 0 holds pre-spilled s7 before the `if`, the `if`
+    //    overwrites v5 lane 0 with s6 (different value!), and the code after
+    //    the join reloads v5 lane 0. `walk::idle` must reject this because
+    //    lanes that skipped the `if` would now see s6 instead of s7.
+    let mut bad_overwrite = start();
+    bad_overwrite.extend([
+        sop1(6, 0x03, 129), // s6 = 1
+        sop1(7, 0x03, 130), // s7 = 2
+    ]);
+    bad_overwrite.extend(writelane(5, 7, 0)); // pre-spill s7 to lane 0
+    bad_overwrite.extend([SAVE, INSIDE, execz(5)]);
+    bad_overwrite.extend(writelane(5, 6, 0)); // clobber lane 0 with s6!
+    bad_overwrite.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    bad_overwrite.extend(readlane(7, 5, 0)); // reload lane 0 after join
+    bad_overwrite.push(0x4A02_0207);         // v_add_nc_u32 v1, s7, v1
+    bad_overwrite.extend(store(1, 0));
+    bad_overwrite.push(S_ENDPGM);
+    assert!(
+        halves(&bad_overwrite, false, walking()).is_err(),
+        "overwriting a pre-spilled lane read after join must not walk"
+    );
+
+    // 3. Unsafe: `v_writelane_b32` writes a real per-lane VGPR (v1) that is
+    //    stored after the join. Because `v_writelane_b32` ignores EXEC,
+    //    `walk::idle` must reject walking the skip.
+    let mut bad_vgpr = start();
+    bad_vgpr.extend([
+        sop1(6, 0x03, 129), // s6 = 1
+        SAVE,
+        INSIDE,
+        execz(5),
+    ]);
+    bad_vgpr.extend(writelane(1, 6, 0)); // writes lane 0 of v1 ignoring EXEC!
+    bad_vgpr.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    bad_vgpr.extend(store(1, 0));
+    bad_vgpr.push(S_ENDPGM);
+    assert!(
+        halves(&bad_vgpr, false, walking()).is_err(),
+        "non-spill v_writelane_b32 live after join must not walk"
+    );
+}
+
 // ---- Loops the group goes round together, and the thread that runs alone ----
 //
 // The shape of the title's tile-list programs (`a tile-classification count shader`,
