@@ -193,27 +193,7 @@ mod gpu {
 
     /// What thread 0 stored, and whether every thread stored the same.
     fn run(host: &Host, label: &str, l: lower::Lowered, image: View) -> ([u32; 4], bool) {
-        let shader = super::super::HostShader {
-            stage: HwStage::Cs,
-            dxil: l.dxil,
-            user_data: l.user_data,
-            static_samplers: Vec::new(),
-            samplers: l.samplers,
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_srv_bytes: l.root_srv_bytes,
-            memory: l.memory,
-            memory_writes: l.memory_writes,
-            writes_title_memory: l.writes_title_memory,
-            view_addresses: l.view_addresses,
-            heap: l.heap,
-            heap_writes: l.heap_writes,
-            heap_domains: l.heap_domains,
-            view_marks: l.view_marks,
-            host_reads: Default::default(),
-            msl: None,
-        };
+        let shader = crate::emit::test_host_shader(l, HwStage::Cs);
         let Ok((root, pso)) = host.compute_pipeline(&shader) else {
             panic!("{label}: no pipeline");
         };

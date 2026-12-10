@@ -169,27 +169,7 @@ fn lower_valu_cs_with(native: &NativeProgram, mac: lower::Mac) -> Result<HostSha
         view_marks: false,
     })?;
 
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1827,27 +1807,7 @@ fn lower_cs32_mac(
         view_marks: false,
     })
     .expect("lower");
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);
     if let (true, Ok(mut v)) = (
         validate,
         validator::Validator::load(validator::Validator::default_path().as_deref()),

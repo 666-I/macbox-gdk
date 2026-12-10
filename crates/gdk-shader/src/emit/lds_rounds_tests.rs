@@ -546,27 +546,7 @@ mod gpu {
     fn differences(what: &str, words: &[u32], want: &[u32]) -> Vec<String> {
         let l =
             lowered(words, with_rounds(Mac::default()), HalvesLocal::default()).expect("ordered");
-        let shader = super::super::HostShader {
-            stage: HwStage::Cs,
-            dxil: l.dxil,
-            user_data: l.user_data,
-            static_samplers: Vec::new(),
-            samplers: l.samplers,
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_srv_bytes: l.root_srv_bytes,
-            memory: l.memory,
-            memory_writes: l.memory_writes,
-            writes_title_memory: l.writes_title_memory,
-            view_addresses: l.view_addresses,
-            heap: l.heap,
-            heap_writes: l.heap_writes,
-            heap_domains: l.heap_domains,
-            view_marks: l.view_marks,
-            host_reads: Default::default(),
-            msl: None,
-        };
+        let shader = crate::emit::test_host_shader(l, HwStage::Cs);
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),
             View::Buffer {

@@ -303,27 +303,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         view_marks: false,
     })
     .map_err(e)?;
-    Ok(HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    })
+    Ok(crate::emit::test_host_shader(lowered, HwStage::Cs))
 }
 
 /// The body's instructions as the decoder prints them.

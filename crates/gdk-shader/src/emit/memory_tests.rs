@@ -149,27 +149,7 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         [VIEW_STRIDES],
         "the view's run-time stride"
     );
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");
@@ -319,27 +299,7 @@ fn program() -> HostShader {
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
     assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        samplers: l.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        writes_title_memory: l.writes_title_memory,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        heap_domains: l.heap_domains,
-        view_marks: l.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(l, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
     }
@@ -577,27 +537,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         .map(|u| (u.index, u.dword))
         .collect();
     assert_eq!(marks, [(6, super::ROOT_SRV_VIEW), (7, super::ROOT_VIEW_OFFSET)]);
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        samplers: l.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        writes_title_memory: l.writes_title_memory,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        heap_domains: l.heap_domains,
-        view_marks: l.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(l, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
     }
@@ -726,27 +666,7 @@ fn writes_through_views_mark_their_pages() {
     })
     .expect("lower");
     assert!(l.view_marks && !l.memory, "marks without the page table");
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        samplers: l.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        writes_title_memory: l.writes_title_memory,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        heap_domains: l.heap_domains,
-        view_marks: l.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(l, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
     }
@@ -1018,27 +938,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     assert!(verify.view_marks && verify.shape.atomics.len() == 1, "verify marks in the shader too");
     assert_eq!(verify.host_reads, host.host_reads);
     assert!(lower_with(RootType::ResourceHeap, Vec::new(), 32).host_reads.is_empty(), "none by default");
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        samplers: l.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        writes_title_memory: l.writes_title_memory,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        heap_domains: l.heap_domains,
-        view_marks: l.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(l, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
     }
@@ -1138,27 +1038,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     })
     .expect("lower");
     assert!(l.memory && l.memory_writes);
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        samplers: l.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        writes_title_memory: l.writes_title_memory,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        heap_domains: l.heap_domains,
-        view_marks: l.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(l, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");
@@ -1345,27 +1225,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         view_marks: false,
     })
     .expect("vs lower");
-    let vs_shader = HostShader {
-        stage: HwStage::Vs,
-        dxil: vs_lowered.dxil,
-        user_data: vs_lowered.user_data,
-        samplers: vs_lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: vs_lowered.root_cbvs,
-        root_srvs: vs_lowered.root_srvs,
-        root_uavs: vs_lowered.root_uavs,
-        root_srv_bytes: vs_lowered.root_srv_bytes,
-        memory: vs_lowered.memory,
-        memory_writes: vs_lowered.memory_writes,
-        writes_title_memory: vs_lowered.writes_title_memory,
-        view_addresses: vs_lowered.view_addresses,
-        heap: vs_lowered.heap,
-        heap_writes: vs_lowered.heap_writes,
-        heap_domains: vs_lowered.heap_domains,
-        view_marks: vs_lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let vs_shader = crate::emit::test_host_shader(vs_lowered, HwStage::Vs);
 
     let ps_words: [u32; 12] = [
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -1428,27 +1288,7 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     })
     .expect("ps lower");
     assert!(ps_lowered.early_depth_stencil);
-    let ps_shader = HostShader {
-        stage: HwStage::Ps,
-        dxil: ps_lowered.dxil,
-        user_data: ps_lowered.user_data,
-        samplers: ps_lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: ps_lowered.root_cbvs,
-        root_srvs: ps_lowered.root_srvs,
-        root_uavs: ps_lowered.root_uavs,
-        root_srv_bytes: ps_lowered.root_srv_bytes,
-        memory: ps_lowered.memory,
-        memory_writes: ps_lowered.memory_writes,
-        writes_title_memory: ps_lowered.writes_title_memory,
-        view_addresses: ps_lowered.view_addresses,
-        heap: ps_lowered.heap,
-        heap_writes: ps_lowered.heap_writes,
-        heap_domains: ps_lowered.heap_domains,
-        view_marks: ps_lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let ps_shader = crate::emit::test_host_shader(ps_lowered, HwStage::Ps);
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut vs_shader.dxil.clone()).expect("VS DXIL validation");
@@ -1907,27 +1747,7 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
     })
     .expect("lower");
     assert!(l.memory);
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        samplers: l.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_srv_bytes: l.root_srv_bytes,
-        memory: l.memory,
-        memory_writes: l.memory_writes,
-        writes_title_memory: l.writes_title_memory,
-        view_addresses: l.view_addresses,
-        heap: l.heap,
-        heap_writes: l.heap_writes,
-        heap_domains: l.heap_domains,
-        view_marks: l.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(l, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
     }
