@@ -138,26 +138,7 @@ fn converted(forms: &[Form]) -> Vec<Option<u32>> {
     let st = st.unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
-    let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: vec![],
-        outputs: vec![],
-        prims: vec![],
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        view_marks: false,
-    })
+    let lowered = lower::lower(&lower::Parts::for_test(&native, &p, &st, &io, &res))
     .unwrap();
     assert_eq!(lowered.stored_constants.len(), forms.len());
     lowered.stored_constants

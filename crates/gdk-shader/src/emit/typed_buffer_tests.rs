@@ -100,26 +100,7 @@ fn lowered() -> lower::Lowered {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
-    lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        host_wave32: false,
-        view_marks: false,
-    })
+    lower::lower(&lower::Parts::for_test(&native, &p, &st, &io, &res))
     .expect("lower")
 }
 

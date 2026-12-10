@@ -137,26 +137,7 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        view_marks: false,
-    })?;
+    let lowered = lower::lower(&lower::Parts::for_test(native, &p, &st, &io, &res))?;
     Ok(crate::emit::test_host_shader(lowered, HwStage::Cs))
 }
 

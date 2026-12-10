@@ -124,24 +124,8 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-            atomic_umax: false,
-        bias_as_gradients: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        host_wave32: false,
         view_marks: true,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })?;
     assert!(lowered.view_marks, "the typed store marks its view");
     assert_eq!(
@@ -276,26 +260,7 @@ fn program() -> HostShader {
     let memory = res.scalar.iter().filter(|s| s.1.param == resource::MEMORY).count();
     assert_eq!(memory, 11, "every access through the pointer is title memory");
     let io = io::raise(&p, &native).expect("io::raise");
-    let l = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        view_marks: false,
-    })
+    let l = lower::lower(&lower::Parts::for_test(&native, &p, &st, &io, &res))
     .expect("lower");
     assert!(l.memory && l.memory_writes && l.view_addresses);
     assert!(l.root_uavs.is_empty(), "the root UAV is read as title memory");
@@ -500,26 +465,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, native).expect("io::raise");
-        lower::lower(&lower::Parts {
-            native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-            atomic_umax: false,
-            bias_as_gradients: false,
-            host_wave32: false,
-            narrow_waves: false,
-            halves_local: Default::default(),
-            mac: Default::default(),
-            view_marks: false,
-        })
+        lower::lower(&lower::Parts::for_test(native, &p, &st, &io, &res))
         .expect("lower")
     };
     let mut fixed = native.clone();
@@ -645,24 +591,8 @@ fn writes_through_views_mark_their_pages() {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
         view_marks: true,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower");
     assert!(l.view_marks && !l.memory, "marks without the page table");
@@ -873,24 +803,9 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, &native).expect("io::raise");
         lower::lower(&lower::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-            host_wave32: false,
             view_marks: true,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-        atomic_umax: false,
-            bias_as_gradients: false,
-            narrow_waves: false,
-            halves_local: Default::default(),
             mac,
+            ..lower::Parts::for_test(&native, &p, &st, &io, &res)
         })
         .expect("lower")
     };
@@ -1016,26 +931,7 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let l = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        host_wave32: false,
-        view_marks: false,
-    })
+    let l = lower::lower(&lower::Parts::for_test(&native, &p, &st, &io, &res))
     .expect("lower");
     assert!(l.memory && l.memory_writes);
     let shader = crate::emit::test_host_shader(l, HwStage::Cs);
@@ -1267,24 +1163,8 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
     let pres = resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).expect("ps res");
     let pio = io::raise(&pp, &ps_native).expect("ps io");
     let ps_lowered = lower::lower(&lower::Parts {
-        native: &ps_native,
-        p: &pp,
-        st: &pst,
-        io: &pio,
-        res: &pres,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        narrow_waves: false,
-        host_wave32: false,
         view_marks: true,
+        ..lower::Parts::for_test(&ps_native, &pp, &pst, &pio, &pres)
     })
     .expect("ps lower");
     assert!(ps_lowered.early_depth_stencil);
@@ -1726,24 +1606,8 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let l = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        view_marks: false,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower");
     assert!(l.memory);

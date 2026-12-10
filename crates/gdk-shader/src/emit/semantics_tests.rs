@@ -282,26 +282,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
     let st = structure::structure(&p).map_err(e)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).map_err(e)?;
     let io = io::raise(&p, &native).map_err(e)?;
-    let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        view_marks: false,
-    })
+    let lowered = lower::lower(&lower::Parts::for_test(&native, &p, &st, &io, &res))
     .map_err(e)?;
     Ok(crate::emit::test_host_shader(lowered, HwStage::Cs))
 }

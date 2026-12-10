@@ -136,26 +136,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, native).expect("io::raise");
-    lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-            atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        view_marks: false,
-    })
+    lower::lower(&lower::Parts::for_test(native, &p, &st, &io, &res))
 }
 
 /// The first texel of a footprint (see `Lower::gather_first`).
@@ -929,24 +910,9 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
         let io = io::raise(&p, native).expect("io");
         let l = lower::lower(&lower::Parts {
-            native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
             inputs,
             outputs,
-            prims: Vec::new(),
-            mesh_stride: 0,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-            atomic_umax: false,
-            bias_as_gradients: false,
-            narrow_waves: false,
-            halves_local: Default::default(),
-            mac: Default::default(),
-            host_wave32: false,
-            view_marks: false,
+            ..lower::Parts::for_test(native, &p, &st, &io, &res)
         })
         .expect("lower");
         if let Ok(mut v) =

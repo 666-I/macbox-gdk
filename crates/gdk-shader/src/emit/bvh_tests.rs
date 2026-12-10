@@ -588,24 +588,8 @@ fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
     );
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        view_marks: false,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower");
     let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);

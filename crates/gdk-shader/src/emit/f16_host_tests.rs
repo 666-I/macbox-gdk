@@ -637,24 +637,8 @@ fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        view_marks: false,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower")
 }
@@ -859,24 +843,8 @@ mod gpu {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, &native).expect("io::raise");
         let l = lower::lower(&lower::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-            view_marks: false,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-            atomic_umax: false,
-            bias_as_gradients: false,
-            host_wave32: false,
-            narrow_waves: false,
-            halves_local: Default::default(),
             mac,
+            ..lower::Parts::for_test(&native, &p, &st, &io, &res)
         })
         .expect("lower");
         let shader = crate::emit::test_host_shader(l, HwStage::Cs);

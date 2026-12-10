@@ -149,24 +149,8 @@ fn lower_valu_cs_with(native: &NativeProgram, mac: lower::Mac) -> Result<HostSha
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, native)?;
     let lowered = lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        view_marks: false,
+        ..lower::Parts::for_test(native, &p, &st, &io, &res)
     })?;
 
     let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);
@@ -1787,24 +1771,12 @@ fn lower_cs32_mac(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
         atomic_locks,
         atomic_lock_rounds,
         atomic_umax,
         bias_as_gradients: super::host::under_wine(),
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        view_marks: false,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower");
     let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);
