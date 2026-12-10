@@ -1420,6 +1420,15 @@ static NTSTATUS init(void *p)
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
+        static int logged_path = 0;
+        if (!logged_path) {
+            logged_path = 1;
+            Dl_info dli;
+            if (dladdr((const void *)init, &dli) && dli.dli_fname) {
+                fprintf(stderr, "macbox_metal: loaded %s\n", dli.dli_fname);
+                fflush(stderr);
+            }
+        }
         a->ok = 1;
     }
     return 0;
@@ -5821,9 +5830,27 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
+        int locked = 1;
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
         int err_info = error_info_level();
         int use_compute = async_compute_on && compute_queue && compute_event && ((a->flags & 1) != 0);
+        u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
+        int sub_cb_committed = 0, gprof_handed_off = 0;
+        int gprof_slot = -1;
+        struct gprof_rec *gprof_recs = NULL;
+        id<MTLComputeCommandEncoder> compute = nil;
+        id<MTLBlitCommandEncoder> blit = nil;
+        id<MTLRenderCommandEncoder> render = nil;
+        u64 *clamped_at = NULL, *rect_offs = NULL;
+        int saved_rfence_armed = rfence_armed;
+        int saved_render_barrier = render_barrier_pending;
+#define DBG_MARK(st, pos, knd, ln) do { \
+            dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
+            a->bad = (pos); \
+            a->serial = 0xBEEF000000000000ull | (((u64)(st) & 0xffull) << 40) | (((u64)(pos) & 0xffffffull) << 16) | ((u64)(knd) & 0xffffull); \
+        } while (0)
+        @try {
+        DBG_MARK(1, 0, 0, 0);
         id<MTLCommandQueue> target_queue = use_compute ? compute_queue : queue;
         id<MTLCommandBuffer> commands = new_command_buffer(
             target_queue, 0,
@@ -5832,9 +5859,6 @@ static NTSTATUS submit(void *p)
             [commands encodeWaitForEvent:event value:last_upload_serial];
         }
         NSMutableArray *cb_retain = nil;
-        id<MTLComputeCommandEncoder> compute = nil;
-        id<MTLBlitCommandEncoder> blit = nil;
-        id<MTLRenderCommandEncoder> render = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0}, err_cenc_used = 0;
         MTLPixelFormat packed_color_target = MTLPixelFormatInvalid;
@@ -5876,7 +5900,7 @@ static NTSTATUS submit(void *p)
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
-        int depth_scratch_dirty = 0, cb_encoded = 0, sub_cb_committed = 0;
+        int depth_scratch_dirty = 0, cb_encoded = 0;
         static int res_barrier = -1;
         if (res_barrier < 0) {
             const char *v = getenv("MACBOX_METAL_RES_BARRIER");
@@ -5903,11 +5927,8 @@ static NTSTATUS submit(void *p)
         }
         int compute_wrote_since_enc = 0;
         int ind_c_saw_barrier = 0;
-        int saved_rfence_armed = rfence_armed;
-        int saved_render_barrier = render_barrier_pending;
         // Command buffers split across separate submissions always serialize at entry.
         if (rfence_armed) render_barrier_pending = 1;
-        int gprof_slot = -1;
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -5915,7 +5936,7 @@ static NTSTATUS submit(void *p)
             MTLTimestamp _c = 0;
             [device sampleTimestamps:&_c gpuTimestamp:&gprof_min_ts];
         }
-        struct gprof_rec *gprof_recs = gprof_sb ? malloc(GPROF_MAX_RECS * sizeof(struct gprof_rec)) : NULL;
+        gprof_recs = gprof_sb ? malloc(GPROF_MAX_RECS * sizeof(struct gprof_rec)) : NULL;
         if (gprof_sb && !gprof_recs) {
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             gprof_slot = -1;
@@ -6100,9 +6121,11 @@ static NTSTATUS submit(void *p)
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0;
         u64 sync_depth_run_bytes = 0, sync_depth_run_count = 0;
+        DBG_MARK(2, 0, 0, 0);
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
-            if (l == 0) break;
+            DBG_MARK(2, i, k, l);
+            if (l == 0 || i + l > a->words) break;
             int is_write_sdepth = 0;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
@@ -6144,9 +6167,10 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
+        DBG_MARK(4, 0, 0, 0);
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
-        u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        u64 scratch_used = 16, indirect_seen = 0;
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
@@ -6154,7 +6178,7 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
             ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, 16, sync_depth_max_bytes, done_serial, &depth_slot)
             : nil;
-        u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
+        rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
         if (indirect) {
             for (int i = 0; i < 32; i++) {
@@ -6220,6 +6244,7 @@ static NTSTATUS submit(void *p)
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
+            DBG_MARK(5, at, kind, len);
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             switch (kind) {
@@ -8242,11 +8267,13 @@ static NTSTATUS submit(void *p)
             if (!ok) break;
             at += len;
         }
+        DBG_MARK(6, at, 0, 0);
+        int fail_render = !ok && (render != nil), fail_compute = !ok && (compute != nil), fail_cb = !ok && (commands != nil);
         END_COMPUTE
         END_BLIT
         END_RENDER
-        free(clamped_at);
-        free(rect_offs);
+        free(clamped_at); clamped_at = NULL;
+        free(rect_offs); rect_offs = NULL;
 #undef GPROF_SPLIT_COMPUTE
 #undef ERR_AUX_COMPUTE
 #undef GPROF_DISP
@@ -8262,16 +8289,33 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
+            u64 fh = (at < a->words) ? w[at] : 0;
+            u64 fk = fh & 0xffff, fl = (fh >> 16) & 0xffff;
+            static _Atomic u64 decode_err_n;
+            if (atomic_fetch_add(&decode_err_n, 1) < 16) {
+                u64 fo0 = (at + 1 < a->words) ? w[at + 1] : 0;
+                u64 fo1 = (at + 2 < a->words) ? w[at + 2] : 0;
+                u64 fo2 = (at + 3 < a->words) ? w[at + 3] : 0;
+                fprintf(stderr, "macbox_metal: submit decode failed async=%d word=%llu/%llu hdr=0x%llx (kind=%llu len=%llu) o=[0x%llx, 0x%llx, 0x%llx] render=%d compute=%d cb=%d sub=%d\n",
+                        use_compute, at, a->words, fh, fk, fl, fo0, fo1, fo2, fail_render, fail_compute, fail_cb, sub_cb_committed);
+                fflush(stderr);
+            }
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
             }
-            free(gprof_recs);
-            if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
+            free(gprof_recs); gprof_recs = NULL;
+            if (gprof_slot >= 0) { atomic_store(&gprof_ring_busy[gprof_slot], 0); gprof_slot = -1; }
+            gprof_handed_off = 1;
             a->bad = at;
-            pthread_mutex_unlock(&submit_lock);
+            a->serial = 0xDEAD000100000000ull
+                | (((u64)((fail_render << 3) | (fail_compute << 2) | (fail_cb << 1) | (sub_cb_committed ? 1 : 0)) & 0xffull) << 24)
+                | ((fl & 0xffull) << 16)
+                | (fk & 0xffffull);
+            if (locked) { locked = 0; pthread_mutex_unlock(&submit_lock); }
             return 0;
         }
+        DBG_MARK(8, at, 0, 0);
         commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns);
         if (st_on) {
             gstats.cbs += 1 + st_extra_cbs;
@@ -8330,6 +8374,7 @@ static NTSTATUS submit(void *p)
             gprof_slot = -1;
             gprof_sb = nil;
         }
+        gprof_handed_off = 1;
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -8459,6 +8504,7 @@ static NTSTATUS submit(void *p)
             mark_serial_done(serial);
         }];
         attach_residency(commands);
+        DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
         if (sub_enter_ns) {
@@ -8473,9 +8519,42 @@ static NTSTATUS submit(void *p)
                         (sub_done_ns - sub_pre_commit_ns) * 1e-6, a->words);
             }
         }
-        pthread_mutex_unlock(&submit_lock);
+        if (locked) { locked = 0; pthread_mutex_unlock(&submit_lock); }
         a->serial = serial;
         a->ok = 1;
+        } @catch (NSException *ex) {
+            NSArray<NSString *> *syms = ex.callStackSymbols;
+            fprintf(stderr, "macbox_metal: submit NSException async=%d step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",
+                    use_compute, dbg_step, dbg_at, a->words, dbg_kind, dbg_len,
+                    ex.name.UTF8String ?: "?", ex.reason.UTF8String ?: "?");
+            for (NSUInteger si = 0; si < syms.count && si < 6; si++) {
+                fprintf(stderr, "  #%lu %s\n", (unsigned long)si, syms[si].UTF8String ?: "?");
+            }
+            fflush(stderr);
+            @try { if (compute) [compute endEncoding]; } @catch (id _e) {}
+            @try { if (blit) [blit endEncoding]; } @catch (id _e) {}
+            @try { if (render) [render endEncoding]; } @catch (id _e) {}
+            compute = nil; blit = nil; render = nil;
+            if (!sub_cb_committed) {
+                rfence_armed = saved_rfence_armed;
+                render_barrier_pending = saved_render_barrier;
+            }
+            if (!gprof_handed_off) {
+                if (gprof_recs) { free(gprof_recs); gprof_recs = NULL; }
+                if (gprof_slot >= 0) { atomic_store(&gprof_ring_busy[gprof_slot], 0); gprof_slot = -1; }
+            }
+            if (clamped_at) { free(clamped_at); clamped_at = NULL; }
+            if (rect_offs) { free(rect_offs); rect_offs = NULL; }
+            a->bad = dbg_at;
+            a->ok = 0;
+            a->serial = 0xDEAD000200000000ull
+                | ((dbg_step & 0xffull) << 24)
+                | ((dbg_len & 0xffull) << 16)
+                | (dbg_kind & 0xffffull);
+            if (locked) { locked = 0; pthread_mutex_unlock(&submit_lock); }
+            return 0;
+        }
+#undef DBG_MARK
     }
     return 0;
 }
