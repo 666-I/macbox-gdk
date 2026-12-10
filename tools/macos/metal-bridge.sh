@@ -1307,6 +1307,14 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         }
         if (measure && cnt_out) *cnt_out += n;
     }
+    // Released BLAS/TLAS also leave the attached RT set between presents, so
+    // runs without a swap chain do not keep them resident.
+    if (residency_rt && residency_rt_removed >= 16) {
+        [residency_rt commit];
+        if (residency_detach) [residency_rt requestResidency];
+        residency_rt_added = 0;
+        residency_rt_removed = 0;
+    }
     os_unfair_lock_unlock(&residency_lock);
 }
 

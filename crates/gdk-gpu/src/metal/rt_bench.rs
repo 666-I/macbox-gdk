@@ -26,9 +26,11 @@
 //!     metal::rt_bench -- --nocapture --test-threads=1
 //! ```
 //!
-//! The comparison separates the cost of the hardware traversal from the cost
-//! of its translation: `rayquery-msc` against `msl-query` is the converter's
-//! share, `msl-query` against `software` the hardware's.
+//! These are synthetic kernels: `rayquery-msc` against `msl-query` shows what
+//! the converter adds to a traversal, `msl-query` against `software` how the
+//! hardware compares with one hand-written compute traversal (its own
+//! median-split BVH4, single-level scenes only). Acceleration-structure builds
+//! and refits are not timed.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -922,11 +924,12 @@ fn bench(m: &Metal, pipes: &Pipelines) {
                 }
                 let mut ms: Vec<f64> = (0..RUNS)
                     .filter_map(|_| bound.trace(m, pipes, path))
-                    .filter(|ms| *ms > 0.0)
                     .collect();
+                // A sample that timed out would let its late completion land in
+                // the next one, so every run must report its own GPU time.
                 assert!(
-                    ms.len() * 2 > RUNS,
-                    "{}: most runs reported no GPU timestamps",
+                    ms.iter().all(|t| *t > 0.0),
+                    "{}: a run reported no GPU timestamps",
                     path.name()
                 );
                 ms.sort_by(f64::total_cmp);

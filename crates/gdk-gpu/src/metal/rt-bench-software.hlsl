@@ -6,7 +6,8 @@
 // `image_bvh_intersect_ray` path costs: one node test per step, the four box
 // hits sorted with the same network, a per-thread stack. It is an idealised
 // form (hand-written traversal, Moller-Trumbore triangles rather than the
-// watertight test), so it bounds the software path's cost from below.
+// watertight test, its own median-split builder), not a measurement of the
+// translated path itself.
 #include "rt-bench-common.hlsli"
 
 #define BENCH_INF 1.0e30
