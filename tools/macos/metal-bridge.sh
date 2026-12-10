@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -114,6 +114,41 @@ static u64 residency_last_keep_ns = 0;
 static int residency_recent_added;
 static u64 residency_recent_removed;
 static int residency_flush_removals;
+static _Atomic int gpu_revoked;
+static _Atomic int gpu_stopping;
+static _Atomic int residency_ended;
+static os_unfair_lock shared_event_lock = OS_UNFAIR_LOCK_INIT;
+static inline int gpu_dead(void)
+{
+    return atomic_load_explicit(&gpu_stopping, memory_order_acquire)
+        || atomic_load_explicit(&gpu_revoked, memory_order_acquire);
+}
+static int bump_shared_event(id<MTLSharedEvent> ev, u64 target)
+{
+    if (!ev || target == 0) return 0;
+    int bumped = 0;
+    os_unfair_lock_lock(&shared_event_lock);
+    if (ev.signaledValue < target) { ev.signaledValue = target; bumped = 1; }
+    os_unfair_lock_unlock(&shared_event_lock);
+    return bumped;
+}
+static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
+static void gpu_error(NSError *e)
+{
+    if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
+        && e.code == MTLCommandBufferErrorAccessRevoked
+        && atomic_exchange(&gpu_revoked, 1) == 0) {
+        atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
+        fprintf(stderr, "macbox_metal: macOS revoked this process's GPU access after repeated GPU errors; "
+                "stopping submissions, unblocking events, and ending residency\n");
+        fflush(stderr);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                teardown_gpu_state("GPU access revoked", 0, NULL, NULL, NULL);
+            }
+        });
+    }
+}
 static NSString *const WRAP_LABEL = @"wrap";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
@@ -1033,6 +1068,7 @@ static void note_churn(id<MTLAllocation> allocation, int removed)
 
 static void make_resident(id<MTLAllocation> allocation)
 {
+    if (gpu_dead()) return;
     note_churn(allocation, 0);
     os_unfair_lock_lock(&residency_lock);
     if (residency_recent && residency && residency.allocationCount >= 64) {
@@ -1047,6 +1083,7 @@ static void make_resident(id<MTLAllocation> allocation)
 
 static void make_resident_rt(id<MTLAllocation> allocation)
 {
+    if (gpu_dead()) return;
     note_churn(allocation, 0);
     os_unfair_lock_lock(&residency_lock);
     if (residency_rt) {
@@ -1064,6 +1101,7 @@ static void make_resident_rt(id<MTLAllocation> allocation)
 
 static void commit_residency_rt(void)
 {
+    if (gpu_dead()) return;
     os_unfair_lock_lock(&residency_lock);
     if (residency_rt && (residency_rt_added || residency_rt_removed >= 64)) {
         [residency_rt commit];
@@ -1076,6 +1114,7 @@ static void commit_residency_rt(void)
 
 static void unmake_resident(id<MTLAllocation> allocation)
 {
+    if (gpu_dead()) return;
     note_churn(allocation, 1);
     os_unfair_lock_lock(&residency_lock);
     if (residency_rt && [residency_rt containsAllocation:allocation]) {
@@ -1096,6 +1135,7 @@ static void unmake_resident(id<MTLAllocation> allocation)
 
 static void make_resident_wrap(id<MTLAllocation> allocation)
 {
+    if (gpu_dead()) return;
     note_churn(allocation, 0);
     os_unfair_lock_lock(&residency_lock);
     [residency_recent addAllocation:allocation];
@@ -1105,6 +1145,7 @@ static void make_resident_wrap(id<MTLAllocation> allocation)
 
 static void unmake_resident_wrap(id<MTLAllocation> allocation)
 {
+    if (gpu_dead()) return;
     note_churn(allocation, 1);
     os_unfair_lock_lock(&residency_lock);
     if (residency_recent && [residency_recent containsAllocation:allocation]) {
@@ -1119,6 +1160,7 @@ static void unmake_resident_wrap(id<MTLAllocation> allocation)
 
 static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *r_ns, u64 *rw_ns, u64 *rr_ns)
 {
+    if (gpu_dead()) return;
     os_unfair_lock_lock(&residency_lock);
     if (residency_added || residency_wraps_added || residency_recent_added) {
         u64 n = 0;
@@ -1169,6 +1211,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
 static void prune_empty_tex_heaps(void);
 static void maintain_residency_on_present(u64 frame)
 {
+    if (gpu_dead()) return;
     os_unfair_lock_lock(&residency_lock);
     u64 r0 = stats_enabled() ? now_ns() : 0;
     u64 n = 0;
@@ -1235,7 +1278,8 @@ static void maintain_residency_on_present(u64 frame)
 static int per_cb_residency = 0;
 static inline void attach_residency(id<MTLCommandBuffer> cb)
 {
-    if (per_cb_residency && cb) {
+    if (per_cb_residency && cb && !gpu_dead()
+        && !atomic_load_explicit(&residency_ended, memory_order_acquire)) {
         if (residency) [cb useResidencySet:residency];
         if (residency_wraps) [cb useResidencySet:residency_wraps];
         if (residency_recent) [cb useResidencySet:residency_recent];
@@ -2705,8 +2749,8 @@ struct ap_job {
 };
 
 static id<MTLCommandQueue> ap_queue;
-static id<MTLEvent> ap_ready_ev;
-static id<MTLEvent> ap_done_ev;
+static id<MTLSharedEvent> ap_ready_ev;
+static id<MTLSharedEvent> ap_done_ev;
 static u64 ap_ready_seq;
 static u64 ap_done_seq;
 static u64 ap_slot_done_val[2];
@@ -2736,6 +2780,17 @@ static void *ap_worker_main(void *unused)
         pthread_mutex_unlock(&ap_lock);
 
         @autoreleasepool {
+            if (gpu_dead()) {
+                job.out_c = nil;
+                job.cur_c = nil;
+                job.ov_c = nil;
+                job.pipe = nil;
+                pthread_mutex_lock(&ap_lock);
+                ap_working = 0;
+                pthread_cond_broadcast(&ap_cv);
+                pthread_mutex_unlock(&ap_lock);
+                continue;
+            }
             id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
             id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
             if (d_interp && d_real && ap_queue) {
@@ -2852,8 +2907,8 @@ static int ap_ensure_started(void)
 {
     if (!device) return 0;
     if (!ap_queue) ap_queue = [device newCommandQueue];
-    if (!ap_ready_ev) ap_ready_ev = [device newEvent];
-    if (!ap_done_ev) ap_done_ev = [device newEvent];
+    if (!ap_ready_ev) ap_ready_ev = [device newSharedEvent];
+    if (!ap_done_ev) ap_done_ev = [device newSharedEvent];
     if (!ap_queue || !ap_ready_ev || !ap_done_ev) return 0;
     pthread_mutex_lock(&ap_lock);
     if (!ap_started) {
@@ -2891,6 +2946,7 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
+        if (gpu_dead()) { a->ok = 0; return 0; }
         u64 start = now_ns();
         u64 waiting = a->refit >> 1;
         atomic_store(&hud_waiting_pipelines, waiting);
@@ -3091,6 +3147,7 @@ static NTSTATUS present(void *p)
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
+                                        gpu_error(done.error);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4)
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -3191,6 +3248,11 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
+        if (gpu_dead()) {
+            pthread_mutex_unlock(&submit_lock);
+            a->ok = 0;
+            return 0;
+        }
         id<MTLTexture> present_src = src;
         int fg_seeded_this_frame = 0;
         int fg_paced_real = 0;
@@ -3410,6 +3472,7 @@ static NTSTATUS present(void *p)
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
+                                        gpu_error(done.error);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4)
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -3517,6 +3580,7 @@ static NTSTATUS present(void *p)
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
+                gpu_error(done.error);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
@@ -5492,6 +5556,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
     static _Atomic u64 said, said_code1;
     NSError *e = done.error;
+    gpu_error(e);
     if (e.code == 1) {
         if (atomic_fetch_add(&said_code1, 1) >= 4) return;
     } else if (atomic_fetch_add(&said, 1) >= 10) {
@@ -5515,6 +5580,15 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
+        if (gpu_dead()) {
+            u64 dser = ++last_serial;
+            last_direct_serial = dser;
+            mark_serial_done(dser);
+            pthread_mutex_unlock(&submit_lock);
+            a->serial = dser;
+            a->ok = 1;
+            return 0;
+        }
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
         int use_compute = async_compute_on && compute_queue && compute_event && ((a->flags & 1) != 0);
         id<MTLCommandQueue> target_queue = use_compute ? compute_queue : queue;
@@ -5744,14 +5818,14 @@ static NTSTATUS submit(void *p)
             if (render || rfence_armed) { BLIT END_BLIT } \
             else { END_COMPUTE END_BLIT END_RENDER } \
             FLUSH_RESIDENCY(); \
-            if (cb_encoded) { \
+            if (cb_encoded && !gpu_dead()) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
                 u64 _pre_ser = last_serial + 1; \
                 double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
                 last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
-                    if (done.status == MTLCommandBufferStatusError && error_word) { \
-                        atomic_fetch_add(error_word, 1); \
+                    if (done.status == MTLCommandBufferStatusError) { \
+                        if (error_word) atomic_fetch_add(error_word, 1); \
                         report_error(done, _pre_ser); \
                     } \
                     if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
@@ -7966,9 +8040,10 @@ static NTSTATUS submit(void *p)
             (void)rect_scratch;
             (void)depth_scratch;
             (void)cb_retain;
-            if (done.status == MTLCommandBufferStatusError && error_word) {
-                atomic_fetch_add(error_word, 1);
+            if (done.status == MTLCommandBufferStatusError) {
+                if (error_word) atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
+                bump_shared_event(use_compute ? compute_event : event, serial);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
@@ -8075,6 +8150,13 @@ static NTSTATUS submit(void *p)
             }
             mark_serial_done(serial);
         }];
+        if (gpu_dead()) {
+            mark_serial_done(serial);
+            pthread_mutex_unlock(&submit_lock);
+            a->serial = serial;
+            a->ok = 1;
+            return 0;
+        }
         attach_residency(commands);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
@@ -8104,6 +8186,11 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
+        if (gpu_dead()) {
+            mark_serial_done(a->serial);
+            a->done = a->serial;
+            return 0;
+        }
         pthread_mutex_lock(&submit_lock);
         u64 d_target = a->serial < last_direct_serial ? a->serial : last_direct_serial;
         u64 c_target = a->serial < last_compute_serial ? a->serial : last_compute_serial;
@@ -8731,7 +8818,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
 }
 
 static id<MTLCommandQueue> rt_queue = nil;
-static id<MTLEvent> rt_event = nil;
+static id<MTLSharedEvent> rt_event = nil;
 static _Atomic u64 rt_event_val = 0;
 static _Atomic u64 rt_event_waited = 0;
 static _Atomic u64 rt_blas_inflight = 0;
@@ -8787,7 +8874,7 @@ static NTSTATUS rt_build(void *p)
 {
     struct rt_build_args *a = p;
     a->ok = 0;
-    if (!device || !queue || !device.supportsRaytracing) return 0;
+    if (!device || !queue || !device.supportsRaytracing || gpu_dead()) return 0;
     @autoreleasepool {
         MTLAccelerationStructureDescriptor *desc = nil;
         if (a->kind == 0) {
@@ -8872,9 +8959,10 @@ static NTSTATUS rt_build(void *p)
                 if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
                 if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
             }
-            if (!rt_event) rt_event = [device newEvent];
+            if (!rt_event) rt_event = [device newSharedEvent];
             pthread_mutex_unlock(&submit_lock);
         }
+        if (gpu_dead()) return 0;
 
         id<MTLCommandBuffer> cb = nil;
         if (a->kind == 1) {
@@ -8921,7 +9009,10 @@ static NTSTATUS rt_build(void *p)
         }
         if (a->flags & 1) {
             [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) return 0;
+            if (cb.status == MTLCommandBufferStatusError) {
+                gpu_error(cb.error);
+                return 0;
+            }
         }
         a->ok = 1;
     }
@@ -9305,6 +9396,7 @@ static NTSTATUS set_thread_qos(void *p)
 struct residency_args { u64 handle, resident; };
 static NTSTATUS set_residency(void *p)
 {
+    if (gpu_dead()) return 0;
     struct residency_args *a = p;
     if (!a->handle) return 0;
     id<MTLAllocation> b = OBJ(a->handle);
@@ -9318,6 +9410,161 @@ static NTSTATUS set_residency(void *p)
         os_unfair_lock_unlock(&residency_lock);
     }
     return 0;
+}
+
+// 26: clean GPU teardown before process exit or after macOS revokes GPU access.
+// Drains healthy in-flight work briefly, CPU-signals all MTLSharedEvents so
+// cross-queue barriers never wedge AGXDeviceUserClient in kernel P_WEXIT, and
+// ends residency on all residency sets so wired GPU memory is released.
+struct shutdown_args { u64 flags, drained, events_bumped, residency_ended; };
+
+static int trylock_mutex_ms(pthread_mutex_t *m, u64 timeout_ms)
+{
+    u64 deadline = now_ns() + timeout_ms * 1000000ull;
+    for (;;) {
+        if (pthread_mutex_trylock(m) == 0) return 1;
+        if (now_ns() >= deadline) return 0;
+        usleep(1000);
+    }
+}
+
+static int trylock_unfair_ms(os_unfair_lock *l, u64 timeout_ms)
+{
+    u64 deadline = now_ns() + timeout_ms * 1000000ull;
+    for (;;) {
+        if (os_unfair_lock_trylock(l)) return 1;
+        if (now_ns() >= deadline) return 0;
+        usleep(1000);
+    }
+}
+
+static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res)
+{
+    if (!device) {
+        if (out_drained) *out_drained = 0;
+        if (out_bumped) *out_bumped = 0;
+        if (out_res) *out_res = 0;
+        return;
+    }
+    atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
+    int have_submit = trylock_mutex_ms(&submit_lock, 300);
+
+    u64 s0 = last_serial;
+    u64 d0 = last_direct_serial;
+    u64 c0 = last_compute_serial;
+    u64 rt0 = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+
+    int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
+    int all_drained = 0;
+    if (for_exit && !revoked) {
+        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:250];
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:250];
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:100];
+        all_drained = 1;
+        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
+    }
+
+    s0 = last_serial;
+    d0 = last_direct_serial;
+    c0 = last_compute_serial;
+    rt0 = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+    u64 max_d = s0 > d0 ? s0 : d0;
+    u64 max_c = s0 > c0 ? s0 : c0;
+    u64 bumped = 0;
+    bumped += (u64)bump_shared_event(event, max_d + 1024);
+    bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
+    bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
+    bumped += (u64)bump_shared_event(ap_ready_ev, ap_ready_seq + 1024);
+    bumped += (u64)bump_shared_event(ap_done_ev, ap_done_seq + 1024);
+    if (s0 > 0) mark_serial_done(s0);
+
+    if ((!all_drained || revoked) && bumped > 0) {
+        usleep(25000);
+    }
+
+    if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
+        id<MTLCommandQueue> queues[3] = { queue, compute_queue, rt_queue };
+        id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
+        for (int qi = 0; qi < 3; qi++) {
+            if (!queues[qi]) continue;
+            for (int si = 0; si < 4; si++) {
+                if (sets[si]) [queues[qi] removeResidencySet:sets[si]];
+            }
+        }
+    }
+
+    int ended_res = 0;
+    int have_res = trylock_unfair_ms(&residency_lock, 500);
+    if (have_res) {
+        if (atomic_exchange(&residency_ended, 1) == 0) {
+            id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
+            for (int si = 0; si < 4; si++) {
+                if (sets[si]) {
+                    [sets[si] endResidency];
+                    [sets[si] removeAllAllocations];
+                    [sets[si] commit];
+                }
+            }
+            residency_added = 0;
+            residency_removed = 0;
+            residency_wraps_added = 0;
+            residency_wraps_removed = 0;
+            residency_recent_added = 0;
+            residency_recent_removed = 0;
+            residency_rt_added = 0;
+            residency_rt_removed = 0;
+            ended_res = 1;
+        }
+        os_unfair_lock_unlock(&residency_lock);
+    }
+
+    static _Atomic int app_nap_ended;
+    if (for_exit && app_nap_activity && atomic_exchange(&app_nap_ended, 1) == 0) {
+        [[NSProcessInfo processInfo] endActivity:app_nap_activity];
+        app_nap_activity = nil;
+    }
+
+    if (have_submit) pthread_mutex_unlock(&submit_lock);
+
+    if (out_drained) *out_drained = (u64)all_drained;
+    if (out_bumped) *out_bumped = bumped;
+    if (out_res) *out_res = (u64)ended_res;
+
+    static _Atomic int rev_logged, exit_logged;
+    int should_log = for_exit ? (atomic_exchange(&exit_logged, 1) == 0) : (atomic_exchange(&rev_logged, 1) == 0);
+    if (should_log) {
+        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d\n",
+                why ? why : "?", all_drained, bumped, ended_res, have_submit, have_res);
+        fflush(stderr);
+    }
+}
+
+static NTSTATUS shutdown_gpu(void *p)
+{
+    @autoreleasepool {
+        struct shutdown_args *a = p;
+        int for_exit = (!a) || ((a->flags & 1ull) == 0);
+        u64 drained = 0, bumped = 0, res = 0;
+        teardown_gpu_state(for_exit ? "process shutdown" : "requested teardown", for_exit, &drained, &bumped, &res);
+        if (a) {
+            a->drained = drained;
+            a->events_bumped = bumped;
+            a->residency_ended = res;
+        }
+    }
+    return 0;
+}
+
+__attribute__((destructor))
+static void metal_bridge_destructor(void)
+{
+    if (device) {
+        @autoreleasepool {
+            teardown_gpu_state("library unload", 1, NULL, NULL, NULL);
+        }
+    }
 }
 
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
@@ -9347,6 +9594,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     mlock_op,
     set_thread_qos,
     set_residency,
+    shutdown_gpu,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

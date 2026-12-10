@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 29;
+pub(crate) const ABI: u64 = 30;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +54,18 @@ pub(crate) enum Call {
     MlockOp = 23,
     ThreadQos = 24,
     SetResidency = 25,
+    Shutdown = 26,
+}
+
+/// Request to drain/unblock Metal queues and end residency before process exit
+/// (`shutdown_gpu`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ShutdownArgs {
+    pub(crate) flags: u64,
+    pub(crate) drained: u64,
+    pub(crate) events_bumped: u64,
+    pub(crate) residency_ended: u64,
 }
 
 /// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of

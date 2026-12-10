@@ -48,6 +48,22 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Optional cleanup hook run on fatal crashes, panics, and abrupt process exit.
+static ON_FATAL_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a one-time cleanup hook run when the process exits fatally
+/// (unhandled exception, panic, or detach timeout).
+pub fn on_fatal_exit(hook: fn()) {
+    let _ = ON_FATAL_EXIT.set(hook);
+}
+
+/// Runs the registered fatal-exit hook, if any.
+pub(crate) fn run_fatal_exit_hook() {
+    if let Some(&hook) = ON_FATAL_EXIT.get() {
+        hook();
+    }
+}
+
 /// Read before installing the exception handler.
 static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +97,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
                 report_end()
             ));
             print(info);
+            run_fatal_exit_hook();
         }));
     }
 }
@@ -875,6 +892,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    run_fatal_exit_hook();
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

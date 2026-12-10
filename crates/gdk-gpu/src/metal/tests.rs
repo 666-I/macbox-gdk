@@ -3250,3 +3250,52 @@ fn direct_msl_matches_dxil_converter_bit_for_bit() {
         m.release(h);
     }
 }
+
+/// Live Metal teardown test: spawns a child process that initializes the Metal
+/// bridge, submits a trivial command buffer, invokes `crate::shutdown()` twice
+/// (idempotently), and verifies the bridge reports `residency_ended=1` and
+/// drains cleanly without wedging exit.
+#[test]
+fn shutdown_drains_and_ends_residency_idempotently() {
+    const NAME: &str = "shutdown_drains_and_ends_residency_idempotently";
+    const CHILD: &str = "MACBOX_TEST_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let m = metal().expect("child must have Metal bridge");
+        let buf = m.new_buffer(256).expect("new_buffer");
+        let mut s = Stream::default();
+        s.fill(buf.handle, 0, 256, 0x5a);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        m.release(buf.handle);
+        let first = m.shutdown_for_test();
+        assert_eq!(first.drained, 1, "expected clean drain: {first:?}");
+        assert!(first.events_bumped >= 1, "expected shared event bump: {first:?}");
+        assert_eq!(first.residency_ended, 1, "expected residency teardown: {first:?}");
+        // Repeated shutdown must be an idempotent no-op for residency teardown.
+        let second = m.shutdown_for_test();
+        assert_eq!(second.residency_ended, 0, "second shutdown must not re-end residency: {second:?}");
+        crate::shutdown();
+        crate::shutdown();
+        // Post-shutdown submit/wait must return immediately without stalling.
+        let mut s2 = Stream::default();
+        let after = m.submit(&mut s2).expect("post-shutdown submit");
+        assert!(m.wait(after, Duration::from_secs(1)) >= after);
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "child shutdown test failed:\n{text}"
+    );
+}
