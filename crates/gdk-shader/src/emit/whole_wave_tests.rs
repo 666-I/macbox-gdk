@@ -452,20 +452,25 @@ fn paired_waves_translates_multi_wave64_without_halves_local() {
 
 /// An append (`InterlockedAdd(counter, 1)` per lane, the slot back), as the
 /// console's compiler builds it for a wave (0xjohnnydev/macbox-gdk#54):
-/// each lane's rank among the active lanes (`v_mbcnt`), one atomic of the
-/// wave's lane count by its first active lane (`s_ff1` of EXEC), and that
-/// lane's result, the base, read back by every lane (`v_readfirstlane`).
-/// Each active lane stores its slot, base + rank.
+/// each lane's rank among the active lanes (`v_mbcnt` of EXEC), one atomic
+/// of the wave's lane count by its first active lane (`s_ff1` of EXEC
+/// against the lane's own index, `v_mbcnt` of all ones), and that lane's
+/// result, the base, read back by every lane (`v_readfirstlane`). Each
+/// active lane stores its slot, base + rank. Every lane's `v1` holds the
+/// count before the atomic, so a base read from a lane that did not run it
+/// gives wrong slots, not ones that are only right while the counter is 0.
 fn append_core() -> Vec<u32> {
     let mut w = Vec::new();
     w.extend(super::halves_local_tests::vop3(6, 0x365, 126, 128, 0)); // v_mbcnt_lo_u32_b32 v6, exec_lo, 0
     w.extend(super::halves_local_tests::vop3(6, 0x366, 127, 256 + 6, 0)); // v_mbcnt_hi_u32_b32 v6, exec_hi, v6
+    w.extend(super::halves_local_tests::vop3(7, 0x365, 193, 128, 0)); // v_mbcnt_lo_u32_b32 v7, -1, 0
+    w.extend(super::halves_local_tests::vop3(7, 0x366, 193, 256 + 7, 0)); // v_mbcnt_hi_u32_b32 v7, -1, v7
     w.extend([
         sop1(12, 0x10, EXEC), // s_bcnt1_i32_b64 s12, exec
         sop1(14, 0x14, EXEC), // s_ff1_i32_b64 s14, exec
+        0x7E02_020C,          // v_mov_b32 v1, s12
         SAVE,
-        0x7DA4_0C0E, // v_cmpx_eq_u32 exec, s14, v6
-        0x7E02_020C, // v_mov_b32 v1, s12
+        0x7DA4_0E0E, // v_cmpx_eq_u32 exec, s14, v7
         0xE0C8_4004,
         0x800A_0100, // buffer_atomic_add v1, v0, s[40:43], 0 offset:4 glc (no offen)
         0xBF8C_3F70, // s_waitcnt vmcnt(0)
@@ -557,7 +562,14 @@ fn the_append_is_what_its_comments_say() {
     assert_eq!(text[at("v_mbcnt_lo")], "v_mbcnt_lo_u32_b32 v6, exec_lo, 0");
     assert_eq!(text[at("v_mbcnt_hi")], "v_mbcnt_hi_u32_b32 v6, exec_hi, v6");
     assert_eq!(text[at("s_ff1")], "s_ff1_i32_b64 s14, exec");
-    assert_eq!(text[at("v_cmpx")], "v_cmpx_eq_u32 exec, s14, v6");
+    // The first active lane by its own index, not by its rank: the two
+    // differ when EXEC does not start at lane 0 (in the `if`).
+    let has = |want: &str| text.iter().any(|t| t == want);
+    assert!(has("v_mbcnt_lo_u32_b32 v7, -1, 0"), "{text:#?}");
+    assert!(has("v_mbcnt_hi_u32_b32 v7, -1, v7"), "{text:#?}");
+    assert_eq!(text[at("v_cmpx")], "v_cmpx_eq_u32 exec, s14, v7");
+    // Every lane's v1 holds the count before the election.
+    assert!(at("v_mov_b32 v1, s12") < at("v_cmpx"));
     // Neither `offen` nor `idxen`: the address VGPR (printed v0) is unused.
     let atomic = &text[at("buffer_atomic_add")];
     assert_eq!(atomic, "buffer_atomic_add v1, v0, s[40:43], 0 offset:4 glc");
