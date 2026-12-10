@@ -1033,6 +1033,38 @@ impl Module {
                 }
             }
         }
+        // Identical PHIs in the same block (same type and resolved incoming
+        // `(value, pred)` pairs) compute the same value; keep one to halve
+        // loop-header register pressure (especially in paired-wave shaders).
+        if passes & REUSE != 0 {
+            let mut seen_phis: HashMap<(Ty, Vec<(V, usize)>), V> = HashMap::default();
+            for &b in &tree.order {
+                if self.blocks[b].phis.len() < 2 {
+                    continue;
+                }
+                seen_phis.clear();
+                for &p in &self.blocks[b].phis {
+                    if repl[p as usize].is_some() {
+                        continue;
+                    }
+                    let inst = &self.insts[p as usize];
+                    let Op::Phi(incoming) = &inst.op else {
+                        continue;
+                    };
+                    let mut key: Vec<(V, usize)> = incoming
+                        .iter()
+                        .map(|&(v, pred)| (resolve(&repl, v), pred))
+                        .collect();
+                    key.sort_unstable_by_key(|&(_, pred)| pred);
+                    if let Some(&prev) = seen_phis.get(&(inst.ty, key.clone())) {
+                        repl[p as usize] = Some(prev);
+                        changed = true;
+                    } else {
+                        seen_phis.insert((inst.ty, key), V::Inst(p));
+                    }
+                }
+            }
+        }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::default();

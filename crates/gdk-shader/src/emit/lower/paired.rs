@@ -23,7 +23,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Twin {
     lane_fail: Map<Value, Why>,
-    vals: Map<Value, Val>,
+    pub(super) vals: Map<Value, Val>,
     floats: Map<Value, V>,
     low16: Map<Value, V>,
     bools: Map<(usize, Bool), V>,

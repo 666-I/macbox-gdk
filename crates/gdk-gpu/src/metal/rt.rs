@@ -140,13 +140,16 @@ pub(crate) fn null_tlas_header_va() -> Option<u64> {
 impl Metal {
     /// Returns true if the host Metal device supports hardware ray tracing.
     pub(crate) fn supports_raytracing(&self) -> bool {
-        let mut a = RtPrebuildArgs {
-            kind: 1,
-            count: 1,
-            ..Default::default()
-        };
-        let _ = unsafe { self.bridge.call(Call::RtPrebuild, &mut a) };
-        a.supported != 0
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut a = RtPrebuildArgs {
+                kind: 1,
+                count: 1,
+                ..Default::default()
+            };
+            let _ = unsafe { self.bridge.call(Call::RtPrebuild, &mut a) };
+            a.supported != 0
+        })
     }
 
     pub(crate) fn rt_prebuild_blas(&self, geoms: &[RtGeomDesc], allow_refit: bool) -> Option<RtPrebuild> {

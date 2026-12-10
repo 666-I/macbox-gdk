@@ -2008,8 +2008,57 @@ impl<'a> Lower<'a> {
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             self.mem_cache_enter_block(b, &preds);
+            // In paired wave64 mode, wave-uniform SGPR/SCC PHIs (not carrying
+            // per-lane masks or waterfall values) are identical for console
+            // lanes `n` and `n + 32`. Sharing one SSA PHI between both halves
+            // halves loop PHI register pressure and lets `paired_inst` keep
+            // `same_reads == true` for scalar and uniform VALU/load chains
+            // inside loops and after branch merges.
+            let share_uniform_phi = |l: &Self, phi: &crate::ir::Phi| -> bool {
+                l.paired
+                    && l.waterfall_reads.is_empty()
+                    && !l.bad.contains_key(&phi.value)
+                    && (matches!(
+                        phi.reg,
+                        Reg::S(c) if c != EXEC && c != EXEC + 1 && c != VCC && c != VCC + 1
+                    ) || phi.reg == Reg::Scc)
+                    && !l.x.st.masks.contains_key(&phi.value)
+                    && !l.x.st.highs.contains_key(&phi.value)
+                    && !l.x.st.other.contains_key(&phi.value)
+                    && phi.args.iter().all(|a| {
+                        !l.x.st.masks.contains_key(a)
+                            && !l.x.st.highs.contains_key(a)
+                            && !l.x.st.other.contains_key(a)
+                    })
+            };
+            let shared_flags: Vec<bool> = p.blocks[b]
+                .phis
+                .iter()
+                .map(|phi| share_uniform_phi(&self, phi))
+                .collect();
+            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                if !shared_flags[i] {
+                    continue;
+                }
+                let val = if phi.reg == Reg::Scc {
+                    let v = self.s.m.phi(self.cur, self.s.t.i1);
+                    self.data_phis.push((v, b, i));
+                    Val::Bit(v)
+                } else {
+                    let v = self.s.m.phi(self.cur, self.s.t.i32);
+                    self.data_phis.push((v, b, i));
+                    Val::I32(v)
+                };
+                self.vals.insert(phi.value, val);
+                if let Some(t) = self.twin.as_deref_mut() {
+                    t.vals.insert(phi.value, val);
+                }
+            }
             self.each_lane(|l| {
                 for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                    if shared_flags[i] {
+                        continue;
+                    }
                     let val = match phi.reg {
                         Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
                         _ if l.bad.contains_key(&phi.value) => Val::Missing(l.bad[&phi.value]),
