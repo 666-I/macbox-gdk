@@ -1550,6 +1550,8 @@ static NTSTATUS init(void *p)
         // Test switch (bit 0): the next shard save fails once, to test rescue/replay.
         archive_fail_next_save = (a->test_hooks & 1) != 0;
         if (!device) {
+            if (error_info_level() >= 2)
+                fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
