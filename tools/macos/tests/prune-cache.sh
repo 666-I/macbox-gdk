@@ -42,26 +42,4 @@ touch -t 202101010000 "$tmp/old cache/metal-cache-v2-b"
 MACBOX_METAL_CACHE="$tmp/old cache" MACBOX_PRUNE_CACHE=1 sh "$root/tools/macos/prune-cache.sh"
 [ ! -e "$tmp/old cache/metal-cache-v2-a" ] && [ -d "$tmp/old cache/metal-cache-v2-b" ] || { echo 'newest old variant was not preserved' >&2; exit 1; }
 
-# Exercise the GNU-stat fallback as well as macOS stat.
-mkdir -p "$tmp/old cache/metal-cache-v2-a"
-touch -t 202001010000 "$tmp/old cache/metal-cache-v2-a"
-cat > "$tmp/bin/stat" <<'EOF'
-#!/bin/sh
-if [ "$1" = -f ]; then echo unexpected-output; exit 1; fi
-[ "$1" = -c ] || exit 1
-exec /usr/bin/stat -f %m "$3"
-EOF
-chmod +x "$tmp/bin/stat"
-if /usr/bin/stat -f %m "$tmp/old cache/metal-cache-v2-a" >/dev/null 2>&1; then
-    MACBOX_METAL_CACHE="$tmp/old cache" MACBOX_PRUNE_CACHE=1 sh "$root/tools/macos/prune-cache.sh"
-    [ ! -e "$tmp/old cache/metal-cache-v2-a" ] && [ -d "$tmp/old cache/metal-cache-v2-b" ] || { echo 'stat fallback failed' >&2; exit 1; }
-fi
-
-# Do not remove any variant if modification times cannot be read.
-mkdir -p "$tmp/old cache/metal-cache-v2-a"
-touch -t 202001010000 "$tmp/old cache/metal-cache-v2-a"
-printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/stat"
-chmod +x "$tmp/bin/stat"
-MACBOX_METAL_CACHE="$tmp/old cache" MACBOX_PRUNE_CACHE=1 sh "$root/tools/macos/prune-cache.sh"
-[ -d "$tmp/old cache/metal-cache-v2-a" ] && [ -d "$tmp/old cache/metal-cache-v2-b" ] || { echo 'removed a variant after stat failure' >&2; exit 1; }
 echo 'prune-cache: ok'

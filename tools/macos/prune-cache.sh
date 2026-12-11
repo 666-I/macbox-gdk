@@ -19,23 +19,8 @@ fi
 
 mcache="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
 if [ -d "$mcache" ]; then
-    newest=''
-    newest_mtime=-1
-    for variant in "$mcache"/metal-cache-v2-*; do
-        [ -d "$variant" ] && [ ! -L "$variant" ] || continue
-        mtime=$(stat -f %m "$variant" 2>/dev/null) || mtime=$(stat -c %Y "$variant" 2>/dev/null) || { newest=''; break; }
-        case "$mtime" in ''|*[!0-9]*) newest=''; break ;; esac
-        if [ "$mtime" -gt "$newest_mtime" ]; then
-            newest_mtime=$mtime
-            newest=$variant
-        fi
-    done
-    if [ -n "$newest" ]; then
-        for variant in "$mcache"/metal-cache-v2-*; do
-            [ -d "$variant" ] && [ ! -L "$variant" ] || continue
-            [ "$variant" = "$newest" ] && continue
-            find "$variant" -prune -mtime +7 -exec rm -rf {} + 2>/dev/null || true
-        done
-    fi
+    # Select the newest variant before the temp sweep changes folder mtimes.
+    script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+    sh "$script_dir/prune-metal-variants.sh" "$mcache" 2>/dev/null || true
     find "$mcache" -maxdepth 2 -name '*.tmp.*' -mmin +10 -delete 2>/dev/null || true
 fi
