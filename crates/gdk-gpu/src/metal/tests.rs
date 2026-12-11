@@ -73,6 +73,90 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// A shader can read a typed buffer view (`make_buffer_view`) by resource ID in an argument buffer.
+/// Run with `MTL_SHADER_VALIDATION=1` and `MACBOX_METAL_RESIDENCY_DETACH=0` to check residency.
+#[test]
+fn indirectly_bound_buffer_view_reads_value() {
+    let Some(m) = bridge("indirectly_bound_buffer_view_reads_value") else { return };
+    const R32_UINT: u64 = 53;
+    let backing = Memory::new(1 << 16);
+    backing.words()[0] = 67890;
+    let buf = m.wrap(backing.at, backing.len).expect("backing buffer");
+    let view = m.buffer_view(buf.handle, 0, 16, R32_UINT, 4).expect("typed buffer view");
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Inputs { texture_buffer<uint, access::read> tb; };
+kernel void main_cs(device const Inputs &inputs [[buffer(0)]], device uint &out [[buffer(1)]]) {
+    out = inputs.tb.read(0u).x;
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("read buffer view");
+    let input = Memory::new(1 << 16);
+    let output = Memory::new(1 << 16);
+    input.bytes()[..8].copy_from_slice(&view.resource_id.to_le_bytes());
+    let src = m.wrap(input.at, input.len).expect("input buffer");
+    let dst = m.wrap(output.at, output.len).expect("output buffer");
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (src.handle, dst.handle), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    assert_eq!(output.words()[0], 67890);
+    for handle in [src.handle, dst.handle, view.handle, buf.handle, pipeline.handle] {
+        m.release(handle);
+    }
+}
+
+/// Detached residency sets (`MACBOX_METAL_RESIDENCY_DETACH=1`, default) rely on
+/// `requestResidency`, which macOS drops after ~2 s without a refresh. With eager
+/// residency commits clearing the dirty flags during allocation, a headless run
+/// (no `present()`) with a >2 s CPU gap before `submit()` must still refresh
+/// detached residency before committing the command buffer.
+#[test]
+fn detached_residency_survives_idle_gap_before_submit() {
+    let Some(m) = bridge("detached_residency_survives_idle_gap_before_submit") else {
+        return;
+    };
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main_cs(device const ulong *addrs [[buffer(0)]]) {
+    const device uint *src = reinterpret_cast<const device uint *>(addrs[0]);
+    device uint *dst = reinterpret_cast<device uint *>(addrs[1]);
+    dst[0] = src[0];
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("indirect copy");
+    // 32 KiB buffers sit on their own GPU pages separate from directly bound `args`.
+    let src = m.new_buffer(32768).expect("src buffer");
+    let dst = m.new_buffer(32768).expect("dst buffer");
+    let args = m.new_buffer(64).expect("arg buffer");
+    // SAFETY: fresh shared buffers returned by the Metal bridge.
+    unsafe {
+        *(src.cpu as *mut u32) = 0x1234_5678;
+        *(dst.cpu as *mut u32) = 0xDEAD_BEEF;
+        let ptrs = args.cpu as *mut u64;
+        *ptrs = src.gpu;
+        *ptrs.add(1) = dst.gpu;
+    }
+    // Exceed macOS's ~2 s detached `requestResidency` expiry with no `present()`.
+    std::thread::sleep(Duration::from_millis(3000));
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (args.handle, 0), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    // SAFETY: GPU work completed before reading back `dst`.
+    let got = unsafe { *(dst.cpu as *const u32) };
+    for handle in [args.handle, dst.handle, src.handle, pipeline.handle] {
+        m.release(handle);
+    }
+    assert_eq!(got, 0x1234_5678, "indirect buffer access dropped after idle gap");
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile
