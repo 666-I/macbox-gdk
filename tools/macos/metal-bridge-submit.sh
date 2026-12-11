@@ -1672,11 +1672,12 @@ static NTSTATUS submit(void *p)
                 BLIT
                 GPROF_TAG(2);
                 // A combined depth-stencil texture takes its depth plane
-                // (the plane D3D12 copies as subresource plane 0).
+                // (D3D12 subresource plane 0), or its stencil plane (plane 1)
+                // when the header says so.
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])
-                             options:depth_plane_option(OBJ(o[4]))];
+                             options:plane_option(OBJ(o[4]), (header & K_COPY_STENCIL_PLANE) != 0)];
                 break;
             case K_COPY_TEXTURE:
                 if (len != 16) { ok = 0; break; }
@@ -1693,7 +1694,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
                destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]
-                              options:depth_plane_option(OBJ(o[0]))];
+                              options:plane_option(OBJ(o[0]), (header & K_COPY_STENCIL_PLANE) != 0)];
                 break;
             case K_VERTEX_BUFFERS: {
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
