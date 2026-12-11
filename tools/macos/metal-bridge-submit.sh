@@ -2249,6 +2249,8 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     GPROF_TAG(4);
                     [compute memoryBarrierWithResources:&r count:1];
+                    compute_dirty |= 1;
+                    compute_wrote_since_enc = 1;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
@@ -2269,6 +2271,8 @@ static NTSTATUS submit(void *p)
                     }
                     GPROF_TAG(4);
                     [compute memoryBarrierWithResources:&r count:1];
+                    compute_dirty |= 2;
+                    compute_wrote_since_enc = 1;
                 }
                 break;
             }
