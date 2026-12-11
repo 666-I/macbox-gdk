@@ -371,8 +371,14 @@ impl Lower<'_> {
             && Self::sdwa_dst(inst).is_none()
             && let Some(new) = inst.write(Reg::V(reg))
             && let Some(o) = inst.read(Reg::V(reg))
-            && let Some(&old_f) = self.floats.get(&o)
         {
+            let old_f = if let Some(&old_f) = self.floats.get(&o) {
+                old_f
+            } else if let Some(&Val::I32(old_i)) = self.vals.get(&o) {
+                self.as_float(old_i)
+            } else {
+                return false;
+            };
             let sel_f = self.s.m.select(self.cur, g, f, old_f);
             let sel_i = self.as_int(sel_f);
             self.vals.insert(new, Val::I32(sel_i));

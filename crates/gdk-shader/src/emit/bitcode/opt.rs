@@ -770,6 +770,41 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Push bitcast through select when both arms already exist in `ty`
+                        // (via an inverse bitcast or a 32-bit constant). Bit-exact for all
+                        // 32-bit bit patterns including NaNs and -0.0.
+                        if let V::Inst(y) = x
+                            && let Op::Select(c, a, b) = self.insts[y as usize].op
+                        {
+                            let cast_arm = |m: &mut Self, arm: V| -> Option<V> {
+                                match arm {
+                                    V::Inst(ai) => match m.insts[ai as usize].op {
+                                        Op::Cast(Cast::Bitcast, z) if m.type_of(z) == ty => Some(z),
+                                        _ => None,
+                                    },
+                                    V::Const(ci) => {
+                                        let to_float = matches!(m.types[ty.0 as usize], TypeDef::Float);
+                                        match m.consts[ci as usize].1 {
+                                            Const::Int(bits) if to_float && m.int_bits(from) == Some(32) => {
+                                                Some(m.f32(bits as u32))
+                                            }
+                                            Const::Float(bits) if m.int_bits(ty) == Some(32) => {
+                                                Some(m.int_const(ty, i64::from(bits as i32)))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(a2) = cast_arm(self, a)
+                                && let Some(b2) = cast_arm(self, b)
+                            {
+                                self.insts[i as usize].op = Op::Select(c, a2, b2);
+                                *changed = true;
+                                return None;
+                            }
+                        }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
                         match self.consts[c as usize].1 {
@@ -961,7 +996,18 @@ impl Module {
                         let safe_to_hoist = self.class(&effects, i) == Effect::Pure
                             && (b == h
                                 || match self.insts[i as usize].op {
-                                    Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..) | Op::Load(..) => false,
+                                    // Integer div/rem may trap on /0; IEEE-754 float fdiv never
+                                    // traps on GPU (1.0/0.0 = inf), so loop-invariant fdiv (such
+                                    // as BVH triangle shear `1.0 / d[2]`) is safe to hoist.
+                                    Op::Bin(Bin::UDiv | Bin::URem, ..) | Op::Load(..) => false,
+                                    Op::Bin(Bin::SDiv, ..)
+                                        if !matches!(
+                                            self.types[self.insts[i as usize].ty.0 as usize],
+                                            TypeDef::Float
+                                        ) =>
+                                    {
+                                        false
+                                    }
                                     // Speculatively hoisting resource-indexing / memory-reading
                                     // `Effect::Pure` calls (`cbufferLoadLegacy`, `getDimensions`,
                                     // `createHandle*`, `annotateHandle`, `loadInput`) out of
