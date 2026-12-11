@@ -125,7 +125,7 @@ MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
 # 24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
 MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+  tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # 32–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
 MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 MACBOX_METALFX_FG=1 \
