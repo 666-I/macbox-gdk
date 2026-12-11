@@ -219,9 +219,11 @@ if [ "${MACBOX_SKIP_CACHE_PRUNE:-0}" != 1 ]; then
     fi
     _mcache="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
     if [ -d "$_mcache" ]; then
+        # Keep the most recently modified metal-cache-v2-* variant; remove the others once
+        # `find -mtime +7` matches their folder. Run before the temp sweep: deleting a temp
+        # file updates its variant's date, which must not change this launch's choice.
+        sh tools/macos/prune-metal-variants.sh "$_mcache" 2>/dev/null || true
         find "$_mcache" -maxdepth 2 -name '*.tmp.*' -mmin +10 -delete 2>/dev/null || true
-        # Keep the newest metal-cache-v2-* variant; prune older unused variants after 7 days.
-        find "$_mcache" -mindepth 1 -maxdepth 1 -type d -name 'metal-cache-v2-*' -mtime +7 -exec rm -rf {} + 2>/dev/null || true
     fi
 fi
 
