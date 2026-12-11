@@ -34,6 +34,7 @@ assert_preset() {
 
 assert_preset 16 low-ram
 assert_preset 24 balanced
+assert_preset 0 balanced
 assert_preset 32 high
 assert_preset 36 high
 assert_preset 48 high
