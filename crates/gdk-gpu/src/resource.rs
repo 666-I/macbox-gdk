@@ -4509,6 +4509,52 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_cpu_write_to_an_unordered_texture_is_not_replaced_by_an_older_gpu_copy() {
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED a_cpu_write_to_an_unordered_texture_is_not_replaced_by_an_older_gpu_copy: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 1) };
+        let mut r = null;
+        assert_eq!(create_placed(null, h, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        let (_, at, size) = title_texture(r).expect("texture memory");
+
+        // Establish an older, known GPU image, then complete it before the
+        // CPU's later write. No command writes this texture after that write.
+        let pitch = 64 * 8usize;
+        let src = m.new_buffer(pitch * 64).expect("staging");
+        // SAFETY: the buffer contains at least `pitch * 64` writable bytes.
+        unsafe { std::ptr::write_bytes(src.cpu as *mut u8, 0x3c, pitch * 64) };
+        let mt = crate::metal::texture::texture(r).expect("Metal texture");
+        let mut stream = crate::metal::Stream::default();
+        stream.upload(src.handle, 0, pitch as u64, (pitch * 64) as u64, mt.handle, 0, 0, [0, 0, 0], [64, 64, 1]);
+        let serial = m.submit(&mut stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+
+        let no_read = [0usize, 0];
+        let mut out = std::ptr::null_mut();
+        assert_eq!(map(r, 0, no_read.as_ptr().cast(), &mut out), S_OK);
+        assert_eq!(out as usize, at);
+        // SAFETY: `out` maps this texture's `size` bytes.
+        unsafe { std::ptr::write_bytes(out, 0xcd, size) };
+        unmap(r, 0, std::ptr::null());
+        assert_eq!(map(r, 0, null.cast(), &mut out), S_OK);
+        // SAFETY: the read map still covers this texture's `size` bytes.
+        let observed = unsafe { std::slice::from_raw_parts(out, size) }.to_vec();
+        unmap(r, 0, std::ptr::null());
+        crate::texback::force(false);
+        m.release(src.handle);
+        for item in [r, h] {
+            assert_eq!(slot::<Release>(item, 0x10)(item), 0);
+        }
+        assert!(observed.iter().all(|&b| b == 0xcd), "read map overwrote newer CPU data");
+    }
+
     /// A texture the GPU wrote before the title first maps it to read it
     /// is caught up at that map: its texels are in title memory when `Map`
     /// returns. A CPU-fed one (no render target or unordered access) keeps
