@@ -15,9 +15,11 @@ archive="$tmp/global/com.apple.gpuarchiver/gpuarchiver-old"
 variant="$tmp/cache/metal-cache-v2-f9-c0"
 touch "$tmp/cache/archive.tmp.123"
 touch -t 202001010000 "$archive" "$variant" "$tmp/cache/archive.tmp.123"
+touch -t 202101010000 "$tmp/cache/metal-cache-v2-f10-c0"
 mkdir -p "$tmp/symlink-target"
 touch -t 203001010000 "$tmp/symlink-target"
 ln -s "$tmp/symlink-target" "$tmp/cache/metal-cache-v2-symlink"
+touch -h -t 203001010000 "$tmp/cache/metal-cache-v2-symlink"
 (unset MACBOX_PRUNE_CACHE MACBOX_SKIP_CACHE_PRUNE; sh "$root/tools/macos/prune-cache.sh")
 [ ! -e "$archive" ] && [ -d "$variant" ] && [ -f "$tmp/cache/archive.tmp.123" ] || {
     echo 'default: orphaned GPU scratch was not removed or Metal cache changed' >&2; exit 1;
@@ -26,6 +28,7 @@ mkdir -p "$tmp/global/com.apple.gpuarchiver/gpuarchiver-old" "$tmp/cache/metal-c
 touch -t 202001010000 "$tmp/global/com.apple.gpuarchiver/gpuarchiver-old" "$tmp/cache/metal-cache-v2-f9-c0"
 MACBOX_PRUNE_CACHE=1 MACBOX_SKIP_CACHE_PRUNE=1 sh "$root/tools/macos/prune-cache.sh"
 [ -d "$tmp/global/com.apple.gpuarchiver/gpuarchiver-old" ] || { echo 'explicit skip removed GPU scratch' >&2; exit 1; }
+[ -d "$variant" ] && [ -f "$tmp/cache/archive.tmp.123" ] || { echo 'explicit skip removed Metal cache data' >&2; exit 1; }
 MACBOX_PRUNE_CACHE=1 MACBOX_SKIP_CACHE_PRUNE=0 sh "$root/tools/macos/prune-cache.sh"
 [ ! -e "$tmp/cache/archive.tmp.123" ] && [ ! -d "$tmp/cache/metal-cache-v2-f9-c0" ] || { echo 'opt-in: stale cache fixtures retained' >&2; exit 1; }
 [ -d "$tmp/cache/metal-cache-v2-f10-c0" ] && [ -L "$tmp/cache/metal-cache-v2-symlink" ] && [ -d "$tmp/global/com.apple.gpuarchiver/gpuarchiver-new" ] || { echo 'opt-in: fresh fixtures removed' >&2; exit 1; }
