@@ -75,6 +75,6 @@ jobs:
             echo
             sed -n 's/^POLICY: /- /p' "$RUNNER_TEMP/findings.txt"
             echo
-            echo "Please edit it to remove that material. MacBox GDK is title-agnostic: describe the title as \"a retail GDK title\", and share settings, numbers and trimmed logs instead of screenshots, files or links. See [docs/asset-policy.md](../blob/HEAD/docs/asset-policy.md). A maintainer removes the label once it's fixed."
+            echo "Please edit it to remove that material. MacBox GDK is title-agnostic: describe the title as \"a retail GDK title\", and share settings, numbers and trimmed logs instead of screenshots, files or links. See [docs/asset-policy.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/HEAD/docs/asset-policy.md). A maintainer removes the label once it's fixed."
           } > "$RUNNER_TEMP/comment.md"
           gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null

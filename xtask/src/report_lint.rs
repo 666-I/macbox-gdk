@@ -104,16 +104,14 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
     }) {
         problems.push("links to an image or video".to_owned());
     }
-    let attachment = |u: &&str| {
-        u.contains(FILES)
-            && u.rsplit_once('.')
-                .is_some_and(|(_, ext)| FORBIDDEN_ATTACHMENTS.contains(&ext))
-    };
-    if urls.iter().any(attachment) {
-        problems.push(
-            "attaches a file type that carries game data (save, executable, package or archive)"
-                .to_owned(),
-        );
+    let attached = urls.iter().find_map(|u| {
+        let (_, ext) = u.contains(FILES).then(|| u.rsplit_once('.')).flatten()?;
+        FORBIDDEN_ATTACHMENTS.contains(&ext).then_some(ext)
+    });
+    if let Some(ext) = attached {
+        problems.push(format!(
+            "attaches a .{ext} file, a type that can carry game data"
+        ));
     }
     if lower.contains("magnet:?")
         || urls.iter().any(|u| {
