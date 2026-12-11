@@ -99,6 +99,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | `MACBOX_SAMPLER_REDUCTION` | `0`, `1` | `1` | Map D3D12 minimum/maximum sampler filters (depth pyramids) to Metal's `reductionMode` on macOS 26+; `0` always averages, as before. |
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipelines TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merges consecutive compatible render passes to cut Metal encoder overhead. |
+| `MACBOX_METAL_INDIRECT_COMPUTE_CUT` | `0`, `1` | `1` | Commits earlier GPU work before each indirect compute dispatch so it never reads stale GPU-written arguments (flickering geometry). `0` keeps the work batched. |
 | `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Dispatches single-record uncounted indirect compute directly (`3`: fence-split only after compute write + buffer barrier, `2`: also on pipeline switch, `1`: no fence split, `0`: off). |
 | `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Number of async DirectStorage I/O & decompression worker threads. |
 | `MACBOX_DSTORAGE_ORDER` | `0`, `1` | `1` | Preserves enqueue order for held DirectStorage reads into physical pages. |

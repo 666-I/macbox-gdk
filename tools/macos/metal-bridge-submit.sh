@@ -183,8 +183,22 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
             direct_ind_c = (v && v[0]) ? atoi(v) : 3;
         }
+        // MACBOX_METAL_INDIRECT_COMPUTE_CUT=1: commit earlier GPU work before an
+        // indirect compute dispatch fetches its arguments (default 0: keep it in
+        // the current command buffer).
+        static int indirect_compute_cut = -1;
+        if (indirect_compute_cut < 0) {
+            const char *v = getenv("MACBOX_METAL_INDIRECT_COMPUTE_CUT");
+            indirect_compute_cut = v && strcmp(v, "1") == 0;
+            if (indirect_compute_cut)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_INDIRECT_COMPUTE_CUT=1: committing command buffers before indirect compute\n");
+        }
         int compute_wrote_since_enc = 0;
         int ind_c_saw_barrier = 0;
+        // An indirect-argument barrier (no K_BARRIER_NO_IND) since the last
+        // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: only then can earlier work in
+        // this command buffer have produced arguments the title wants ordered.
+        int ind_cut_barrier = 0;
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -563,6 +577,22 @@ static NTSTATUS submit(void *p)
                 if (!records) { rect_expanded_next = 0; break; }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    // Encoder fences alone can leave a stale GPU-generated work count:
+                    // commit the producer on this queue before encoding the indirect fetch.
+                    // Only after an indirect-argument barrier: a run of indirect
+                    // dispatches behind one barrier commits once, not once each.
+                    if (indirect_compute_cut && ind_cut_barrier && cb_encoded && o[1]) {
+                        ind_cut_barrier = 0;
+                        FLUSH_PRE_MFX();
+                        // No event waits here (unlike after MetalFX): those drain the GPU on
+                        // every such dispatch. This queue runs its command buffers in order,
+                        // and the fences the committed encoders updated still order the
+                        // next encoder's work after theirs.
+                        commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
+                        cb_encoded = 0;
+                        cb_fence_armed = 1;
+                        rfence_armed = 1;
+                    }
                     COMPUTE
                     if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
                         if (compute_wrote_since_enc
@@ -875,6 +905,7 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
+                if (!(header & K_BARRIER_NO_IND)) ind_cut_barrier = 1;
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`), skip non-compute
@@ -1011,7 +1042,7 @@ static NTSTATUS submit(void *p)
                                         batch_scope |= nwanted;
                                     }
                                 }
-                                if (!(nh & K_BARRIER_NO_IND)) ind_c_saw_barrier = 1;
+                                if (!(nh & K_BARRIER_NO_IND)) { ind_c_saw_barrier = 1; ind_cut_barrier = 1; }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
                                 len += nl;

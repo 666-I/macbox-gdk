@@ -163,6 +163,9 @@ d MACBOX_METAL_FAST_IR nobounds
 # following a compute write (synchronizes GPU indirect argument buffer reads
 # without the per-pipeline-switch fence overhead of =2).
 d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
+# Commit earlier work before each indirect compute dispatch so it never reads
+# stale GPU-written arguments (geometry flickering in and out).
+d MACBOX_METAL_INDIRECT_COMPUTE_CUT 1
 d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
