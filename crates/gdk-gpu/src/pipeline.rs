@@ -239,6 +239,10 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: gdk_shader::emit::HostShader,
     pub(crate) used: Vec<gdk_shader::UsedResource>,
+    /// True when the native RDNA2 shader executes any formatted/typed buffer
+    /// load (`buffer_load_format_*` / `tbuffer_load_format_*`), which is the
+    /// only path that can sample a shadowed typed-buffer SRV.
+    pub(crate) reads_typed_buffer: bool,
 }
 
 #[cfg(windows)]
@@ -514,7 +518,7 @@ fn with_resources(
 ) -> Result<Translated, String> {
     use gdk_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let (used, reads_typed_buffer) = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => gdk_shader::native_programs(part.data)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -524,11 +528,23 @@ fn with_resources(
                     HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
                 )
             })
-            .map(|p| p.used)
-            .unwrap_or_default(),
-        None => Vec::new(),
+            .map(|p| {
+                let reads_typed = gdk_shader::gfx10::decode(&p.code)
+                    .map(|insts| {
+                        insts.iter().any(|i| {
+                            i.name().is_some_and(|n| {
+                                n.starts_with("buffer_load_format_")
+                                    || n.starts_with("tbuffer_load_format_")
+                            })
+                        })
+                    })
+                    .unwrap_or(true);
+                (p.used, reads_typed)
+            })
+            .unwrap_or((Vec::new(), false)),
+        None => (Vec::new(), false),
     };
-    Ok(Translated { host, used })
+    Ok(Translated { host, used, reads_typed_buffer })
 }
 
 #[cfg(windows)]
@@ -685,16 +701,23 @@ pub(crate) fn translate_linked(
             // Metal's own count (`MeshOutputs::metal_bytes`, measured):
             // what D3DMetal refuses the pipeline for when it is over.
             let metal_bytes = outputs.map(|o| o.metal_bytes());
-            let ms_used = ms.translated()?.used.clone();
+            let ms_t = ms.translated()?;
+            let ms_used = ms_t.used.clone();
+            let ms_reads_typed = ms_t.reads_typed_buffer;
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
                 used: ms_used,
+                reads_typed_buffer: ms_reads_typed,
             });
             let pixel = match (ps, ps_host) {
-                (Some(p), Some(host)) => Some(p.with_translation(Translated {
-                    host,
-                    used: p.translated()?.used.clone(),
-                })),
+                (Some(p), Some(host)) => {
+                    let pt = p.translated()?;
+                    Some(p.with_translation(Translated {
+                        host,
+                        used: pt.used.clone(),
+                        reads_typed_buffer: pt.reads_typed_buffer,
+                    }))
+                }
                 _ => None,
             };
             tracing::info!(

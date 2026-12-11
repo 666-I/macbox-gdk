@@ -77,7 +77,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
 | `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
-| `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / RAM HUD pill in the top-left corner (`0` hides it). |
+| `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / GPU / RAM / SYS HUD pill in the top-left corner (`0` hides it). |
 | `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Directory for translated DXIL/shader caches. Keep on a fast local SSD. |
 | `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Directory for Metal IR and sharded `MTLBinaryArchive` pipeline caches. Keep on a fast local SSD. |
 | `MACBOX_DATA_DIR` | path | external runtime dir | Directory for title save data and persistent storage (must be outside this repo). |
@@ -227,7 +227,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_FG_AUTO_BIAS` | `0`, `1` | `1` | Closed-loop on-glass FG pacing bias compensating macOS fullscreen Direct-to-Display `afterMinimumDuration` shortfall (~16.7 ms on 120 Hz ProMotion) while leaving windowed mode untouched. |
 | `MACBOX_METAL_VSYNC` | `0`, `1` | `1` | `0` sets `CAMetalLayer.displaySyncEnabled = NO` for uncapped presentation. |
 | `MACBOX_MAX_PENDING_PRESENTS` | `1`..`3` | `2` | Maximum queued asynchronous Metal present frames before backpressure waits. |
-| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Starting state of the top-left FPS / frame-time / CPU / RAM / `Compiling N` HUD overlay; the key left of **1** (`` ` `` / `§`, or fn+F7) turns it on or off in game. |
+| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Starting state of the top-left FPS / frame-time / CPU / GPU / RAM / SYS / `Compiling N` HUD overlay; the key left of **1** (`` ` `` / `§`, or fn+F7) turns it on or off in game. |
 | `MACBOX_PRESENT_COMPOSITE` | `0`, `1` | `1` | Composite UI overlay plane during presentation. |
 
 ### Memory, Textures, Caches & Streaming

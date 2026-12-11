@@ -48,6 +48,7 @@ pub(crate) struct Raster {
 pub(crate) struct ComputeAccess {
     pub(crate) uav_write_mask: u8,
     pub(crate) read_mask: u8,
+    pub(crate) writes_title_memory: bool,
     pub(crate) unbounded_buf_read: bool,
     pub(crate) unbounded_buf_write: bool,
     pub(crate) unbounded_tex_read: bool,
@@ -58,6 +59,7 @@ impl ComputeAccess {
     const CONSERVATIVE: Self = Self {
         uav_write_mask: 3,
         read_mask: 3,
+        writes_title_memory: true,
         unbounded_buf_read: true,
         unbounded_buf_write: true,
         unbounded_tex_read: true,
@@ -79,6 +81,7 @@ impl ComputeAccess {
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
+            writes_title_memory: t.host.writes_title_memory,
             unbounded_buf_read: false,
             unbounded_buf_write: false,
             unbounded_tex_read: false,
@@ -196,6 +199,13 @@ pub(crate) struct MetalPipeline {
     pub(crate) writes_tex_uavs: bool,
     /// Static compute-shader read/write domain & unbounded-access summary.
     pub(crate) compute_access: ComputeAccess,
+    /// True if any stage in this pipeline executes formatted/typed buffer loads
+    /// (`buffer_load_format_*` / `tbuffer_load_format_*`).
+    pub(crate) reads_typed_buffer: bool,
+    /// True if any stage in this pipeline writes to buffer UAVs.
+    pub(crate) writes_buf_uavs: bool,
+    /// True if any stage in this pipeline writes raw title memory.
+    pub(crate) writes_title_memory: bool,
     /// The compute or render pipeline.
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
@@ -801,12 +811,18 @@ impl MetalPipeline {
                     m.compute_pipeline(&c, checked)
                 }
             };
+            let reads_typed_buffer = stages[0].0.translated().map_or(true, |t| t.reads_typed_buffer);
+            let writes_buf_uavs = (compute_access.uav_write_mask & 1) != 0;
+            let writes_title_memory = compute_access.writes_title_memory;
             return match built {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
                     writes_tex_uavs: (compute_access.uav_write_mask & 2) != 0,
                     compute_access,
+                    reads_typed_buffer,
+                    writes_buf_uavs,
+                    writes_title_memory,
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
@@ -894,15 +910,32 @@ impl MetalPipeline {
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
-        let writes_tex_uavs = stages.iter().any(|(s, _)| {
-            s.translated()
-                .map_or(true, |t| (ComputeAccess::from_translated(&t).uav_write_mask & 2) != 0)
-        });
+        let mut writes_tex_uavs = false;
+        let mut reads_typed_buffer = false;
+        let mut writes_buf_uavs = false;
+        let mut writes_title_memory = false;
+        for (s, _) in &stages {
+            if let Some(t) = s.translated() {
+                let acc = ComputeAccess::from_translated(t);
+                writes_tex_uavs |= (acc.uav_write_mask & 2) != 0;
+                reads_typed_buffer |= t.reads_typed_buffer;
+                writes_buf_uavs |= (acc.uav_write_mask & 1) != 0;
+                writes_title_memory |= acc.writes_title_memory;
+            } else {
+                writes_tex_uavs = true;
+                reads_typed_buffer = true;
+                writes_buf_uavs = true;
+                writes_title_memory = true;
+            }
+        }
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
             writes_tex_uavs,
             compute_access: ComputeAccess::CONSERVATIVE,
+            reads_typed_buffer,
+            writes_buf_uavs,
+            writes_title_memory,
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,

@@ -83,6 +83,7 @@ const SLOT_LOCKS: usize = 256;
 /// or re-parsing `D3D12_*_DESC` fields.
 #[derive(Clone, Copy)]
 struct PlacedBufMeta {
+    unordered: bool,
     buf_offset: u64,
     buf_size: u64,
     stand_in: u64,
@@ -128,6 +129,7 @@ fn placed_buf_meta_from_shape(shape: super::inline::Shape) -> Option<PlacedBufMe
     let stride_val = super::host::view_stride(&dummy) | super::host::view_kind(&dummy);
     let stand = stand_in(desc10[0]).unwrap_or(0);
     Some(PlacedBufMeta {
+        unordered,
         buf_offset,
         buf_size,
         stand_in: stand,
@@ -180,6 +182,9 @@ struct SlotMeta {
     /// Title virtual address of a dim-11 hardware RT acceleration structure SRV
     /// mirrored in this slot so TLAS header rebuilds update live slots in place.
     rtas_va: u64,
+    /// Non-empty `(va, len)` if this slot holds a writable buffer UAV, used to
+    /// gate GPU `ShadowTyped` invalidation to shadows overlapping live UAVs.
+    buf_uav: Option<(u64, u64)>,
 }
 
 /// Direct-indexed sharded cache of resolved wrap-independent Metal descriptor
@@ -203,6 +208,7 @@ struct CachedMetalView {
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
     typed_view: Option<Weak<TypedView>>,
+    buf_uav: Option<(u64, u64)>,
 }
 
 struct ResolvedCachedView {
@@ -215,6 +221,7 @@ struct ResolvedCachedView {
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     typed_view: Option<Arc<TypedView>>,
+    buf_uav: Option<(u64, u64)>,
 }
 
 static VIEW_CACHE: [CachePadded<RwLock<Vec<Option<CachedMetalView>>>>; VIEW_CACHE_SHARDS] =
@@ -393,6 +400,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         texture,
         depth,
         typed_view,
+        buf_uav: cached.buf_uav,
     })
 }
 
@@ -545,6 +553,10 @@ pub(crate) struct MetalHeap {
     typed_slots: RwLock<HashMap<u32, Arc<TypedView>>>,
     /// Lock-free bitset mirroring keys in `typed_slots` so non-typed slots skip locking.
     typed_bits: Box<[AtomicU64]>,
+    /// Slots currently holding a writable buffer UAV `(va, len)`.
+    uav_buf_slots: RwLock<HashMap<u32, (u64, u64)>>,
+    /// Lock-free bitset mirroring keys in `uav_buf_slots` so non-UAV slots skip locking.
+    uav_buf_bits: Box<[AtomicU64]>,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
     late_bits: Box<[AtomicU64]>,
     /// Lock-free bitset mirroring dim-11 RTAS SRV slots registered in [`RTAS_SLOTS`].
@@ -623,6 +635,8 @@ impl MetalHeap {
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             typed_slots: RwLock::new(HashMap::default()),
             typed_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            uav_buf_slots: RwLock::new(HashMap::default()),
+            uav_buf_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             rtas_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
@@ -740,6 +754,7 @@ impl MetalHeap {
     fn set_typed_slot(&self, index: u32, tv: Option<Arc<TypedView>>) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
+        let new_shadow = tv.as_ref().and_then(|t| t.shadow.as_ref().map(|_| Arc::clone(t)));
         let old = if let Some(tv) = tv {
             self.typed_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tv)
@@ -749,6 +764,24 @@ impl MetalHeap {
         } else {
             None
         };
+        let old_shadow = old.as_ref().and_then(|t| t.shadow.as_ref().map(|_| Arc::clone(t)));
+        let same_shadow = match (&new_shadow, &old_shadow) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_shadow {
+            if let Some(s) = new_shadow
+                && shadow_gpu_sync_enabled()
+            {
+                live_shadow_add(s);
+            }
+            if let Some(s) = old_shadow
+                && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0
+            {
+                live_shadow_sub(&s);
+            }
+        }
         drop(old);
     }
 
@@ -789,11 +822,46 @@ impl MetalHeap {
     fn take_typed_slot(&self, index: u32) -> Option<Arc<TypedView>> {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
-        if (self.typed_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+        let old = if (self.typed_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
             self.typed_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index)
         } else {
             None
+        };
+        if let Some(tv) = &old
+            && tv.shadow.is_some()
+            && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0
+        {
+            live_shadow_sub(tv);
+        }
+        old
+    }
+
+    #[inline]
+    fn set_uav_buf_slot(&self, index: u32, range: Option<(u64, u64)>) {
+        let idx_u = index as usize;
+        let bit = 1u64 << (idx_u & 63);
+        let had_bit = (self.uav_buf_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
+        if !shadow_gpu_sync_enabled() && !had_bit {
+            return;
+        }
+        let range = if shadow_gpu_sync_enabled() { range } else { None };
+        let old = if let Some(r) = range {
+            self.uav_buf_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+            self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, r)
+        } else if had_bit {
+            self.uav_buf_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index)
+        } else {
+            None
+        };
+        if range != old {
+            if let Some((va, len)) = range {
+                live_buf_uav_add(va, len);
+            }
+            if let Some((va, len)) = old {
+                live_buf_uav_sub(va, len);
+            }
         }
     }
 
@@ -1224,6 +1292,7 @@ impl MetalHeap {
                             key,
                             addr,
                             u64::from(size),
+                            false,
                             default_stand,
                             false,
                             [0; 4],
@@ -1256,6 +1325,7 @@ impl MetalHeap {
                             key,
                             va,
                             pm.buf_size,
+                            pm.unordered,
                             pm.stand_in,
                             true,
                             words,
@@ -1409,6 +1479,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, None);
         self.set_rtas_slot(index, 0);
+        self.set_uav_buf_slot(index, None);
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
@@ -1435,6 +1506,7 @@ impl MetalHeap {
         key: u64,
         va: u64,
         size: u64,
+        unordered: bool,
         stand: u64,
         null_view_always_stand: bool,
         words: [u32; 4],
@@ -1490,6 +1562,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, None);
         self.set_rtas_slot(index, 0);
+        self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
@@ -1601,6 +1674,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, hit.typed_view);
         self.set_rtas_slot(index, 0);
+        self.set_uav_buf_slot(index, hit.buf_uav);
         self.set_maybe_batched(index, hit.entry, late, old_tex.as_ref(), late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -1682,6 +1756,7 @@ impl MetalHeap {
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
                 typed_view: new_typed_view.as_ref().map(Arc::downgrade),
+                buf_uav: meta.buf_uav,
             })
         } else {
             None
@@ -1742,6 +1817,7 @@ impl MetalHeap {
         if meta.rtas_va != 0 {
             late = true;
         }
+        self.set_uav_buf_slot(index, meta.buf_uav);
         if let Some(tb) = new_texback {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tb);
             self.texback_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
@@ -2446,6 +2522,20 @@ impl Drop for MetalHeap {
                 crate::metal::texture::remove_slot(&t);
             }
         }
+        {
+            let typed = std::mem::take(&mut *self.typed_slots.write().unwrap_or_else(|e| e.into_inner()));
+            for (_, tv) in typed {
+                if tv.shadow.is_some() {
+                    live_shadow_sub(&tv);
+                }
+            }
+        }
+        {
+            let uavs = std::mem::take(&mut *self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()));
+            for (_, (va, len)) in uavs {
+                live_buf_uav_sub(va, len);
+            }
+        }
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self_addr);
         }
@@ -2968,6 +3058,9 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
 /// view says. Typed views are counted: made as raw ones for now.
 fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Entry {
     let (offset, size) = desc.map_or((0, len), |d| buffer_range(d, unordered, len));
+    if unordered && at.wrapping_add(offset) != 0 && size != 0 {
+        meta.buf_uav = Some((at.wrapping_add(offset), size));
+    }
     // Shaders may reach it at computed addresses too (`crate::metal::pages`).
     pages::name_holding(at + offset, size);
     // A typed view (a format, neither raw nor structured): a texture buffer
@@ -3103,13 +3196,321 @@ fn alloc_shadow_slab_slice(m: &crate::metal::Metal, bytes: usize) -> Option<(Arc
 /// `resource_id`, so [`evict_unused_typed`] only evicts views with
 /// `Arc::strong_count == 1` (no live heap slot references them). Dropping the
 /// last `Arc` buries the Metal handles through `memory::GRAVE`.
+/// Metadata for a GPU-refreshable shadowed typed-buffer SRV (`RGB32` widened
+/// 12->16 B/element to `RGBA32`, or unaligned `offset % 16 != 0` typed SRVs).
+pub(crate) struct ShadowSyncInfo {
+    pub(crate) id: u64,
+    pub(crate) address: u64,
+    pub(crate) src_bytes: u64,
+    pub(crate) dst_buf: Handle,
+    pub(crate) dst_offset: u64,
+    pub(crate) count: u64,
+    pub(crate) widen_w: Option<u32>,
+    /// Dirty flag updated only in GPU submission/completion order (or on `0->1`
+    /// activation in `live_shadow_add`) and drained by `metal::queue::pump`
+    /// before segments that read formatted/typed buffers.
+    dirty: std::sync::atomic::AtomicBool,
+}
+
 pub(crate) struct TypedView {
     view_handle: Handle,
     buf_handle: Handle,
     resource_id: u64,
     last_used: AtomicU64,
     _slab: Option<Arc<ShadowSlab>>,
+    pub(crate) shadow: Option<ShadowSyncInfo>,
 }
+
+static NEXT_SHADOW_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_SHADOWS: RwLock<Option<HashMap<u64, (Arc<TypedView>, u32)>>> = RwLock::new(None);
+static LIVE_SHADOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE_BUF_UAV_RANGES: RwLock<Option<HashMap<(u64, u64), u32>>> = RwLock::new(None);
+static LIVE_BUF_UAV_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn parse_shadow_gpu_sync_env(v: Option<&str>) -> bool {
+    v.is_some_and(|s| matches!(s.trim(), "1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES"))
+}
+
+#[cfg(test)]
+static TEST_SHADOW_GPU_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) struct TestShadowGpuSyncGuard {
+    prev: u8,
+}
+
+#[cfg(test)]
+impl Drop for TestShadowGpuSyncGuard {
+    fn drop(&mut self) {
+        TEST_SHADOW_GPU_SYNC.store(self.prev, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn enable_shadow_gpu_sync_for_test() -> TestShadowGpuSyncGuard {
+    let prev = TEST_SHADOW_GPU_SYNC.swap(2, Ordering::AcqRel);
+    TestShadowGpuSyncGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn disable_shadow_gpu_sync_for_test() -> TestShadowGpuSyncGuard {
+    let prev = TEST_SHADOW_GPU_SYNC.swap(1, Ordering::AcqRel);
+    TestShadowGpuSyncGuard { prev }
+}
+
+/// GPU refresh for shadowed typed-buffer SRVs (`MACBOX_METAL_SHADOW_GPU_SYNC=1`,
+/// opt-in; default OFF keeps initial CPU-only fill with zero runtime overhead).
+#[inline]
+pub(crate) fn shadow_gpu_sync_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_SHADOW_GPU_SYNC.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_shadow_gpu_sync_env(std::env::var("MACBOX_METAL_SHADOW_GPU_SYNC").ok().as_deref()))
+}
+
+fn live_shadow_add(tv: Arc<TypedView>) {
+    let Some(sh) = tv.shadow.as_ref() else { return };
+    let id = sh.id;
+    let mut guard = LIVE_SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    if let Some((_, count)) = map.get_mut(&id) {
+        *count = count.saturating_add(1);
+    } else {
+        // Writes while no slot referenced this cached shadow were not tracked.
+        sh.dirty.store(true, Ordering::Release);
+        map.insert(id, (tv, 1));
+        LIVE_SHADOW_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn live_shadow_sub(tv: &TypedView) {
+    let Some(sh) = tv.shadow.as_ref() else { return };
+    let id = sh.id;
+    let mut guard = LIVE_SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if let Some((_, count)) = map.get_mut(&id) {
+        if *count <= 1 {
+            map.remove(&id);
+            LIVE_SHADOW_COUNT.fetch_sub(1, Ordering::Release);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+fn live_buf_uav_add(va: u64, len: u64) {
+    if va == 0 || len == 0 {
+        return;
+    }
+    let mut guard = LIVE_BUF_UAV_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    let count = map.entry((va, len)).or_insert(0);
+    if *count == 0 {
+        LIVE_BUF_UAV_COUNT.fetch_add(1, Ordering::Release);
+    }
+    *count = count.saturating_add(1);
+}
+
+fn live_buf_uav_sub(va: u64, len: u64) {
+    if va == 0 || len == 0 {
+        return;
+    }
+    let mut guard = LIVE_BUF_UAV_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if let Some(count) = map.get_mut(&(va, len)) {
+        if *count <= 1 {
+            map.remove(&(va, len));
+            LIVE_BUF_UAV_COUNT.fetch_sub(1, Ordering::Release);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+/// Fast lock-free check: true if GPU shadow sync is enabled and at least one
+/// shadowed typed SRV is currently live in any descriptor heap slot.
+#[inline]
+pub(crate) fn has_live_shadow_typed() -> bool {
+    shadow_gpu_sync_enabled() && LIVE_SHADOW_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Marks live shadowed typed SRVs whose source address overlaps `[va, va + len)` dirty.
+pub(crate) fn mark_shadows_dirty_range(va: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    mark_shadows_dirty_ranges_except(&[(va, va.saturating_add(len))], &[]);
+}
+
+/// Marks live shadowed typed SRVs overlapping any `[start, end)` in `ranges`
+/// dirty, skipping IDs already refreshed cleanly after the segment's last write.
+pub(crate) fn mark_shadows_dirty_ranges_except(ranges: &[(u64, u64)], synced_clean: &[u64]) {
+    if ranges.is_empty() || !has_live_shadow_typed() {
+        return;
+    }
+    let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return };
+    for (tv, _) in map.values() {
+        if let Some(sh) = tv.shadow.as_ref() {
+            if synced_clean.contains(&sh.id) || sh.dirty.load(Ordering::Relaxed) {
+                continue;
+            }
+            let se = sh.address.saturating_add(sh.src_bytes);
+            if ranges.iter().any(|&(a, b)| sh.address < b && a < se) {
+                sh.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Marks live shadowed typed SRVs dirty when a UAV-only buffer-writing shader
+/// executes: only invalidates shadows whose source range overlaps a live
+/// writable buffer UAV in any descriptor heap (skipping static read-only buffers
+/// and IDs already refreshed cleanly after the segment's last write).
+pub(crate) fn mark_shadows_dirty_uav_except(synced_clean: &[u64]) {
+    if !has_live_shadow_typed() || LIVE_BUF_UAV_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let uavs = LIVE_BUF_UAV_RANGES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(uav_map) = uavs.as_ref() else { return };
+    if uav_map.is_empty() {
+        return;
+    }
+    let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return };
+    for (tv, _) in map.values() {
+        if let Some(sh) = tv.shadow.as_ref() {
+            if synced_clean.contains(&sh.id) || sh.dirty.load(Ordering::Relaxed) {
+                continue;
+            }
+            let se = sh.address.saturating_add(sh.src_bytes);
+            if uav_map.keys().any(|&(ua, ul)| sh.address < ua.saturating_add(ul) && ua < se) {
+                sh.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mark_shadows_dirty_uav() {
+    mark_shadows_dirty_uav_except(&[]);
+}
+
+/// Marks all live shadowed typed SRVs dirty (for raw title-memory writers),
+/// skipping IDs already refreshed cleanly after the segment's last write.
+pub(crate) fn mark_shadows_dirty_all_except(synced_clean: &[u64]) {
+    if !has_live_shadow_typed() {
+        return;
+    }
+    let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return };
+    for (tv, _) in map.values() {
+        if let Some(sh) = tv.shadow.as_ref() {
+            if synced_clean.contains(&sh.id) {
+                continue;
+            }
+            sh.dirty.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Returns live shadowed typed SRVs matching a recording's intra-segment writes
+/// without reading or modifying global dirty state (safe for concurrent or
+/// discarded recordings).
+pub(crate) fn collect_matching_live_shadows(all: bool, uav: bool, ranges: &[(u64, u64)]) -> Vec<Arc<TypedView>> {
+    if (!all && !uav && ranges.is_empty()) || !has_live_shadow_typed() {
+        return Vec::new();
+    }
+    let uav_guard = if !all && uav && LIVE_BUF_UAV_COUNT.load(Ordering::Acquire) > 0 {
+        Some(LIVE_BUF_UAV_RANGES.read().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    };
+    let uav_map = uav_guard.as_ref().and_then(|g| g.as_ref());
+    let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    for (tv, _) in map.values() {
+        let Some(sh) = tv.shadow.as_ref() else { continue };
+        let se = sh.address.saturating_add(sh.src_bytes);
+        let hit = all
+            || ranges.iter().any(|&(a, b)| sh.address < b && a < se)
+            || uav_map.is_some_and(|um| um.keys().any(|&(ua, ul)| sh.address < ua.saturating_add(ul) && ua < se));
+        if hit {
+            out.push(Arc::clone(tv));
+        }
+    }
+    out
+}
+
+/// Atomically collects and clears the dirty bit on all currently dirty live
+/// shadowed typed SRVs in GPU submission order (`metal::queue::pump`).
+pub(crate) fn take_dirty_shadow_typed() -> Vec<Arc<TypedView>> {
+    if !has_live_shadow_typed() {
+        return Vec::new();
+    }
+    let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    for (tv, _) in map.values() {
+        if let Some(sh) = tv.shadow.as_ref()
+            && sh.dirty.swap(false, Ordering::AcqRel)
+        {
+            out.push(Arc::clone(tv));
+        }
+    }
+    out
+}
+
+/// Non-consuming snapshot of globally dirty live shadowed typed SRVs for unit
+/// tests calling `Recording::sync_dirty_shadows` directly without `metal::queue`.
+#[cfg(test)]
+pub(crate) fn peek_dirty_shadow_typed() -> Vec<Arc<TypedView>> {
+    if !has_live_shadow_typed() {
+        return Vec::new();
+    }
+    let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    for (tv, _) in map.values() {
+        if let Some(sh) = tv.shadow.as_ref()
+            && sh.dirty.load(Ordering::Acquire)
+        {
+            out.push(Arc::clone(tv));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_shadow(address: u64, dst_buf: Handle) -> Arc<TypedView> {
+    let tv = Arc::new(TypedView {
+        view_handle: 0,
+        buf_handle: 0,
+        resource_id: 0,
+        last_used: AtomicU64::new(0),
+        _slab: None,
+        shadow: Some(ShadowSyncInfo {
+            id: NEXT_SHADOW_ID.fetch_add(1, Ordering::Relaxed),
+            address,
+            src_bytes: 64,
+            dst_buf,
+            dst_offset: 0,
+            count: 64,
+            widen_w: None,
+            dirty: std::sync::atomic::AtomicBool::new(false),
+        }),
+    });
+    live_shadow_add(Arc::clone(&tv));
+    tv
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_live_shadow(tv: &TypedView) { live_shadow_sub(tv); }
 
 impl Drop for TypedView {
     fn drop(&mut self) {
@@ -3220,12 +3621,23 @@ fn shadow_typed_view(
         }
         return Err(4);
     };
+    let shadow = (wrap_id != 0 && buf_handle != 0).then(|| ShadowSyncInfo {
+        id: NEXT_SHADOW_ID.fetch_add(1, Ordering::Relaxed),
+        address,
+        src_bytes,
+        dst_buf: buf_handle,
+        dst_offset: view_offset,
+        count: if widen_w.is_some() { texels } else { src_bytes },
+        widen_w,
+        dirty: std::sync::atomic::AtomicBool::new(false),
+    });
     let tv = Arc::new(TypedView {
         view_handle: v.handle,
         buf_handle: owned_buf,
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
         _slab: slab,
+        shadow,
     });
     let existing = {
         let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
@@ -3401,6 +3813,7 @@ fn typed_view(
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
         _slab: None,
+        shadow: None,
     });
     by_wrap.insert(key, Arc::clone(&tv));
     TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3767,6 +4180,7 @@ mod tests {
             texture: None,
             depth: None,
             typed_view: None,
+            buf_uav: None,
             tex_root: 0,
             wrap_id: 0,
         };
@@ -3807,6 +4221,7 @@ mod tests {
             texture: None,
             depth: None,
             typed_view: None,
+            buf_uav: None,
             tex_root: 0,
             wrap_id: wid,
         };
@@ -4665,7 +5080,7 @@ mod tests {
         let mut stripe = HashMap::default();
         let mut last_chunk_wrap = (0u32, 0u64);
         let epoch = crate::metal::memory::wrap_epoch();
-        let _ = h.write_inline_buffer_in_stripe(&mut stripe, 5, 41, at, 2 << 16, 0, false, [0; 4], 0, epoch, &mut last_chunk_wrap, None);
+        let _ = h.write_inline_buffer_in_stripe(&mut stripe, 5, 41, at, 2 << 16, false, 0, false, [0; 4], 0, epoch, &mut last_chunk_wrap, None);
         assert_eq!(h.keys[5].load(Ordering::Acquire), 41, "cut short: the slot keeps its key and waits");
         crate::metal::memory::wrap(at as usize + (1 << 16), 1 << 16);
         assert_eq!(h.keys[5].load(Ordering::Acquire), FORGOTTEN_KEY, "the rest arrived: the slot is made again");
@@ -4674,5 +5089,154 @@ mod tests {
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A cached shadow may miss GPU writes while it has no live heap slots.
+    #[test]
+    fn reactivated_cached_shadow_refreshes_writes_made_while_unbound() {
+        let _sync_guard = enable_shadow_gpu_sync_for_test();
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        pages::name_buffer(at, 1 << 16);
+        let mut desc = [0u32; 10];
+        (desc[0], desc[1], desc[4], desc[6]) = (42, 1, 1, 16);
+        let mut meta = SlotMeta::default();
+        let entry = buffer_view(at, 1 << 16, Some(&desc), false, &mut meta);
+        assert_ne!(entry.view, 0);
+        let tv = meta.typed_view.take().expect("typed view");
+        let sh = tv.shadow.as_ref().expect("unaligned buffer uses shadow");
+        let heap = MetalHeap::new(false, 8).expect("heap");
+        heap.set_typed_slot(0, Some(Arc::clone(&tv)));
+        let _ = take_dirty_shadow_typed();
+        heap.set_typed_slot(0, None);
+        let place = crate::metal::memory::translate(at + 4, 64).expect("source");
+        let mut write = crate::metal::Stream::default();
+        write.fill(place.handle, place.offset, 64, 0x5a);
+        mark_shadows_dirty_range(at + 4, 64);
+        let serial = m.submit(&mut write).expect("submit write");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        heap.set_typed_slot(0, Some(Arc::clone(&tv)));
+        let dirty = take_dirty_shadow_typed();
+        let out = m.new_buffer(1 << 16).expect("output");
+        let mut read = crate::metal::Stream::default();
+        for view in &dirty {
+            if Arc::ptr_eq(view, &tv)
+                && let Some(shadow) = view.shadow.as_ref()
+            {
+                read.shadow_sync(
+                    (place.handle, place.offset),
+                    0,
+                    0,
+                    shadow.dst_buf,
+                    shadow.dst_offset,
+                    shadow.count,
+                    shadow.widen_w,
+                );
+            }
+        }
+        read.barrier();
+        read.copy((sh.dst_buf, sh.dst_offset), (out.handle, 0), 64);
+        let serial = m.submit(&mut read).expect("submit read");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: `out.cpu` is a 64 KiB shared Metal buffer finished by the wait above.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 64) }.to_vec();
+        let errors_after = m.errors();
+        drop(dirty);
+        heap.set_typed_slot(0, None);
+        drop(heap);
+        drop(tv);
+        pages::buffer_released(at, 1 << 16);
+        crate::metal::memory::unwrap(at as usize, 0);
+        m.release(out.handle);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x5a; 64], "the rebound shadow must contain the GPU write");
+    }
+
+    #[test]
+    fn shadow_uav_range_gating_dirties_only_overlapping_shadows() {
+        let _sync_guard = enable_shadow_gpu_sync_for_test();
+        let s1 = Arc::new(TypedView {
+            view_handle: 0,
+            buf_handle: 0,
+            resource_id: 1,
+            last_used: AtomicU64::new(0),
+            _slab: None,
+            shadow: Some(ShadowSyncInfo {
+                id: NEXT_SHADOW_ID.fetch_add(1, Ordering::Relaxed),
+                address: 0x6000_1000,
+                src_bytes: 0x1000,
+                dst_buf: 1,
+                dst_offset: 0,
+                count: 0x1000,
+                widen_w: None,
+                dirty: std::sync::atomic::AtomicBool::new(false),
+            }),
+        });
+        let s2 = Arc::new(TypedView {
+            view_handle: 0,
+            buf_handle: 0,
+            resource_id: 2,
+            last_used: AtomicU64::new(0),
+            _slab: None,
+            shadow: Some(ShadowSyncInfo {
+                id: NEXT_SHADOW_ID.fetch_add(1, Ordering::Relaxed),
+                address: 0x6000_8000,
+                src_bytes: 0x1000,
+                dst_buf: 2,
+                dst_offset: 0,
+                count: 0x1000,
+                widen_w: None,
+                dirty: std::sync::atomic::AtomicBool::new(false),
+            }),
+        });
+        live_shadow_add(Arc::clone(&s1));
+        live_shadow_add(Arc::clone(&s2));
+        // First activation schedules a refresh; start the gating check clean.
+        let _ = take_dirty_shadow_typed();
+        // Another slot for an already live shadow does not schedule another refresh.
+        live_shadow_add(Arc::clone(&s1));
+        assert!(take_dirty_shadow_typed().is_empty());
+        live_shadow_sub(&s1);
+        // With no live buffer UAVs, UAV dirtying touches nothing.
+        mark_shadows_dirty_uav();
+        assert!(take_dirty_shadow_typed().is_empty());
+
+        // Bind a buffer UAV overlapping only s1.
+        live_buf_uav_add(0x6000_1400, 0x800);
+        mark_shadows_dirty_uav();
+        let dirty = take_dirty_shadow_typed();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].shadow.as_ref().unwrap().id, s1.shadow.as_ref().unwrap().id);
+        assert!(take_dirty_shadow_typed().is_empty(), "drain clears dirty bits");
+
+        // Ranged copy overlapping s2 dirties only s2.
+        mark_shadows_dirty_range(0x6000_8800, 0x400);
+        let dirty2 = take_dirty_shadow_typed();
+        assert_eq!(dirty2.len(), 1);
+        assert_eq!(dirty2[0].shadow.as_ref().unwrap().id, s2.shadow.as_ref().unwrap().id);
+
+        live_buf_uav_sub(0x6000_1400, 0x800);
+        live_shadow_sub(&s1);
+        live_shadow_sub(&s2);
+    }
+
+    #[test]
+    fn shadow_gpu_sync_defaults_off_and_honors_env_override() {
+        assert!(!parse_shadow_gpu_sync_env(None));
+        for v in ["", "0", "false", "off", "no", "FALSE", "OFF", "NO"] {
+            assert!(!parse_shadow_gpu_sync_env(Some(v)), "expected false for {v:?}");
+        }
+        for v in ["1", " 1 ", "true", "TRUE", "on", "ON", "yes", "YES"] {
+            assert!(parse_shadow_gpu_sync_env(Some(v)), "expected true for {v:?}");
+        }
+        let _off = disable_shadow_gpu_sync_for_test();
+        assert!(!shadow_gpu_sync_enabled());
+        assert!(!has_live_shadow_typed());
     }
 }

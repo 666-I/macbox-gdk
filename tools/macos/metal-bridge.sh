@@ -48,6 +48,7 @@ cat <<'OBJC'
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
@@ -73,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 33
+#define ABI 34
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2057,9 +2058,12 @@ struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
     float color[4];
+    float sys_color[4];
     uint32_t count0, fps_chars, count1, count2;
-    uint8_t chars[96];
+    uint32_t sys_start, pad0, pad1, pad2;
+    uint8_t chars[144];
 };
+_Static_assert(sizeof(struct fps_hud_uniform) == 240, "fps_hud_uniform layout");
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -2080,10 +2084,12 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 rect;\n"
     "    float4 inv_target;\n"
     "    float4 color;\n"
+    "    float4 sys_color;\n"
     "    uint count0, fps_chars, count1, count2;\n"
-    "    uchar chars[96];\n"
+    "    uint sys_start, pad0, pad1, pad2;\n"
+    "    uchar chars[144];\n"
     "};\n"
-    "constant uchar kHudGlyphs[41][7] = {\n"
+    "constant uchar kHudGlyphs[42][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -2125,6 +2131,7 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F},\n" // 38: a
     "    {0x02,0x04,0x08,0x08,0x08,0x04,0x02},\n" // 39: (
     "    {0x08,0x04,0x02,0x02,0x02,0x04,0x08},\n" // 40: )
+    "    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},\n" // 41: Y
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -2141,8 +2148,8 @@ static NSString *const PRESENT_SOURCE = @
     "    uint ci = uint(gp.x) / 6u;\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
-    "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 41u) return false;\n"
+    "    uchar g = h.chars[row * 48u + ci];\n"
+    "    if (g >= 42u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -2169,7 +2176,8 @@ static NSString *const PRESENT_SOURCE = @
     "    uint row = 0, ci = 0;\n"
     "    if (hud_hit(gp, h, row, ci)) {\n"
     "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94))\n"
-    "                  : ((row == 2u) ? float3(1.00, 0.82, 0.25) : float3(0.76, 0.84, 0.92));\n"
+    "                  : ((row == 2u) ? float3(1.00, 0.82, 0.25)\n"
+    "                  : ((ci >= h.sys_start) ? h.sys_color.rgb : float3(0.76, 0.84, 0.92)));\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
     "    uint srow = 0, sci = 0;\n"
@@ -2248,8 +2256,131 @@ static uint8_t hud_char_code(char ch)
     case 'a': return 38;
     case '(': return 39;
     case ')': return 40;
+    case 'Y': return 41;
     default:  return 11;
     }
+}
+
+// Sample host CPU %, process RAM MiB, system memory used % (of wire_limit),
+// and Apple Silicon GPU % off the present thread at a 500 ms cadence so
+// fill_fps_hud() only performs relaxed atomic loads and adds zero jitter.
+static _Atomic int hud_cpu_pct = -1;
+static _Atomic int hud_gpu_pct = -1;
+static _Atomic int hud_ram_mb = -1;
+static _Atomic int hud_sys_pct = -1;
+static _Atomic int hud_sys_inflight;
+static _Atomic u64 hud_sys_last_ns;
+
+static void hud_maybe_refresh_sys_metrics(u64 now)
+{
+    u64 last = atomic_load_explicit(&hud_sys_last_ns, memory_order_relaxed);
+    if (last != 0 && (now <= last || now - last < 500000000ull)) return;
+    if (atomic_exchange_explicit(&hud_sys_inflight, 1, memory_order_acq_rel) != 0) return;
+    atomic_store_explicit(&hud_sys_last_ns, now, memory_order_relaxed);
+
+    static dispatch_queue_t sys_q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        sys_q = dispatch_queue_create("macbox.hud.sys", attr);
+    });
+    dispatch_async(sys_q, ^{
+        static mach_port_t host_port = MACH_PORT_NULL;
+        static int have_cpu = 0;
+        static u64 prev_active = 0, prev_total = 0;
+        static io_service_t accel_svc = IO_OBJECT_NULL;
+        static int accel_checked = 0;
+        static int lim_checked = 0;
+        static u64 cached_lim_bytes = 0;
+        static u64 cached_page_bytes = 0;
+
+        if (host_port == MACH_PORT_NULL) host_port = mach_host_self();
+
+        host_cpu_load_info_data_t cpu;
+        mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(host_port, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &ccnt) == KERN_SUCCESS) {
+            u64 active = (u64)cpu.cpu_ticks[CPU_STATE_USER]
+                       + (u64)cpu.cpu_ticks[CPU_STATE_SYSTEM]
+                       + (u64)cpu.cpu_ticks[CPU_STATE_NICE];
+            u64 total = active + (u64)cpu.cpu_ticks[CPU_STATE_IDLE];
+            if (have_cpu && total > prev_total) {
+                int pct = (int)(100.0 * (double)(active - prev_active) / (double)(total - prev_total) + 0.5);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                atomic_store_explicit(&hud_cpu_pct, pct, memory_order_relaxed);
+            }
+            prev_active = active;
+            prev_total = total;
+            have_cpu = 1;
+        }
+
+        task_vm_info_data_t vm;
+        mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
+            u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
+            atomic_store_explicit(&hud_ram_mb, (int)(bytes / 1048576ull), memory_order_relaxed);
+        }
+
+        if (!lim_checked) {
+            lim_checked = 1;
+            u64 lim_bytes = 0;
+            size_t sz = sizeof(lim_bytes);
+            if (sysctlbyname("vm.global_user_wire_limit", &lim_bytes, &sz, NULL, 0) != 0 || lim_bytes == 0) {
+                sz = sizeof(lim_bytes);
+                if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
+            }
+            cached_lim_bytes = lim_bytes;
+            vm_size_t hpg = 0;
+            if (host_page_size(host_port, &hpg) == KERN_SUCCESS && hpg > 0) {
+                cached_page_bytes = (u64)hpg;
+            } else if (vm_kernel_page_size > 0) {
+                cached_page_bytes = (u64)vm_kernel_page_size;
+            } else {
+                cached_page_bytes = (u64)vm_page_size;
+            }
+        }
+        if (cached_lim_bytes > 0 && cached_page_bytes > 0) {
+            vm_statistics64_data_t vm64;
+            mach_msg_type_number_t vm64_cnt = HOST_VM_INFO64_COUNT;
+            if (host_statistics64(host_port, HOST_VM_INFO64, (host_info64_t)&vm64, &vm64_cnt) == KERN_SUCCESS) {
+                u64 app_pages = (vm64.internal_page_count > vm64.purgeable_count)
+                    ? (u64)(vm64.internal_page_count - vm64.purgeable_count) : 0;
+                u64 sys_used = (app_pages + (u64)vm64.wire_count + (u64)vm64.compressor_page_count)
+                    * cached_page_bytes;
+                int pct = (int)(100.0 * (double)sys_used / (double)cached_lim_bytes + 0.5);
+                if (pct < 0) pct = 0;
+                if (pct > 999) pct = 999;
+                atomic_store_explicit(&hud_sys_pct, pct, memory_order_relaxed);
+            }
+        }
+
+        if (!accel_checked) {
+            accel_checked = 1;
+            accel_svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+        }
+        int gpu = -1;
+        if (accel_svc != IO_OBJECT_NULL) {
+            CFTypeRef prop = IORegistryEntryCreateCFProperty(
+                accel_svc, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+            if (prop) {
+                if (CFGetTypeID(prop) == CFDictionaryGetTypeID()) {
+                    CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)prop, CFSTR("Device Utilization %"));
+                    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+                        int val = 0;
+                        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &val)) {
+                            if (val < 0) val = 0;
+                            if (val > 100) val = 100;
+                            gpu = val;
+                        }
+                    }
+                }
+                CFRelease(prop);
+            }
+        }
+        atomic_store_explicit(&hud_gpu_pct, gpu, memory_order_relaxed);
+        atomic_store_explicit(&hud_sys_inflight, 0, memory_order_release);
+    });
 }
 
 static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int presented_frames, int fg_active)
@@ -2261,10 +2392,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     static int head = 0, count = 0;
     static double disp_fps = -1.0, disp_ms = -1.0, disp_real = -1.0;
     static int disp_fg = 0;
-    static double disp_cpu = -1.0, disp_ram_gb = -1.0;
-    static u64 last_update = 0, last_sys_update = 0;
-    static int have_cpu = 0;
-    static u64 prev_active = 0, prev_total = 0;
+    static u64 last_update = 0;
 
     u64 now = now_ns();
     if (presented_frames > 0) {
@@ -2313,34 +2441,13 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
     }
 
-    if (last_sys_update == 0 || now - last_sys_update >= 500000000ull) {
-        last_sys_update = now;
-        host_cpu_load_info_data_t cpu;
-        mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
-        if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &ccnt) == KERN_SUCCESS) {
-            u64 active = (u64)cpu.cpu_ticks[CPU_STATE_USER]
-                       + (u64)cpu.cpu_ticks[CPU_STATE_SYSTEM]
-                       + (u64)cpu.cpu_ticks[CPU_STATE_NICE];
-            u64 total = active + (u64)cpu.cpu_ticks[CPU_STATE_IDLE];
-            if (have_cpu && total > prev_total) {
-                double pct = 100.0 * (double)(active - prev_active) / (double)(total - prev_total);
-                if (pct < 0.0) pct = 0.0;
-                if (pct > 100.0) pct = 100.0;
-                disp_cpu = pct;
-            }
-            prev_active = active;
-            prev_total = total;
-            have_cpu = 1;
-        }
-        task_vm_info_data_t vm;
-        mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
-            u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
-            disp_ram_gb = (double)bytes / 1073741824.0;
-        }
-    }
+    hud_maybe_refresh_sys_metrics(now);
+    int cpu = atomic_load_explicit(&hud_cpu_pct, memory_order_relaxed);
+    int gpu = atomic_load_explicit(&hud_gpu_pct, memory_order_relaxed);
+    int ram_mb = atomic_load_explicit(&hud_ram_mb, memory_order_relaxed);
+    int sys_pct = atomic_load_explicit(&hud_sys_pct, memory_order_relaxed);
 
-    char row0[40], row1[32];
+    char row0[52], row1[64];
     int fps_len = 8;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
@@ -2359,26 +2466,52 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     } else {
         snprintf(row0, sizeof(row0), "-- FPS | --.- ms");
     }
-    if (disp_cpu >= 0.0 && disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU %3.0f%% | RAM %4.1fG", disp_cpu, r);
-    } else if (disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
+
+    if (gpu >= 0 && ram_mb >= 0) {
+        double r = (double)ram_mb / 1024.0;
+        if (r > 99.9) r = 99.9;
+        if (cpu >= 0) {
+            snprintf(row1, sizeof(row1), "CPU %3d%% | GPU %3d%% | RAM %4.1fG", cpu, gpu, r);
+        } else {
+            snprintf(row1, sizeof(row1), "CPU  --%% | GPU %3d%% | RAM %4.1fG", gpu, r);
+        }
+    } else if (cpu >= 0 && ram_mb >= 0) {
+        double r = (double)ram_mb / 1024.0;
+        if (r > 99.9) r = 99.9;
+        snprintf(row1, sizeof(row1), "CPU %3d%% | RAM %4.1fG", cpu, r);
+    } else if (ram_mb >= 0) {
+        double r = (double)ram_mb / 1024.0;
+        if (r > 99.9) r = 99.9;
         snprintf(row1, sizeof(row1), "CPU  --%% | RAM %4.1fG", r);
     } else {
         snprintf(row1, sizeof(row1), "CPU  --%% | RAM --.-G");
     }
 
+    uint32_t sys_start = 48u;
+    float sys_r = 0.76f, sys_g = 0.84f, sys_b = 0.92f;
+    if (sys_pct >= 0) {
+        size_t base_len = strlen(row1);
+        sys_start = (uint32_t)(base_len + 3u);
+        snprintf(row1 + base_len, sizeof(row1) - base_len, " | SYS %3d%%", sys_pct);
+        if (sys_pct >= 95) {
+            sys_r = 1.00f; sys_g = 0.38f; sys_b = 0.35f;
+        } else if (sys_pct >= 85) {
+            sys_r = 1.00f; sys_g = 0.82f; sys_b = 0.25f;
+        }
+    }
+
     memset(hud, 0, sizeof(*hud));
     uint32_t len0 = (uint32_t)strlen(row0);
     uint32_t len1 = (uint32_t)strlen(row1);
-    if (len0 > 32) len0 = 32;
-    if (len1 > 32) len1 = 32;
+    if (len0 > 48) len0 = 48;
+    if (len1 > 48) len1 = 48;
     for (uint32_t i = 0; i < len0; i++) hud->chars[i] = hud_char_code(row0[i]);
-    for (uint32_t i = 0; i < len1; i++) hud->chars[32u + i] = hud_char_code(row1[i]);
+    for (uint32_t i = 0; i < len1; i++) hud->chars[48u + i] = hud_char_code(row1[i]);
     hud->count0 = len0;
     hud->fps_chars = (uint32_t)fps_len;
     hud->count1 = len1;
+    hud->sys_start = sys_start;
+    hud->sys_color[0] = sys_r; hud->sys_color[1] = sys_g; hud->sys_color[2] = sys_b; hud->sys_color[3] = 1.0f;
 
     u64 last_c = atomic_load(&hud_last_compile_ns);
     u64 waiting = atomic_load(&hud_waiting_pipelines);
@@ -2387,20 +2520,21 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
     uint32_t len2 = 0;
     if (compiling) {
-        char row2[32];
+        char row2[52];
         if (waiting > 0) {
             snprintf(row2, sizeof(row2), "Compiling %llu", waiting);
         } else {
             snprintf(row2, sizeof(row2), "Compiling");
         }
         len2 = (uint32_t)strlen(row2);
-        if (len2 > 32) len2 = 32;
-        for (uint32_t i = 0; i < len2; i++) hud->chars[64u + i] = hud_char_code(row2[i]);
+        if (len2 > 48) len2 = 48;
+        for (uint32_t i = 0; i < len2; i++) hud->chars[96u + i] = hud_char_code(row2[i]);
     }
     hud->count2 = len2;
 
     uint32_t max_len = len0 > len1 ? len0 : len1;
     if (len2 > max_len) max_len = len2;
+    if (max_len < 1) max_len = 1;
     float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
     float box_h = ((len2 > 0 ? 27.0f : 17.0f) + 6.0f) * sc;
@@ -5648,6 +5782,7 @@ enum {
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_DETILE_UPLOAD = 32, // src_buf, src_off, dst_tex, packed_meta, pitch_blocks, tail_x|tail_y, elem_w|elem_h, row_start, dst_row_bytes, ox, oy, sw, sh
+    K_SHADOW_SYNC = 33, // src_buf, src_off, dst_buf, dst_off, count, mode | (w_bits << 32)
 };
 
 // Compute kernels for GPU-side console texture detiling (`MACBOX_METAL_GPU_DETILE=1`):
@@ -5851,6 +5986,75 @@ static int detile_overflow_resident(id<MTLResidencySet> __strong *set, id<MTLBuf
     }
     [*set addAllocation:buffer];
     return 1;
+}
+
+// Compute kernels refreshing shadowed typed-buffer SRVs (`RGB32` widened 12->16B
+// or unaligned `offset % 16 != 0` typed SRVs copied 1:1) directly on the GPU.
+static const char *SHADOW_SYNC_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ShadowSyncArgs { uint count; uint w; uint byte_shift; uint src_len; };\n"
+    "kernel void shadow_copy_bytes(device const uchar *src [[buffer(0)]],\n"
+    "                              device uchar *dst [[buffer(1)]],\n"
+    "                              constant ShadowSyncArgs &p [[buffer(2)]],\n"
+    "                              uint gid [[thread_position_in_grid]]) {\n"
+    "    uint base = gid * 16u;\n"
+    "    if (base + 16u <= p.count && (p.byte_shift == 0u || base + 20u <= p.src_len)) {\n"
+    "        device const uint *src_u32 = (device const uint *)src;\n"
+    "        uint w = gid * 4u;\n"
+    "        uint4 v;\n"
+    "        if (p.byte_shift == 0u) {\n"
+    "            v = uint4(src_u32[w], src_u32[w + 1u], src_u32[w + 2u], src_u32[w + 3u]);\n"
+    "        } else {\n"
+    "            uint sh = p.byte_shift * 8u, rsh = 32u - sh;\n"
+    "            uint s0 = src_u32[w], s1 = src_u32[w + 1u], s2 = src_u32[w + 2u], s3 = src_u32[w + 3u], s4 = src_u32[w + 4u];\n"
+    "            v = uint4((s0 >> sh) | (s1 << rsh), (s1 >> sh) | (s2 << rsh), (s2 >> sh) | (s3 << rsh), (s3 >> sh) | (s4 << rsh));\n"
+    "        }\n"
+    "        device uint4 *dst4 = (device uint4 *)dst;\n"
+    "        if (any(v != dst4[gid])) dst4[gid] = v;\n"
+    "    } else if (base < p.count) {\n"
+    "        uint end = min(base + 16u, p.count);\n"
+    "        for (uint k = base; k < end; k++) {\n"
+    "            uchar b = src[k + p.byte_shift];\n"
+    "            if (dst[k] != b) dst[k] = b;\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "kernel void shadow_widen_rgb32(device const uchar *src [[buffer(0)]],\n"
+    "                               device uint4 *dst [[buffer(1)]],\n"
+    "                               constant ShadowSyncArgs &p [[buffer(2)]],\n"
+    "                               uint i [[thread_position_in_grid]]) {\n"
+    "    if (i >= p.count) return;\n"
+    "    uint off = i * 12u + p.byte_shift;\n"
+    "    uint x, y, z;\n"
+    "    if ((off & 3u) == 0u) {\n"
+    "        device const uint *u = (device const uint *)(src + off);\n"
+    "        x = u[0]; y = u[1]; z = u[2];\n"
+    "    } else {\n"
+    "        x = uint(src[off]) | (uint(src[off + 1u]) << 8) | (uint(src[off + 2u]) << 16) | (uint(src[off + 3u]) << 24);\n"
+    "        y = uint(src[off + 4u]) | (uint(src[off + 5u]) << 8) | (uint(src[off + 6u]) << 16) | (uint(src[off + 7u]) << 24);\n"
+    "        z = uint(src[off + 8u]) | (uint(src[off + 9u]) << 8) | (uint(src[off + 10u]) << 16) | (uint(src[off + 11u]) << 24);\n"
+    "    }\n"
+    "    dst[i] = uint4(x, y, z, p.w);\n"
+    "}\n";
+
+struct shadow_sync_args { uint32_t count, w, byte_shift, src_len; };
+
+static id<MTLComputePipelineState> shadow_sync_pipeline(u64 mode)
+{
+    static id<MTLComputePipelineState> made[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SHADOW_SYNC_SOURCE] options:nil error:&e];
+        static NSString *names[2] = { @"shadow_copy_bytes", @"shadow_widen_rgb32" };
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            if (f) made[i] = [device newComputePipelineStateWithFunction:f error:&e];
+            if (!made[i]) fprintf(stderr, "macbox_metal: shadow_sync[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return mode < 2 ? made[mode] : nil;
 }
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
@@ -6657,7 +6861,7 @@ sh "$(dirname "$0")/metal-barrier-batch.sh"
 sh "$(dirname "$0")/metal-bridge-submit.sh"
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController -framework IOKit -framework CoreFoundation
 codesign -s - -f "$so_tmp" 2>/dev/null
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
