@@ -18,6 +18,8 @@
 //!
 //! `MACBOX_DRAIN_BEFORE_LOG=1` (log only) reports per-window indirect compute
 //! dispatch counts by shader hash so a user can identify candidate programs.
+//! A separate list highlights dispatches that use a count buffer, including
+//! ones hidden by the limits on the frequency lists.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -33,6 +35,7 @@ const LOG_NAME: &str = "MACBOX_DRAIN_BEFORE_LOG";
 const FEW: f64 = 4.0;
 const FEW_LISTED: usize = 32;
 const TOP: usize = 8;
+const COUNTED_LISTED: usize = 32;
 
 /// Parsed `MACBOX_DRAIN_BEFORE` rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,11 +246,26 @@ fn log_line(seen: &HashMap<String, [u64; 2]>, frames: f64) -> String {
     if most.len() > TOP {
         most_text.push_str(&format!(", +{} more", most.len() - TOP));
     }
-    format!(
+    let mut line = format!(
         "{LOG_NAME}: {:.1} indirect compute dispatches/frame from {} programs; at most {FEW} per frame: [{few_text}]; most dispatched: [{most_text}]",
         total as f64 / frames,
         seen.len()
-    )
+    );
+    let mut counted: Vec<_> = seen.iter().filter(|(_, counts)| counts[1] > 0).collect();
+    counted.sort_unstable_by(|a, b| a.1[0].cmp(&b.1[0]).then_with(|| a.0.cmp(b.0)));
+    if !counted.is_empty() {
+        let mut counted_text = counted
+            .iter()
+            .take(COUNTED_LISTED)
+            .map(|(h, [n, c])| format!("{h} {:.1}/frame (counted_total={c})", *n as f64 / frames))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if counted.len() > COUNTED_LISTED {
+            counted_text.push_str(&format!(", +{} more", counted.len() - COUNTED_LISTED));
+        }
+        line.push_str(&format!("; count-buffer programs: [{counted_text}]"));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -323,13 +341,68 @@ mod tests {
         seen.insert("0123456789abcdef".to_owned(), [40, 40]);
         seen.insert("fedcba9876543210".to_owned(), [900, 0]);
         let line = log_line(&seen, 10.0);
-        assert!(line.contains("95.0 indirect compute dispatches/frame from 3 programs"), "{line}");
         assert!(
-            line.ends_with(
+            line.contains("95.0 indirect compute dispatches/frame from 3 programs"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
                 "at most 4 per frame: [0123456789abcdef 4.0 (counted 4.0), 8899aabbccddeeff 1.0 (counted 0.0)]; \
                  most dispatched: [fedcba9876543210 90.0 (counted 0.0)]"
             ),
             "{line}"
         );
+        assert!(
+            line.ends_with(
+                "; count-buffer programs: [0123456789abcdef 4.0/frame (counted_total=40)]"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn count_buffer_list_finds_hidden_and_rare_programs() {
+        let mut seen = HashMap::new();
+        for i in 0..40 {
+            seen.insert(format!("few{i:04}"), [3000, 0]);
+            seen.insert(format!("many{i:04}"), [9000, 0]);
+        }
+        seen.insert("rare".to_owned(), [1, 1]);
+        seen.insert("frequent".to_owned(), [5000, 1]);
+        let line = log_line(&seen, 1000.0);
+        let counted = line.split("; count-buffer programs: ").nth(1).unwrap();
+        assert_eq!(
+            counted,
+            "[rare 0.0/frame (counted_total=1), frequent 5.0/frame (counted_total=1)]"
+        );
+        let regular = line.split("; count-buffer programs: ").next().unwrap();
+        assert!(
+            !regular.contains("rare") && !regular.contains("frequent"),
+            "{regular}"
+        );
+    }
+
+    #[test]
+    fn count_buffer_list_is_bounded_and_deterministic() {
+        let seen: HashMap<_, _> = (0..35)
+            .rev()
+            .map(|i| (format!("program{i:02}"), [1, 1]))
+            .collect();
+        let line = log_line(&seen, 1000.0);
+        let counted = line.split("; count-buffer programs: ").nth(1).unwrap();
+        assert!(
+            counted.starts_with("[program00 0.0/frame (counted_total=1)"),
+            "{counted}"
+        );
+        assert!(counted.contains("program31 "));
+        assert!(!counted.contains("program32 "));
+        assert!(counted.ends_with(", +3 more]"), "{counted}");
+    }
+
+    #[test]
+    fn identification_line_without_count_buffers_is_unchanged() {
+        let seen = HashMap::from([("program".to_owned(), [1, 0])]);
+        assert_eq!(log_line(&seen, 1.0),
+            "MACBOX_DRAIN_BEFORE_LOG: 1.0 indirect compute dispatches/frame from 1 programs; at most 4 per frame: [program 1.0 (counted 0.0)]; most dispatched: []");
     }
 }
