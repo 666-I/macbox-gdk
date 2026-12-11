@@ -442,7 +442,8 @@ static NTSTATUS submit(void *p)
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
-                u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
+                u64 rect_records = (w[i + 5] >> 32) ? (w[i + 5] >> 32) : 1;
+                u64 out_b = rect_records * (w[i + 5] & 0xffffffffu) * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
             } else if (k == K_SYNC_DEPTH && l == 6) {
                 u64 smode = w[i + 1];
@@ -1269,12 +1270,13 @@ static NTSTATUS submit(void *p)
                                 if ((h & 0xffff) == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                                     // Find the immediately following K_INDIRECT's clamped slot `k` and rewrite once.
                                     u64 group_start = i, group_end = i;
-                                    u64 min_max_rects = ~0ull;
+                                    u64 min_max_rects = ~0ull, group_records = 1;
                                     uint32_t group_indexed = 0;
                                     while (group_end < a->words) {
                                         u64 gh = w[group_end], gl = (gh >> 16) & 0xffff;
                                         if (gl == 0 || (gh & 0xffff) != K_EXPAND_RECTS_INDIRECT || gl < 9) break;
-                                        if (w[group_end + 5] < min_max_rects) min_max_rects = w[group_end + 5];
+                                        if ((w[group_end + 5] & 0xffffffffu) < min_max_rects) min_max_rects = w[group_end + 5] & 0xffffffffu;
+                                        if ((w[group_end + 5] >> 32) > group_records) group_records = w[group_end + 5] >> 32;
                                         if ((w[group_end + 1] >> 33) & 1u) group_indexed = 1;
                                         group_end += gl;
                                     }
@@ -1283,11 +1285,14 @@ static NTSTATUS submit(void *p)
                                         u64 gl = (w[gi] >> 16) & 0xffff;
                                         const u64 *ro = w + gi + 1;
                                         u64 stride = ro[3] & 0xffffffffu, src_verts = ro[3] >> 32;
-                                        u64 max_rects = ro[4], elen = ro[5];
+                                        // One pitch for the group: the rewrite gives record r the
+                                        // vertex start r * pitch * 6 in every slot's output.
+                                        u64 max_rects = min_max_rects, elen = ro[5];
+                                        u64 records = (ro[4] >> 32) ? (ro[4] >> 32) : 1;
                                         uint32_t is_idx = (uint32_t)((ro[0] >> 33) & 1u);
                                         uint32_t wide_idx = (uint32_t)((ro[0] >> 32) & 1u);
                                         if (elen > 16) elen = 16;
-                                        u64 out_b = (max_rects * 6ull * stride + 15) & ~15ull;
+                                        u64 out_b = (records * (ro[4] & 0xffffffffu) * 6ull * stride + 15) & ~15ull;
                                         u64 out_off = rect_scratch_used;
                                         rect_scratch_used += out_b;
                                         if (rect_prepped < rect_expands) rect_offs[rect_prepped++] = out_off;
@@ -1298,6 +1303,7 @@ static NTSTATUS submit(void *p)
                                             prm.elems_len = (uint32_t)elen;
                                             prm.indexed = is_idx ? (wide_idx ? 2u : 1u) : 0u;
                                             prm.src_verts = (uint32_t)src_verts;
+                                            prm.records = (uint32_t)records;
                                             for (u64 ei = 0; ei < elen; ei++) {
                                                 u64 ew = ro[8 + ei];
                                                 prm.elem_off[ei] = (uint32_t)(ew & 0xffffffffu);
@@ -1310,19 +1316,19 @@ static NTSTATUS submit(void *p)
                                             [compute setBuffer:rect_scratch offset:out_off atIndex:2];
                                             [compute setBytes:&prm length:sizeof(prm) atIndex:3];
                                             [compute setBuffer:(is_idx ? OBJ(ro[6]) : scratch) offset:(is_idx ? ro[7] : 0) atIndex:4];
-                                            [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, 1, 1)
+                                            [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, records, 1)
                                                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                                         }
                                         gi += gl;
                                     }
                                     if (rp && args_off && min_max_rects != ~0ull) {
-                                        struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed };
+                                        struct rect_rewrite_params rw = { (uint32_t)min_max_rects, group_indexed, (uint32_t)group_records };
                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                         [compute setComputePipelineState:rp];
                                         [compute setBuffer:scratch offset:args_off atIndex:0];
                                         [compute setBytes:&rw length:sizeof(rw) atIndex:1];
-                                        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                                                threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                        [compute dispatchThreadgroups:MTLSizeMake((group_records + 63) / 64, 1, 1)
+                                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                     }
                                     RESET_COMPUTE_CACHE();

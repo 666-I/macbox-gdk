@@ -845,6 +845,117 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     m.release(pipeline.handle);
 }
 
+/// Indirect rectangle lists with several records, expanded on the GPU before
+/// the pass: record 0 draws the rectangle of vertices 0 to 2 (the top left
+/// quarter), record 1 the one of vertices 3 to 5 (the bottom right quarter),
+/// plain and through 16-bit indices, all records or only the first by a
+/// count. Every pixel is checked.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_rectangle_lists_expand_every_record() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_rectangle_lists_expand_every_record";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_INPUT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const R32G32_FLOAT: u32 = 16;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let mut position = VertexInput { format: 29, ..Default::default() };
+    position.name[..9].copy_from_slice(b"position0");
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let bytes = memory.bytes();
+    // Three corners a rectangle, the right angle first; the fourth is made.
+    let corners = [[-1.0f32, 1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, -1.0], [0.0, -1.0], [1.0, 0.0]];
+    for (i, c) in corners.iter().enumerate() {
+        bytes[i * 12..i * 12 + 4].copy_from_slice(&c[0].to_le_bytes());
+        bytes[i * 12 + 4..i * 12 + 8].copy_from_slice(&c[1].to_le_bytes());
+    }
+    let mut put = |at: usize, words: &[u32]| {
+        for (i, v) in words.iter().enumerate() {
+            bytes[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put(0x100, &[3, 1, 0, 0, 3, 1, 3, 0]);
+    put(0x200, &[3, 1, 0, 0, 0, 3, 1, 3, 0, 0]);
+    put(0x300, &[1]);
+    for (i, v) in bytes[0x400..0x40c].chunks_mut(2).enumerate() {
+        v.copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let (n, code) = crate::primitive::rect_element_spec(R32G32_FLOAT).expect("a rectangle element");
+    let element = u64::from(code) << 32 | u64::from(n) << 40;
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    for indexed in [false, true] {
+        for counted in [false, true] {
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            s.vertex_buffers(&[(0, w.handle, 0, 12)]);
+            let index = indexed.then_some((w.handle, 0x400, false));
+            s.expand_rects_indirect(0, w.handle, 0, 12, 6, 2, 2, index, &[element]);
+            let count = counted.then_some((w.handle, 0x300));
+            const TRIANGLE: u64 = 3;
+            if indexed {
+                let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x400) };
+                s.indirect(what, (w.handle, 0x200), 20, 2, count, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0x100), 16, 2, count, 1 << 20);
+            }
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+            let want = [64u8, 128, 191, 255];
+            let mut wrong = Vec::new();
+            for (i, p) in pixels.chunks(4).enumerate() {
+                // Row 0 is clip space's top.
+                let (x, row) = (i % 64, i / 64);
+                let inside = (x < 32 && row < 32) || (!counted && x >= 32 && row >= 32);
+                let expected = if inside { want } else { [0; 4] };
+                if p.iter().zip(expected).any(|(&a, b)| a.abs_diff(b) > 1) {
+                    wrong.push((x, row));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "indexed {indexed}, counted {counted}: {} pixels wrong, the first at {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+            m.release(target.handle);
+        }
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
 #[cfg(macbox_dxc_metal)]
 const DRAW_RECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-rect.dxil"));
 

@@ -6657,10 +6657,10 @@ static const char *EXPAND_RECTS_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct RectExpandParams {\n"
-    "    uint stride; uint max_rects; uint elems_len; uint indexed; uint src_verts;\n"
+    "    uint stride; uint max_rects; uint elems_len; uint indexed; uint src_verts; uint records;\n"
     "    uint elem_off[16]; uint elem_kind[16]; uint elem_n[16];\n"
     "};\n"
-    "struct RectRewriteParams { uint max_rects; uint is_indexed; };\n"
+    "struct RectRewriteParams { uint max_rects; uint is_indexed; uint records; };\n"
     "static inline uint elem_bytes(uint k) { return k == 0 ? 4u : ((k == 1 || k == 2 || k == 4) ? 2u : 1u); }\n"
     "static inline float read_comp(const device uchar *p, uint k) {\n"
     "    if (k == 0) { uint u = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24); return as_type<float>(u); }\n"
@@ -6686,13 +6686,16 @@ static const char *EXPAND_RECTS_SOURCE =
     "    return uint(clamp(v, 0, max(int(max_v) - 1, 0)));\n"
     "}\n"
     "kernel void expand_rects_indirect(\n"
-    "    const device uint *args [[buffer(0)]],\n"
+    "    const device uint *all_args [[buffer(0)]],\n"
     "    const device uchar *src [[buffer(1)]],\n"
     "    device uchar *dst [[buffer(2)]],\n"
     "    constant RectExpandParams &p [[buffer(3)]],\n"
     "    const device uchar *ib [[buffer(4)]],\n"
-    "    uint rid [[thread_position_in_grid]]\n"
+    "    uint2 gid [[thread_position_in_grid]]\n"
     ") {\n"
+    "    uint rid = gid.x, rec = gid.y;\n"
+    "    if (rec >= p.records) return;\n"
+    "    const device uint *args = all_args + rec * 5u;\n"
     "    uint rects = min(args[0] / 3u, p.max_rects);\n"
     "    if (rid >= rects || p.stride == 0 || p.src_verts == 0) return;\n"
     "    uint start_i = args[2];\n"
@@ -6729,7 +6732,7 @@ static const char *EXPAND_RECTS_SOURCE =
     "    uint a = (right + 2u) % 3u, b = (right + 1u) % 3u;\n"
     "    uint sv[3] = { s0, s1, s2 };\n"
     "    uint map[6] = { 0u, 1u, 2u, a, b, a };\n"
-    "    uint db = rid * 6u * p.stride;\n"
+    "    uint db = (rec * p.max_rects + rid) * 6u * p.stride;\n"
     "    for (uint slot = 0; slot < 6u; slot++) {\n"
     "        uint sp = sv[map[slot]], dp = db + slot * p.stride;\n"
     "        for (uint i = 0; i < p.stride; i++) dst[dp + i] = src[sp + i];\n"
@@ -6749,18 +6752,21 @@ static const char *EXPAND_RECTS_SOURCE =
     "        }\n"
     "    }\n"
     "}\n"
-    "kernel void rewrite_rect_indirect(device uint *args [[buffer(0)]], constant RectRewriteParams &rw [[buffer(1)]]) {\n"
+    "kernel void rewrite_rect_indirect(device uint *all_args [[buffer(0)]], constant RectRewriteParams &rw [[buffer(1)]],\n"
+    "                                  uint rec [[thread_position_in_grid]]) {\n"
+    "    if (rec >= rw.records) return;\n"
+    "    device uint *args = all_args + rec * 5u;\n"
     "    uint rects = min(args[0] / 3u, rw.max_rects);\n"
     "    args[0] = rects * 6u;\n"
-    "    args[2] = 0u;\n"
+    "    args[2] = rec * rw.max_rects * 6u;\n"
     "    if (rw.is_indexed != 0u) args[3] = args[4];\n"
     "}\n";
 
 struct rect_expand_params {
-    uint32_t stride, max_rects, elems_len, indexed, src_verts;
+    uint32_t stride, max_rects, elems_len, indexed, src_verts, records;
     uint32_t elem_off[16], elem_kind[16], elem_n[16];
 };
-struct rect_rewrite_params { uint32_t max_rects, is_indexed; };
+struct rect_rewrite_params { uint32_t max_rects, is_indexed, records; };
 
 static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 {
