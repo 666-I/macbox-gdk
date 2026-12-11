@@ -86,6 +86,13 @@ static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
 /// allocations and residency-set churn during streaming/load.
 const RT_STAGING_SIZE: usize = 32 << 20;
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE`.
+const BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
+/// `0x2` is `ALLOW_COMPACTION`, which says nothing about whether the build
+/// updates the structure already at the destination.
+const BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20;
+
 /// Returns true if `[va, va + len)` is committed readable memory in the title's
 /// address space (`VirtualQuery`), preventing access violations on GPU-only or
 /// unmapped addresses. Uses a per-TLAS-epoch 16-entry thread-local region cache
@@ -664,8 +671,8 @@ fn shadow_build_blas(m: &super::Metal, d: &D3d12BuildDesc) {
     if geoms.is_empty() {
         return;
     }
-    let allow_refit = (d.inputs.flags & 1) != 0;
-    let perform_update = (d.inputs.flags & 2) != 0;
+    let allow_refit = (d.inputs.flags & BUILD_FLAG_ALLOW_UPDATE) != 0;
+    let perform_update = (d.inputs.flags & BUILD_FLAG_PERFORM_UPDATE) != 0;
     let tlas_gen = TLAS_BUILT.load(Ordering::Relaxed);
     if perform_update {
         let existing_handle = blas_map()
@@ -836,7 +843,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
                 metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>(),
             );
         }
-        let allow_refit = (d.inputs.flags & 1) != 0;
+        let allow_refit = (d.inputs.flags & BUILD_FLAG_ALLOW_UPDATE) != 0;
         if let Some(tlas) = m.rt_build_tlas(
             sh,
             soff,
