@@ -11,6 +11,11 @@ on:
     types: [created, edited]
   pull_request_target:
     types: [opened, edited]
+  # Inline comments on a pull request's diff, and review summaries.
+  pull_request_review_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited]
 
 permissions:
   contents: read
@@ -22,19 +27,24 @@ concurrency:
 
 jobs:
   lint:
-    if: github.actor != 'github-actions[bot]'
+    # A review with no text (a bare approval) has nothing to check.
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      (github.event_name != 'pull_request_review' || github.event.review.body)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # The default branch's own code, never the pull request head.
+      # The default branch's own code, never the pull request head. Review
+      # events would otherwise check out the pull request's merge commit.
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Collect the text
         env:
           TITLE: ${{ github.event.issue.title || github.event.pull_request.title }}
-          BODY: ${{ github.event.comment.body || github.event.issue.body || github.event.pull_request.body }}
-          IS_COMMENT: ${{ github.event.comment != null }}
+          BODY: ${{ github.event.comment.body || github.event.review.body || github.event.issue.body || github.event.pull_request.body }}
+          IS_COMMENT: ${{ github.event.comment != null || github.event.review != null }}
         run: |
           if [ "$IS_COMMENT" = true ]; then
             printf '%s\n' "$BODY" > "$RUNNER_TEMP/report.md"
@@ -57,13 +67,16 @@ jobs:
             echo "found=true" >> "$GITHUB_OUTPUT"
           fi
           cat "$RUNNER_TEMP/findings.txt"
+          # Shown on the run even where the token cannot label: GitHub gives
+          # review events on fork pull requests a read-only token.
+          sed -n 's/^POLICY: /::warning title=Report policy::/p' "$RUNNER_TEMP/findings.txt"
       - name: Label and explain
         if: steps.check.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
           LABELS: ${{ toJSON(github.event.issue.labels || github.event.pull_request.labels) }}
-          WHERE: ${{ github.event.comment.html_url || 'the description' }}
+          WHERE: ${{ github.event.comment.html_url || github.event.review.html_url || 'the description' }}
         run: |
           # One explanation per thread: later hits only keep the label.
           if printf '%s' "$LABELS" | grep -q '"name": *"policy-review"'; then exit 0; fi

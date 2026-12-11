@@ -54,6 +54,12 @@ const FORBIDDEN_ATTACHMENTS: &[&str] = &[
     "zip",
     "7z",
     "rar",
+    "tar",
+    // Compressed tarballs: `.tar.gz` is checked as `gz`.
+    "tgz",
+    "gz",
+    "bz2",
+    "xz",
     // Compiled shaders and GPU captures, which embed the game's code and assets.
     "dxil",
     "dxbc",
@@ -97,15 +103,17 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
     let media = [
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov",
     ];
-    if urls.iter().any(|u| {
-        media
-            .iter()
-            .any(|e| u.split(['?', '#']).next().is_some_and(|p| p.ends_with(e)))
-    }) {
+    if urls
+        .iter()
+        .any(|u| media.iter().any(|e| url_path(u).ends_with(e)))
+    {
         problems.push("links to an image or video".to_owned());
     }
     let attached = urls.iter().find_map(|u| {
-        let (_, ext) = u.contains(FILES).then(|| u.rsplit_once('.')).flatten()?;
+        let (_, ext) = u
+            .contains(FILES)
+            .then(|| url_path(u).rsplit_once('.'))
+            .flatten()?;
         FORBIDDEN_ATTACHMENTS.contains(&ext).then_some(ext)
     });
     if let Some(ext) = attached {
@@ -113,13 +121,7 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
             "attaches a .{ext} file, a type that can carry game data"
         ));
     }
-    if lower.contains("magnet:?")
-        || urls.iter().any(|u| {
-            u.split(['?', '#'])
-                .next()
-                .is_some_and(|p| p.ends_with(".torrent"))
-        })
-    {
+    if lower.contains("magnet:?") || urls.iter().any(|u| url_path(u).ends_with(".torrent")) {
         problems.push("links to a torrent".to_owned());
     }
     let host = |u: &str| {
@@ -150,13 +152,42 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
     problems
 }
 
-/// A Markdown image, `![alt](url)`: the `![` alone also starts Rust's
-/// `vec![…]` and Objective-C's `![obj message]`, which reports quote often.
+/// A URL's path without its query, fragment or trailing sentence punctuation,
+/// so `…/build.exe?download=1` and a sentence ending `…/build.exe.` both end
+/// in `.exe`.
+fn url_path(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.trim_end_matches(['.', ',', ';', ':', '!'])
+}
+
+/// A Markdown image: inline `![alt](url)`, or reference-style `![alt][ref]`,
+/// `![alt][]` or `![alt]` whose `[ref]: url` definition is in the text. The
+/// `![` alone also starts Rust's `vec![…]` and Objective-C's `![obj message]`,
+/// which reports quote often, and a reference with no definition renders as
+/// plain text. `text` is lowercased, as reference labels match without case.
 fn has_markdown_image(text: &str) -> bool {
     text.match_indices("![").any(|(at, _)| {
         let rest = &text[at + 2..];
-        rest.find(['\n', ']'])
-            .is_some_and(|end| rest[end..].starts_with("]("))
+        let Some(end) = rest.find(['\n', ']']) else {
+            return false;
+        };
+        let (alt, after) = (&rest[..end], &rest[end..]);
+        let Some(after) = after.strip_prefix(']') else {
+            return false;
+        };
+        if after.starts_with('(') {
+            return true;
+        }
+        let label = match after.strip_prefix('[') {
+            Some(r) => match r.find(['\n', ']']) {
+                Some(0) if r.starts_with(']') => alt,
+                Some(e) if r[e..].starts_with(']') => &r[..e],
+                _ => return false,
+            },
+            None => alt,
+        };
+        let label = label.trim();
+        !label.is_empty() && text.contains(&format!("[{label}]:"))
     })
 }
 
@@ -236,11 +267,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_reference_style_images() {
+        let def = format!("[shot]: https://{ASSETS}abc");
+        assert!(!clean(&format!("crash: ![frame][shot]\n\n{def}")));
+        assert!(!clean(&format!("crash: ![shot][]\n\n{def}")));
+        assert!(!clean(&format!("crash: ![Shot]\n\n{def}")));
+        // Without a definition the brackets render as text, and indexing
+        // after `vec![…]` is code.
+        assert!(clean("crash: ![frame][shot]"));
+        assert!(clean("let first = vec![1, 2][0];"));
+    }
+
+    #[test]
     fn rejects_game_data_attachments_but_not_logs() {
         let file = |name: &str| format!("https://{FILES}9/{name}");
         assert!(!clean(&file("slot1.sav")));
         assert!(!clean(&file("build.zip")));
         assert!(!clean(&file("title.exe")));
+        assert!(!clean(&format!("{}?download=1", file("title.exe"))));
+        assert!(!clean(&format!("Repro: {}.", file("title.exe"))));
+        assert!(!clean(&file("bundle.tar.gz")));
+        assert!(!clean(&file("bundle.tgz")));
         assert!(clean(&file("metal.log")));
         assert!(clean(&file("test-metal.txt")));
     }
