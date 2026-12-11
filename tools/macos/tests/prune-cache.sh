@@ -11,6 +11,7 @@ printf '%s\n' "$MACBOX_TEST_DARWIN_CACHE"
 EOF
 chmod +x "$tmp/bin/getconf"
 export PATH="$tmp/bin:$PATH" MACBOX_TEST_DARWIN_CACHE="$tmp/global" MACBOX_METAL_CACHE="$tmp/cache"
+unset MACBOX_PRUNE_CACHE MACBOX_SKIP_CACHE_PRUNE
 archive="$tmp/global/com.apple.gpuarchiver/gpuarchiver-old"
 variant="$tmp/cache/metal-cache-v2-f9-c0"
 touch "$tmp/cache/archive.tmp.123"
