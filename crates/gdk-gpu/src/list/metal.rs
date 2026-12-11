@@ -4858,8 +4858,30 @@ impl Recording {
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
     fn fresh(&mut self, t: &MetalTexture) {
+        let skipped = t.skipped_unuploaded();
         if let Some(staging) = t.refresh_now(crate::frame::current(), &mut self.current.stream) {
             self.current.staging.push(staging);
+        }
+        if skipped && !t.skipped_unuploaded() {
+            crate::follow_mip::forced(crate::follow_mip::Forced::Source);
+        }
+    }
+
+    /// A copy or resolve destination that follows its latest view with finer
+    /// levels never uploaded (`MACBOX_TEX_FOLLOW_MIN`), or that the drains
+    /// left out and never uploaded (`MACBOX_TEX_SKIP_UNNAMED`), gets every
+    /// level uploaded first before the GPU writes part of it.
+    fn fresh_to(&mut self, t: &MetalTexture) {
+        if crate::metal::texture::trimmed(t) {
+            crate::follow_mip::add(crate::follow_mip::C::CopyTo, 1);
+            self.fresh(t);
+        } else if t.skipped_unuploaded() {
+            if let Some(staging) = t.refresh_now(crate::frame::current(), &mut self.current.stream) {
+                self.current.staging.push(staging);
+            }
+            if !t.skipped_unuploaded() {
+                crate::follow_mip::forced(crate::follow_mip::Forced::Dest);
+            }
         }
     }
 
@@ -4944,6 +4966,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
@@ -4975,6 +4998,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_to(&to);
                     self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
@@ -5018,6 +5042,7 @@ impl Recording {
                 };
                 self.end_pass();
                 self.fresh(&from);
+                self.fresh_to(&to);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 if crate::snap::trace_shadow_on() && (crate::snap::is_traced_shadow(&from) || crate::snap::is_traced_shadow(&to)) {
@@ -5066,6 +5091,7 @@ impl Recording {
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(place.handle, place.offset, pitch, image, to.handle, phys_level, slice, at, size);
@@ -5077,6 +5103,7 @@ impl Recording {
                         return false;
                     };
                     self.end_pass();
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(buf.handle, 0, pitch, image, to.handle, phys_level, slice, at, size);
@@ -5197,6 +5224,7 @@ impl Recording {
         self.end_pass();
         self.flush_compute_wave();
         self.fresh(&from);
+        self.fresh_to(&to);
         if is_depth {
             self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
             self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
@@ -6318,5 +6346,124 @@ mod tests {
             }
         }
         assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
+    }
+
+    #[test]
+    fn follow_min_a_copy_into_a_trimmed_texture_uploads_its_other_levels_first() {
+        use crate::follow_mip::{self as fm, C, NONE};
+        use crate::metal::texture::{follow_slot, note_viewed_mip, test_changed, test_done, test_hashes, test_pass, trimmed};
+        let name = "follow_min_a_copy_into_a_trimmed_texture_uploads_its_other_levels_first";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        const RGBA8_UNORM: u32 = 28;
+        let a = test_texture(64, 64, RGBA8_UNORM, 1);
+        let b = crate::resource::test_texture_mips(64, 64, RGBA8_UNORM, 0, 4);
+        let (mem, desc) = texture_memory(b).expect("title memory");
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        // SAFETY: B's own memory, `size` bytes; nothing reads it yet.
+        for (i, x) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+            *x = ((i.wrapping_mul(29) ^ (i >> 3)) | 1) as u8;
+        }
+        let bt = crate::metal::texture::texture(b).expect("texture");
+        assert!(crate::metal::texture::follows(&bt));
+        note_viewed_mip(&bt, 3, crate::follow_mip::Path::Srv);
+        follow_slot(&bt, NONE, 3, fm::pin_src::OTHER);
+        assert_eq!(test_pass(&bt, 1), [3]);
+        assert!(trimmed(&bt), "mips 0-2 never uploaded");
+        let (copy_to, before) = (fm::get(C::CopyTo), test_hashes(&bt));
+        let mip3 = CopyLocation {
+            resource: b,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 3, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let mut r = Recording::default();
+        assert!(r.copy_region(&mip3, [0; 3], &CopyLocation::whole(a), Some([0, 0, 0, 8, 8, 1])));
+        assert_eq!(fm::get(C::CopyTo), copy_to + 1);
+        assert_eq!(test_changed(&bt, &before), [0, 1, 2], "mips 0-2 went up before the GPU wrote mip 3");
+        assert!(!trimmed(&bt), "GPU-written now");
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        test_done(&bt);
+        fm::force(None);
+    }
+
+    #[test]
+    fn skip_unnamed_copy_source_and_destination_of_a_skipped_texture_upload_it_first() {
+        use crate::follow_mip::{self as fm, C, NONE};
+        use crate::metal::texture::{
+            add_slot, follow_slot, note_viewed_mip, refresh_untried, remove_slot, test_changed, test_done, test_hashes,
+        };
+        let name = "skip_unnamed_copy_source_and_destination_of_a_skipped_texture_upload_it_first";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        fm::force_skip(Some(true));
+        const RGBA8_UNORM: u32 = 28;
+        let a = test_texture(64, 64, RGBA8_UNORM, 1);
+        let skipped = |seed: usize| {
+            let res = crate::resource::test_texture_mips(64, 64, RGBA8_UNORM, 0, 4);
+            let (mem, desc) = texture_memory(res).expect("title memory");
+            let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+            // SAFETY: the texture's own memory, `size` bytes; nothing reads it yet.
+            for (i, x) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+                *x = ((i.wrapping_mul(29 + seed) ^ (i >> 3)) | 1) as u8;
+            }
+            let t = crate::metal::texture::texture(res).expect("texture");
+            assert!(crate::metal::texture::follows(&t));
+            note_viewed_mip(&t, 0, crate::follow_mip::Path::Srv);
+            follow_slot(&t, NONE, 0, fm::pin_src::OTHER);
+            assert!(add_slot(&t));
+            follow_slot(&t, 0, NONE, fm::pin_src::OTHER);
+            remove_slot(&t);
+            drop(refresh_untried(1 << 42, &mut crate::metal::Stream::default()));
+            assert!(t.skipped_unuploaded(), "left out by the drain");
+            assert!(test_hashes(&t).iter().all(|&h| h == 0));
+            (res, t)
+        };
+        let (b, bt) = skipped(0);
+        let (s, st) = skipped(7);
+        let (dst, src, found) = (fm::get(C::ForcedDst), fm::get(C::ForcedSrc), fm::get(C::FoundCopy));
+        let mut r = Recording::default();
+        let mip3 = CopyLocation {
+            resource: b,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 3, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let before = test_hashes(&bt);
+        assert!(r.copy_region(&mip3, [0; 3], &CopyLocation::whole(a), Some([0, 0, 0, 8, 8, 1])));
+        assert_eq!(fm::get(C::ForcedDst), dst + 1);
+        assert_eq!(test_changed(&bt, &before), [0, 1, 2, 3], "every level went up before the GPU wrote mip 3");
+        let mip0 = CopyLocation {
+            resource: s,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 0, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let before = test_hashes(&st);
+        assert!(r.copy_region(&CopyLocation::whole(a), [0; 3], &mip0, None));
+        assert_eq!(fm::get(C::ForcedSrc), src + 1);
+        assert_eq!(test_changed(&st, &before), [0, 1, 2, 3], "the source went up before the copy read it");
+        assert!(!bt.skipped_unuploaded() && !st.skipped_unuploaded());
+        assert_eq!(fm::get(C::FoundCopy), found, "no GPU write met one never uploaded");
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        test_done(&bt);
+        test_done(&st);
+        fm::force_skip(None);
+        fm::force(None);
     }
 }

@@ -28,7 +28,7 @@
 //! descriptors) and found no buffer view at computed indices.
 
 use crate::fx::{CachePadded, FxHashMap as HashMap, FxHashSet};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{
@@ -185,6 +185,9 @@ struct SlotMeta {
     /// Non-empty `(va, len)` if this slot holds a writable buffer UAV, used to
     /// gate GPU `ShadowTyped` invalidation to shadows overlapping live UAVs.
     buf_uav: Option<(u64, u64)>,
+    /// A view of a texture that follows its latest view (`MACBOX_TEX_FOLLOW_MIN`):
+    /// its levels, for the cache (`crate::follow_mip::pack_cached`); `None` otherwise.
+    fmip: Option<u32>,
 }
 
 /// Direct-indexed sharded cache of resolved wrap-independent Metal descriptor
@@ -209,6 +212,8 @@ struct CachedMetalView {
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
     typed_view: Option<Weak<TypedView>>,
     buf_uav: Option<(u64, u64)>,
+    /// `SlotMeta::fmip` of the entry (`None` with the switch off).
+    fmip: Option<u32>,
 }
 
 struct ResolvedCachedView {
@@ -222,6 +227,8 @@ struct ResolvedCachedView {
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     typed_view: Option<Arc<TypedView>>,
     buf_uav: Option<(u64, u64)>,
+    /// The cached entry's `fmip`.
+    fmip: Option<u32>,
 }
 
 static VIEW_CACHE: [CachePadded<RwLock<Vec<Option<CachedMetalView>>>>; VIEW_CACHE_SHARDS] =
@@ -380,6 +387,9 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         }
         None => None,
     };
+    if let (Some(f), Some(t)) = (cached.fmip, texture.as_ref()) {
+        crate::metal::texture::cached_view_noted(t, f);
+    }
     let depth = match &cached.depth {
         Some((w, u)) => {
             let t = w.upgrade()?;
@@ -401,6 +411,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         depth,
         typed_view,
         buf_uav: cached.buf_uav,
+        fmip: cached.fmip,
     })
 }
 
@@ -561,6 +572,10 @@ pub(crate) struct MetalHeap {
     late_bits: Box<[AtomicU64]>,
     /// Lock-free bitset mirroring dim-11 RTAS SRV slots registered in [`RTAS_SLOTS`].
     rtas_bits: Box<[AtomicU64]>,
+    /// Per slot, the `MostDetailedMip` its view of a texture that follows its
+    /// views counts there (`crate::follow_mip::NONE`: none). Made only with
+    /// `MACBOX_TEX_FOLLOW_MIN` on: `None` without it.
+    slot_mips: Option<Box<[AtomicU8]>>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -639,6 +654,8 @@ impl MetalHeap {
             uav_buf_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             rtas_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            slot_mips: (!sampler && crate::follow_mip::on())
+                .then(|| (0..count).map(|_| AtomicU8::new(crate::follow_mip::NONE)).collect()),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -1219,7 +1236,16 @@ impl MetalHeap {
                     forgot_before = super::views_forgot();
                     let view = view_at(i, generation);
                     let epoch_before = crate::metal::memory::wrap_epoch();
-                    let (d, n, cached) = self.write_view_in_stripe(&mut stripe, idx, key, generation, view, epoch_before, None);
+                    let (d, n, cached) = self.write_view_in_stripe(
+                        &mut stripe,
+                        idx,
+                        key,
+                        generation,
+                        view,
+                        epoch_before,
+                        None,
+                        crate::follow_mip::pin_src::SYNC,
+                    );
                     drop_item = d;
                     if let Some(c) = cached {
                         if kind == 0 {
@@ -1380,6 +1406,7 @@ impl MetalHeap {
                             pin,
                             epoch_before,
                             Some(&mut stripe_late),
+                            crate::follow_mip::pin_src::SYNC,
                         );
                         if let Some(d) = drop_item {
                             drops.push(d);
@@ -1445,6 +1472,38 @@ impl MetalHeap {
         row[slot].store(wrap_id, Ordering::Release);
     }
 
+    /// Slot `idx` stops viewing `old` and views `new` with the levels `fmip`
+    /// (`crate::follow_mip::pack_cached`), written through `via`: the textures'
+    /// per-level slot counts move (`crate::metal::texture::follow_slot`).
+    fn follow_slot(
+        &self,
+        idx: usize,
+        old: Option<&Arc<crate::metal::texture::MetalTexture>>,
+        new: Option<&Arc<crate::metal::texture::MetalTexture>>,
+        fmip: Option<u32>,
+        via: u8,
+    ) {
+        use crate::follow_mip::NONE;
+        let Some(mips) = &self.slot_mips else { return };
+        let Some(slot) = mips.get(idx) else { return };
+        let level = match (new, fmip) {
+            (Some(_), Some(f)) => crate::follow_mip::unpack_cached(f).0.min(254) as u8,
+            _ => NONE,
+        };
+        let before = slot.swap(level, Ordering::AcqRel);
+        match (old, new) {
+            (Some(o), Some(n)) if Arc::ptr_eq(o, n) => crate::metal::texture::follow_slot(n, before, level, via),
+            _ => {
+                if let Some(o) = old {
+                    crate::metal::texture::follow_slot(o, before, NONE, via);
+                }
+                if let Some(n) = new {
+                    crate::metal::texture::follow_slot(n, NONE, level, via);
+                }
+            }
+        }
+    }
+
     /// Clears slot `index` to unwritten while holding `BUILDING.read` and its stripe lock.
     #[allow(clippy::type_complexity)]
     fn clear_in_stripe(
@@ -1466,6 +1525,7 @@ impl MetalHeap {
             self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
             old_tex = stripe.remove(&index);
             if let Some(old) = &old_tex {
+                self.follow_slot(idx_u, Some(old), None, None, crate::follow_mip::pin_src::OTHER);
                 crate::metal::texture::remove_slot(old);
             }
         }
@@ -1483,7 +1543,7 @@ impl MetalHeap {
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
-        self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), late_batch);
+        self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), None, late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
@@ -1549,6 +1609,7 @@ impl MetalHeap {
             self.tex_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
             old_tex = stripe.remove(&index);
             if let Some(old) = &old_tex {
+                self.follow_slot(idx_u, Some(old), None, None, crate::follow_mip::pin_src::OTHER);
                 crate::metal::texture::remove_slot(old);
             }
         }
@@ -1575,7 +1636,7 @@ impl MetalHeap {
         } else {
             Some((wrap_id, chunk))
         };
-        self.set_maybe_batched(index, entry, false, old_tex.as_ref(), late_batch);
+        self.set_maybe_batched(index, entry, false, old_tex.as_ref(), None, late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1636,6 +1697,10 @@ impl MetalHeap {
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
         let mut late = false;
+        if self.slot_mips.is_some() && (hit.texture.is_some() || had_tex) {
+            let old = if had_tex { stripe.get(&index) } else { None };
+            self.follow_slot(idx_u, old, hit.texture.as_ref(), hit.fmip, crate::follow_mip::pin_src::CACHE);
+        }
         if hit.texture.is_some() || had_tex {
             let same_tex = match (if had_tex { stripe.get(&index) } else { None }, hit.texture.as_ref()) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1675,7 +1740,7 @@ impl MetalHeap {
         self.set_typed_slot(index, hit.typed_view);
         self.set_rtas_slot(index, 0);
         self.set_uav_buf_slot(index, hit.buf_uav);
-        self.set_maybe_batched(index, hit.entry, late, old_tex.as_ref(), late_batch);
+        self.set_maybe_batched(index, hit.entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(hit.words) };
@@ -1690,7 +1755,7 @@ impl MetalHeap {
 
     /// Writes resolved `view` for `key` into slot `index` while holding
     /// `BUILDING.read` and its stripe lock.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn write_view_in_stripe(
         &self,
         stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
@@ -1700,6 +1765,7 @@ impl MetalHeap {
         view: Option<super::ViewPin>,
         epoch_before: u64,
         late_batch: Option<&mut Vec<StripeLateEntry>>,
+        via: u8,
     ) -> (
         Option<(
             Option<super::ViewPin>,
@@ -1757,6 +1823,7 @@ impl MetalHeap {
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
                 typed_view: new_typed_view.as_ref().map(Arc::downgrade),
                 buf_uav: meta.buf_uav,
+                fmip: meta.fmip,
             })
         } else {
             None
@@ -1780,6 +1847,10 @@ impl MetalHeap {
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         let mut late = false;
+        if self.slot_mips.is_some() && (new_tex.is_some() || had_tex) {
+            let old = if had_tex { stripe.get(&index) } else { None };
+            self.follow_slot(idx_u, old, new_tex.as_ref(), meta.fmip, via);
+        }
         if new_tex.is_some() || had_tex {
             let same_tex = match (if had_tex { stripe.get(&index) } else { None }, new_tex.as_ref()) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -1825,7 +1896,7 @@ impl MetalHeap {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
-        self.set_maybe_batched(index, entry, late, old_tex.as_ref(), late_batch);
+        self.set_maybe_batched(index, entry, late, old_tex.as_ref(), stripe.get(&index), late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1865,8 +1936,15 @@ impl MetalHeap {
     /// upload (`late`) or the slot has such an entry still to write: work
     /// already submitted keeps reading the old one, and `old`, the texture
     /// it views, until then.
-    fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
-        self.set_maybe_batched(index, entry, late, old, None);
+    fn set(
+        &self,
+        index: u32,
+        entry: Entry,
+        late: bool,
+        old: Option<&Arc<crate::metal::texture::MetalTexture>>,
+        named: Option<&Arc<crate::metal::texture::MetalTexture>>,
+    ) {
+        self.set_maybe_batched(index, entry, late, old, named, None);
     }
 
     fn set_maybe_batched(
@@ -1875,6 +1953,7 @@ impl MetalHeap {
         entry: Entry,
         late: bool,
         old: Option<&Arc<crate::metal::texture::MetalTexture>>,
+        named: Option<&Arc<crate::metal::texture::MetalTexture>>,
         late_batch: Option<&mut Vec<StripeLateEntry>>,
     ) {
         let i = index as usize;
@@ -1884,12 +1963,15 @@ impl MetalHeap {
             unsafe { write_entry(self.entries.add(i), entry) };
             return;
         }
+        let named = named
+            .filter(|t| crate::metal::texture::follows(t) && crate::follow_mip::skip_on())
+            .cloned();
         if let Some(batch) = late_batch {
             // Mark `late_bits` immediately so any subsequent write to the same
             // slot within this stripe also queues late; `flush_late_batch`
             // re-asserts `late_bits` under `LATE_SLOTS` before releasing the stripe.
             self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
-            batch.push((index, entry, old.cloned()));
+            batch.push((index, entry, old.cloned(), named));
             return;
         }
         let me = self as *const MetalHeap as usize;
@@ -1898,7 +1980,7 @@ impl MetalHeap {
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
         {
             let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
-            q.push((me, index, entry, old.cloned()));
+            q.push((me, index, entry, old.cloned(), named));
             HAS_LATE.store(true, Ordering::Release);
         }
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
@@ -1914,14 +1996,14 @@ impl MetalHeap {
         let count = batch.len() as u64;
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         let map = slots.get_or_insert_with(HashMap::default);
-        for &(index, _, _) in batch.iter() {
+        for &(index, _, _, _) in batch.iter() {
             *map.entry((me, index)).or_default() += 1;
             let i = index as usize;
             self.late_bits[i >> 6].fetch_or(1u64 << (i & 63), Ordering::Release);
         }
         {
             let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
-            q.extend(batch.drain(..).map(|(index, entry, old)| (me, index, entry, old)));
+            q.extend(batch.drain(..).map(|(index, entry, old, named)| (me, index, entry, old, named)));
             HAS_LATE.store(true, Ordering::Release);
         }
         drop(slots);
@@ -1971,7 +2053,16 @@ impl MetalHeap {
                 forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
                 let epoch_before = crate::metal::memory::wrap_epoch();
-                let (d, n, cached) = self.write_view_in_stripe(&mut stripe, index, key, generation, view, epoch_before, None);
+                let (d, n, cached) = self.write_view_in_stripe(
+                    &mut stripe,
+                    index,
+                    key,
+                    generation,
+                    view,
+                    epoch_before,
+                    None,
+                    crate::follow_mip::pin_src::MIRROR,
+                );
                 if let Some(c) = cached {
                     if kind == 0 {
                         cache_insert.push((i, c));
@@ -2152,7 +2243,7 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
                 }
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
-                h.set(slot as u32, Entry { view, ..Entry::default() }, false, None);
+                h.set(slot as u32, Entry { view, ..Entry::default() }, false, None, None);
                 added.push(slot as u32);
             }
         }
@@ -2165,8 +2256,19 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
     dropped
 }
 
-type StripeLateEntry = (u32, Entry, Option<Arc<crate::metal::texture::MetalTexture>>);
-type LateEntry = (usize, u32, Entry, Option<Arc<crate::metal::texture::MetalTexture>>);
+type StripeLateEntry = (
+    u32,
+    Entry,
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+);
+pub(crate) type LateEntry = (
+    usize,
+    u32,
+    Entry,
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+);
 
 /// Lock-free hint mirroring `!LATE.is_empty()` so `has_late()` avoids locking
 /// `LATE` on every command-list execution.
@@ -2274,10 +2376,84 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
         }
         (late, heaps)
     };
+    write_late(late, heaps, stream)
+}
+
+/// `MACBOX_TEX_SKIP_UNNAMED`: the late entries as they stand, taken before the
+/// drain's upload passes ([`take_late_skipping`] writes them after those passes).
+pub(crate) fn take_late_entries() -> Vec<LateEntry> {
+    if !HAS_LATE.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_LATE.store(false, Ordering::Release);
+    std::mem::take(&mut *q)
+}
+
+/// `MACBOX_TEX_SKIP_UNNAMED`: writes `late` (taken by [`take_late_entries`]
+/// before the drain's passes) into `stream` after its uploads, except each slot
+/// whose last entry views a texture a drain left out and never uploaded: those
+/// slots' entries go back to the front of the queue and wait for the next drain.
+pub(crate) fn take_late_skipping(late: Vec<LateEntry>, stream: &mut crate::metal::Stream) -> Option<crate::metal::texture::Staging> {
+    use crate::follow_mip::{self as fm, C};
+    if late.is_empty() {
+        return None;
+    }
+    let unuploaded = |e: &LateEntry| e.4.as_ref().is_some_and(|t| t.skipped_unuploaded());
+    let mut last: HashMap<(usize, u32), usize> = HashMap::default();
+    for (i, e) in late.iter().enumerate() {
+        last.insert((e.0, e.1), i);
+    }
+    let waiting: FxHashSet<(usize, u32)> =
+        last.iter().filter(|&(_, &i)| unuploaded(&late[i])).map(|(&k, _)| k).collect();
+    let (wait, write): (Vec<LateEntry>, Vec<LateEntry>) = late.into_iter().partition(|e| waiting.contains(&(e.0, e.1)));
+    if !waiting.is_empty() {
+        fm::add(C::Late, waiting.len() as u64);
+        let mut q = LATE.lock().unwrap_or_else(|e| e.into_inner());
+        q.splice(0..0, wait);
+        HAS_LATE.store(true, Ordering::Release);
+    }
+    if write.is_empty() {
+        return None;
+    }
+    let heaps = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heaps: HashMap<usize, Arc<MetalHeap>> = HashMap::default();
+        if let Some(live_map) = live.as_ref() {
+            for &(h, ..) in &write {
+                if !heaps.contains_key(&h)
+                    && let Some(arc) = live_map.get(&h).and_then(Weak::upgrade)
+                {
+                    heaps.insert(h, arc);
+                }
+            }
+        }
+        heaps
+    };
+    write_late(write, heaps, stream)
+}
+
+fn write_late(
+    late: Vec<LateEntry>,
+    heaps: HashMap<usize, Arc<MetalHeap>>,
+    stream: &mut crate::metal::Stream,
+) -> Option<crate::metal::texture::Staging> {
+    if late.is_empty() {
+        return None;
+    }
     let mut live_entries: Vec<(usize, u32, usize, Entry)> = Vec::with_capacity(late.len());
     let mut old_texs: Vec<Arc<crate::metal::texture::MetalTexture>> = Vec::new();
     let mut dead_entries: Vec<(usize, u32)> = Vec::new();
-    for (seq, (heap, index, entry, old)) in late.into_iter().enumerate() {
+    let mut last_named: HashMap<(usize, u32), Arc<crate::metal::texture::MetalTexture>> = HashMap::default();
+    for (seq, (heap, index, entry, old, named)) in late.into_iter().enumerate() {
+        match named {
+            Some(t) => {
+                last_named.insert((heap, index), t);
+            }
+            None => {
+                last_named.remove(&(heap, index));
+            }
+        }
         if heaps.contains_key(&heap) {
             live_entries.push((heap, index, seq, entry));
             if let Some(t) = old {
@@ -2311,6 +2487,21 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
         } else {
             unique.push((heap, index, entry));
             counts.push((heap, index, 1));
+        }
+    }
+    for &(heap, index, _) in &unique {
+        if let Some(t) = last_named.get(&(heap, index))
+            && t.skipped_unuploaded()
+        {
+            crate::follow_mip::add(crate::follow_mip::C::LateUnup, 1);
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    memory = format_args!("{:#x}", t.memory),
+                    slot = index,
+                    "metal: a late descriptor entry written for a texture never uploaded (MACBOX_TEX_SKIP_UNNAMED)"
+                );
+            }
         }
     }
     let size = size_of::<Entry>();
@@ -2483,7 +2674,7 @@ pub(crate) fn update_rtas_slots(title_va: u64, header_gpu_va: u64) {
             .copied()
             == Some(title_va);
         if still_bound {
-            h.set(slot, entry, true, None);
+            h.set(slot, entry, true, None, None);
         }
     }
 }
@@ -2518,7 +2709,8 @@ impl Drop for MetalHeap {
         forget_late(self_addr);
         for stripe in self.slot_locks.iter() {
             let textures = std::mem::take(&mut *stripe.lock().unwrap_or_else(|e| e.into_inner()));
-            for (_, t) in textures {
+            for (index, t) in textures {
+                self.follow_slot(index as usize, Some(&t), None, None, crate::follow_mip::pin_src::OTHER);
                 crate::metal::texture::remove_slot(&t);
             }
         }
@@ -2927,9 +3119,13 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
     let Some(d) = desc else {
-        crate::metal::texture::note_viewed_mip(&t, 0);
+        crate::metal::texture::note_viewed_mip(&t, 0, crate::follow_mip::Path::Default);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        if !unordered && crate::metal::texture::follows(&t) {
+            meta.fmip = Some(crate::follow_mip::pack_cached(0, crate::follow_mip::Path::Default, 0));
+            crate::metal::texture::check_view(&t, 0);
+        }
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
@@ -2981,7 +3177,12 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     // console/D3D12 descriptors frequently pass 15 / 4095 for "all remaining".
     let level = level.min(t.mips.saturating_sub(1));
     let levels = levels.min(t.mips.saturating_sub(level)).max(1);
-    crate::metal::texture::note_viewed_mip(&t, level);
+    crate::metal::texture::note_viewed_mip(&t, level, crate::follow_mip::Path::Srv);
+    if !unordered && crate::metal::texture::follows(&t) {
+        let dim = dimension.min(254) as u8;
+        meta.fmip = Some(crate::follow_mip::pack_cached(level, crate::follow_mip::Path::Srv, dim));
+        crate::metal::texture::check_view(&t, level);
+    }
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
     let avail = max_slices.saturating_sub(slice).max(1);
@@ -3951,7 +4152,7 @@ pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>
                     h.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                     let null_view = h.slot_nulls[idx_u].load(Ordering::Relaxed);
                     let view = if null_view != 0 { null_view } else { default_stand };
-                    h.set(idx, Entry { view, ..Entry::default() }, false, None);
+                    h.set(idx, Entry { view, ..Entry::default() }, false, None, None);
                     dropped.push(old);
                 }
             }
@@ -4183,6 +4384,7 @@ mod tests {
             buf_uav: None,
             tex_root: 0,
             wrap_id: 0,
+            fmip: None,
         };
         let mut shard = PlacedTexShard::new();
         for key in 0..=PLACED_TEX_CACHE_CAP as u64 {
@@ -4224,6 +4426,7 @@ mod tests {
             buf_uav: None,
             tex_root: 0,
             wrap_id: wid,
+            fmip: None,
         };
         let target_wid = 777_001;
         let sibling_wid = 777_002;
@@ -4827,13 +5030,13 @@ mod tests {
         // SAFETY: inside the entries.
         let read = |i: usize| unsafe { h.entries.add(i).read() };
         let late = || h.late_bits[0].load(Ordering::Acquire) & (1 << 5) != 0;
-        h.set(5, entry(10), false, None);
+        h.set(5, entry(10), false, None, None);
         assert_eq!(read(5), entry(10), "written at once");
-        h.set(5, entry(20), true, None);
+        h.set(5, entry(20), true, None, None);
         assert_eq!(read(5), entry(10), "work submitted before reads the old entry");
-        h.set(5, entry(30), false, None);
+        h.set(5, entry(30), false, None, None);
         assert_eq!(read(5), entry(10), "a later entry waits behind the late one");
-        h.set(6, entry(40), false, None);
+        h.set(6, entry(40), false, None, None);
         assert_eq!(read(6), entry(40), "other slots are written at once");
         let mut stream = crate::metal::Stream::default();
         if let Some(staging) = take_late(&mut stream) {
@@ -4848,8 +5051,190 @@ mod tests {
         }
         assert_eq!(read(5), entry(30), "the GPU wrote the slot's last entry");
         assert!(!late(), "and the slot takes entries at once again");
-        h.set(5, entry(50), false, None);
+        h.set(5, entry(50), false, None, None);
         assert_eq!(read(5), entry(50));
+    }
+
+    #[test]
+    fn follow_min_heap_slots_views_and_cached_entries() {
+        use crate::follow_mip::{self as fm, C};
+        use crate::metal::texture::{test_done, test_levels, test_pass};
+        let name = "follow_min_heap_slots_views_and_cached_entries";
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            fm::force(None);
+            return;
+        };
+        assert!(h.slot_mips.is_some());
+        const RGBA8_UNORM: u32 = 28;
+        let res = crate::resource::test_texture_mips(512, 512, RGBA8_UNORM, 0, 4);
+        let (mem, desc) = crate::resource::texture_memory(res).expect("title memory");
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        // SAFETY: the texture's own memory, `size` bytes; nothing reads it yet.
+        for (i, b) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+        }
+        let t = crate::metal::texture::texture(res).expect("texture");
+        assert!(crate::metal::texture::follows(&t), "a 4-mip 2D texture follows");
+        let srv = |md: u32| View::Shader(res as usize, Some([RGBA8_UNORM, 4, 0x1688, 0, md, u32::MAX, 0, 0, 0, 0]));
+        let stripe_of = |slot: u32| &h.slot_locks[(slot as usize >> 8) & (SLOT_LOCKS - 1)];
+        let write = |slot: u32, v: View| -> Option<CachedMetalView> {
+            let mut stripe = stripe_of(slot).lock().unwrap_or_else(|e| e.into_inner());
+            let pin = Some(super::super::ViewPin { view: v, held: [0; 2] });
+            let (d, _, cached) = h.write_view_in_stripe(
+                &mut stripe,
+                slot,
+                1 << 32 | u64::from(slot),
+                1,
+                pin,
+                crate::metal::memory::wrap_epoch(),
+                None,
+                fm::pin_src::OTHER,
+            );
+            drop(stripe);
+            drop(d);
+            cached
+        };
+        let late = |slot: u32| h.late_bits[0].load(Ordering::Acquire) & (1 << slot) != 0;
+        let lv = || {
+            let (l, held, _) = test_levels(&t);
+            (l, held)
+        };
+        let unheld = fm::get(C::Unheld);
+        write(0, srv(3));
+        assert_eq!(test_pass(&t, 1), [3]);
+        let cached = write(1, srv(1)).expect("a cacheable view");
+        assert!(late(1), "a view of mip 1 waits for mips 1-2");
+        assert_eq!(test_pass(&t, 2), [1, 2]);
+        assert_eq!(lv(), (1, 1));
+        let pins = fm::get(C::PinOther);
+        write(2, srv(3));
+        assert_eq!(fm::get(C::PinOther), pins + 1, "slot 1's view of mip 1 pins the texture");
+        assert_eq!(lv(), (1, 1), "a draw through slot 1 samples uploaded, watched levels");
+        {
+            let mut stripe = stripe_of(1).lock().unwrap_or_else(|e| e.into_inner());
+            drop(h.clear_in_stripe(&mut stripe, 1, unwritten(false), None));
+        }
+        assert_eq!(lv().0, 3, "slot 1 cleared: the finest live view is 3");
+        assert!(test_pass(&t, 3).iter().all(|&m| m >= 3));
+        assert_eq!(lv(), (3, 3));
+        // The cached view of mip 1 written into slot 3 again: noted as a new view.
+        let hit = resolve_cached_entry(&cached, false, 4).expect("the cache holds it");
+        {
+            let mut stripe = stripe_of(3).lock().unwrap_or_else(|e| e.into_inner());
+            drop(h.write_cached_in_stripe(&mut stripe, 3, 1 << 32 | 1, hit, None));
+        }
+        assert!(late(3), "the cached view waits for its levels too");
+        assert_eq!(lv().0, 1);
+        assert!(test_pass(&t, 5).is_empty(), "mips 1-2 rechecked: unchanged, kept");
+        assert_eq!(lv(), (1, 1));
+        assert_eq!(fm::get(C::Unheld), unheld, "no view was made finer than held with nothing due");
+        drop(h);
+        assert_eq!(crate::metal::texture::test_live_finest(&t), None, "the heap's drop took every slot's count off");
+        test_done(&t);
+        fm::force(None);
+    }
+
+    #[test]
+    fn skip_unnamed_a_naming_during_the_drain_is_never_written_before_its_upload() {
+        use crate::follow_mip::{self as fm, C};
+        use crate::metal::texture::{test_changed, test_done, test_drain_hook, test_hashes};
+        let name = "skip_unnamed_a_naming_during_the_drain_is_never_written_before_its_upload";
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            fm::force(None);
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        let texture = |seed: usize| {
+            let res = crate::resource::test_texture_mips(512, 512, RGBA8_UNORM, 0, 4);
+            let (mem, desc) = crate::resource::texture_memory(res).expect("title memory");
+            let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+            // SAFETY: the texture's own memory, `size` bytes; nothing reads it yet.
+            for (i, b) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37 + seed) ^ (i >> 5)) | 1) as u8;
+            }
+            let t = crate::metal::texture::texture(res).expect("texture");
+            assert!(crate::metal::texture::follows(&t));
+            (res, t)
+        };
+        fn srv(res: This, md: u32) -> View {
+            View::Shader(res as usize, Some([RGBA8_UNORM, 4, 0x1688, 0, md, u32::MAX, 0, 0, 0, 0]))
+        }
+        fn write(h: &MetalHeap, slot: u32, v: View) {
+            let mut stripe = h.slot_locks[(slot as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            let pin = Some(super::super::ViewPin { view: v, held: [0; 2] });
+            let (d, ..) = h.write_view_in_stripe(
+                &mut stripe,
+                slot,
+                1 << 32 | u64::from(slot),
+                1,
+                pin,
+                crate::metal::memory::wrap_epoch(),
+                None,
+                fm::pin_src::OTHER,
+            );
+            drop(stripe);
+            drop(d);
+        }
+        fn clear(h: &MetalHeap, slot: u32) {
+            let mut stripe = h.slot_locks[(slot as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            drop(h.clear_in_stripe(&mut stripe, slot, unwritten(false), None));
+        }
+        let at = Arc::as_ptr(&h) as usize;
+        let queued = |slot: u32| LATE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.0 == at && e.1 == slot);
+        let drain = |frame: u64| drop(crate::metal::queue::drain_uploads(false, frame, &mut crate::metal::Stream::default()));
+        let (late0, unup0) = (fm::get(C::Late), fm::get(C::LateUnup));
+
+        fm::force_skip(Some(true));
+        let (res, t) = texture(0);
+        write(&h, 0, srv(res, 0));
+        clear(&h, 0);
+        let h1 = h.clone();
+        test_drain_hook(true, Box::new(move || write(&h1, 1, srv(res, 3))));
+        let before = test_hashes(&t);
+        drain(1 << 43);
+        assert!(h.late_bits[0].load(Ordering::Acquire) & 2 != 0, "slot 1 waits");
+        assert_eq!(test_changed(&t, &before), [3], "named during the drain: uploaded in that same drain (mip 3 on)");
+        assert!(queued(1), "and its entry is not written in that batch, but in the next one");
+        drain((1 << 43) + 1);
+        assert!(!queued(1), "the next drain writes it (the texture is uploaded)");
+        assert_eq!(fm::get(C::LateUnup), unup0);
+        test_done(&t);
+
+        let (res, t) = texture(1);
+        write(&h, 2, srv(res, 0));
+        let h2 = h.clone();
+        test_drain_hook(false, Box::new(move || clear(&h2, 2)));
+        drain((1 << 43) + 2);
+        assert_eq!(fm::get(C::Late), late0 + 1, "kept back");
+        assert!(queued(2));
+        assert!(test_hashes(&t).iter().all(|&x| x == 0), "never uploaded");
+        drain((1 << 43) + 3);
+        assert!(!queued(2), "the freeing entry was written");
+        assert!(test_hashes(&t).iter().all(|&x| x == 0), "and the texture was never needed");
+        assert_eq!(fm::get(C::LateUnup), unup0, "no entry for a texture never uploaded was written");
+        test_done(&t);
+
+        fm::force_skip(Some(false));
+        let (res, t) = texture(2);
+        write(&h, 3, srv(res, 0));
+        clear(&h, 3);
+        let h3 = h.clone();
+        test_drain_hook(true, Box::new(move || write(&h3, 4, srv(res, 3))));
+        let before = test_hashes(&t);
+        drain((1 << 43) + 4);
+        assert_eq!(test_changed(&t, &before), [3], "off: uploaded in that drain (planned after the naming)");
+        assert!(!queued(4), "off: the entry made during the drain is written in it");
+        assert_eq!((fm::get(C::Late), fm::get(C::LateUnup)), (late0 + 1, unup0));
+        test_done(&t);
+        fm::force_skip(None);
+        drop(h);
+        fm::force(None);
     }
 
     #[test]
@@ -4860,7 +5245,7 @@ mod tests {
             return;
         };
         let at = Arc::as_ptr(&h) as usize;
-        h.set(2, Entry::default(), true, None);
+        h.set(2, Entry::default(), true, None, None);
         drop(h);
         let late = LATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!late.iter().any(|e| e.0 == at), "no entry is left for a heap made at its address");
@@ -4878,10 +5263,10 @@ mod tests {
         let read = |i: usize| unsafe { h.entries.add(i).read() };
         let is_late = |i: usize| h.late_bits[i >> 6].load(Ordering::Acquire) & (1u64 << (i & 63)) != 0;
         let mut batch = Vec::new();
-        h.set_maybe_batched(3, entry(100), true, None, Some(&mut batch));
-        h.set_maybe_batched(3, entry(200), false, None, Some(&mut batch));
-        h.set_maybe_batched(4, entry(300), true, None, Some(&mut batch));
-        h.set_maybe_batched(3, entry(400), false, None, Some(&mut batch));
+        h.set_maybe_batched(3, entry(100), true, None, None, Some(&mut batch));
+        h.set_maybe_batched(3, entry(200), false, None, None, Some(&mut batch));
+        h.set_maybe_batched(4, entry(300), true, None, None, Some(&mut batch));
+        h.set_maybe_batched(3, entry(400), false, None, None, Some(&mut batch));
         assert_eq!(batch.len(), 4);
         h.flush_late_batch(&mut batch);
         assert!(batch.is_empty());

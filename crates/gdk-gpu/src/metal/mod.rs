@@ -902,6 +902,7 @@ impl Metal {
                     frame,
                     sync = %crate::descriptor::take_metal_sync_stats(frames),
                     up = %texture::take_upload_stats(frames),
+                    fol = %crate::follow_mip::take_window_text(),
                     watch = %crate::watch::frame_line(frames),
                     msl = %crate::pipeline::metal::direct_msl_stats(),
                     "metal cpu breakdown"

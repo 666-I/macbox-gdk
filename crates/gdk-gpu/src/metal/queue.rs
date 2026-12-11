@@ -261,6 +261,24 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    // A plane no descriptor names that the drains left out and never uploaded
+    // (`MACBOX_TEX_SKIP_UNNAMED`) is uploaded before it is shown (`forced=present`).
+    let skipped = |t: &Option<Arc<super::texture::MetalTexture>>| t.as_ref().is_some_and(|t| t.skipped_unuploaded());
+    if skipped(&texture) || skipped(&overlay) {
+        let mut uploads = super::Stream::default();
+        let mut staging = Vec::new();
+        for t in [texture.as_ref(), overlay.as_ref()].into_iter().flatten() {
+            if t.skipped_unuploaded() {
+                staging.extend(t.refresh_now(crate::frame::current(), &mut uploads));
+                if !t.skipped_unuploaded() {
+                    crate::follow_mip::forced(crate::follow_mip::Forced::Present);
+                }
+            }
+        }
+        if !uploads.is_empty() {
+            enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+        }
+    }
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if crate::snap::needs_sync() || needs_refit {
         flush_submits();
@@ -735,34 +753,8 @@ fn upload_viewed() {
         return;
     }
     let started = std::time::Instant::now();
-    let mut prepared = if full {
-        super::texture::refresh_viewed_prepared(frame)
-    } else {
-        super::texture::refresh_untried_prepared(frame)
-    };
-    // Hold `BUILDING.read` only AFTER Phase 2 detiling (never across `refresh_*`,
-    // which runs on the global Rayon pool alongside `descriptor::metal` workers
-    // taking `BUILDING.read` and would deadlock against a waiting `BUILDING.write`
-    // on writer-preferring RwLocks). Validate zero-copy title-wrap pins under this
-    // single `BUILDING.read` guard before emitting commands and calling
-    // `enqueue_submit`; on the rare concurrent-unmap race, drop `BUILDING.read`,
-    // re-upload only the affected zero-copy textures via staging, and re-acquire.
     let mut uploads = super::Stream::default();
-    let mut staging;
-    let _building = {
-        let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-        if prepared.zc_pins_valid() {
-            staging = prepared.emit_all(&mut uploads);
-            guard
-        } else {
-            drop(guard);
-            prepared.fallback_zero_copy_to_staged();
-            let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-            staging = prepared.emit_all(&mut uploads);
-            guard
-        }
-    };
-    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
+    let (staging, _building) = drain_uploads_into(full, frame, &mut uploads);
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {
@@ -777,6 +769,63 @@ fn upload_viewed() {
         return;
     }
     enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+}
+
+/// The drain's uploads and late descriptor entries for frame `frame` (`full`:
+/// the frame's first, `refresh_viewed_prepared`; else `refresh_untried_prepared`)
+/// recorded into `uploads`, returning the staging guards and the `BUILDING.read()`
+/// guard held through `enqueue_submit`.
+///
+/// With `MACBOX_TEX_SKIP_UNNAMED=1` (one relaxed load without it), late entries
+/// are taken BEFORE the upload passes, a second `refresh_untried_prepared` runs
+/// outside `BUILDING.read()` to upload textures named during the first pass, and
+/// `take_late_skipping` holds back any slot whose last entry still views a
+/// skipped, never-uploaded texture.
+fn drain_uploads_into(
+    full: bool,
+    frame: u64,
+    uploads: &mut super::Stream,
+) -> (Vec<super::texture::Staging>, std::sync::RwLockReadGuard<'static, ()>) {
+    let early = crate::follow_mip::skip_on().then(crate::descriptor::metal::take_late_entries);
+    let mut prepared = if full {
+        super::texture::refresh_viewed_prepared(frame)
+    } else {
+        super::texture::refresh_untried_prepared(frame)
+    };
+    if early.is_some() {
+        prepared.extend(super::texture::refresh_untried_prepared(frame));
+    }
+    // Hold `BUILDING.read` only AFTER Phase 2 detiling (never across `refresh_*`,
+    // which runs on the global Rayon pool alongside `descriptor::metal` workers
+    // taking `BUILDING.read` and would deadlock against a waiting `BUILDING.write`
+    // on writer-preferring RwLocks). Validate zero-copy title-wrap pins under this
+    // single `BUILDING.read` guard before emitting commands and calling
+    // `enqueue_submit`; on the rare concurrent-unmap race, drop `BUILDING.read`,
+    // re-upload only the affected zero-copy textures via staging, and re-acquire.
+    let mut staging;
+    let building = {
+        let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        if prepared.zc_pins_valid() {
+            staging = prepared.emit_all(uploads);
+            guard
+        } else {
+            drop(guard);
+            prepared.fallback_zero_copy_to_staged();
+            let guard = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            staging = prepared.emit_all(uploads);
+            guard
+        }
+    };
+    match early {
+        None => staging.extend(crate::descriptor::metal::take_late(uploads)),
+        Some(late) => staging.extend(crate::descriptor::metal::take_late_skipping(late, uploads)),
+    }
+    (staging, building)
+}
+
+#[cfg(test)]
+pub(crate) fn drain_uploads(full: bool, frame: u64, uploads: &mut super::Stream) -> Vec<super::texture::Staging> {
+    drain_uploads_into(full, frame, uploads).0
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was

@@ -77,6 +77,10 @@ mod mask_count;
 // mac: `MACBOX_DRAIN_BEFORE` (default off): commit command buffer before named
 // compute programs' indirect dispatches, plus `MACBOX_DRAIN_BEFORE_LOG=1`.
 mod drain_before;
+// mac: `MACBOX_TEX_FOLLOW_MIN` and `MACBOX_TEX_SKIP_UNNAMED` (default off):
+// uploads and write watches that follow a texture's finest live view; its
+// rules are plain functions, tested everywhere.
+mod follow_mip;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
 // mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
