@@ -2646,6 +2646,7 @@ static NTSTATUS submit(void *p)
                 id<MTLTexture> out_t = o[6] ? OBJ(o[6]) : nil;
                 if (!color_t || !out_t) { ok = 0; break; }
                 int encoded = 0;
+                id<MTLBuffer> status_t = o[12] ? OBJ(o[12]) : nil;
 #if MACBOX_HAVE_MFX_FG
                 if (@available(macOS 26.0, *)) {
                     u64 fg_flags = o[0];
@@ -2804,6 +2805,10 @@ static NTSTATUS submit(void *p)
                     } else {
                         ok = 0;
                     }
+                }
+                if (status_t && status_t.storageMode != MTLStorageModePrivate
+                    && status_t.length >= sizeof(uint32_t) && status_t.contents) {
+                    *(uint32_t *)status_t.contents = encoded ? 1u : (ok ? 0u : 2u);
                 }
                 break;
             }

@@ -2858,6 +2858,10 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     let stg_d = m.new_buffer(d_img as usize).expect("stg_d");
     let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
     let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+    let status = m.new_buffer(4).expect("metalfx status");
+    let require_fg = std::env::var("MACBOX_TEST_REQUIRE_FG").is_ok_and(|v| v == "1");
+    // SAFETY: the shared buffer is four bytes and no command is in flight.
+    unsafe { *(status.cpu as *mut u32) = u32::MAX };
 
     let errors_before = m.errors();
     let zero_h = fg_f32_to_f16(0.0);
@@ -2867,6 +2871,8 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     // falls back to prev(p + 0.5*mv) once p - 0.5*mv exits the bottom edge, duplicating
     // the foreground bar and creating a hard horizontal brightness seam across the frame.
     for frame in 0..4u16 {
+        // SAFETY: the previous submit completed before reusing this buffer.
+        unsafe { *(status.cpu as *mut u32) = u32::MAX };
         // SAFETY: previous submit completed via `m.wait`.
         let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
         let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
@@ -2914,7 +2920,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
         s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.barrier();
-        s.metalfx_interpolate(&MetalfxInterpolate {
+        s.metalfx_interpolate_with_status(&MetalfxInterpolate {
             color: curr_t.handle,
             prev_color: prev_t.handle,
             depth: depth_t.handle,
@@ -2931,7 +2937,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
             reset_history: frame == 0,
             depth_reversed: true,
             ui_composited: false,
-        });
+        }, status.handle);
         if frame == 3 {
             s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
         }
@@ -2941,6 +2947,16 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
 
     // SAFETY: frame 3 download completed.
     let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    // SAFETY: the interpolation submit completed before the status read.
+    let exit_path = unsafe { *(status.cpu as *const u32) };
+    assert!(exit_path <= 1, "interpolation path was not reported: {exit_path}");
+    if require_fg { assert_eq!(exit_path, 1, "MetalFX border-exit path was not exercised"); }
+    if exit_path == 0 {
+        eprintln!("MetalFX border-exit path was not exercised; verifying the copy fallback");
+        // SAFETY: the last upload completed before its command buffer finished.
+        let current = unsafe { std::slice::from_raw_parts(stg_c.cpu as *const u8, c_img as usize) };
+        assert_eq!(out, current, "border-exit fallback must copy the current frame");
+    } else {
     let mut ghost_red = 0u32;
     for y in 230..OH {
         let i = ((y * OW + 240) * 4) as usize;
@@ -2956,10 +2972,16 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     }
     assert_eq!(ghost_red, 0, "border-exit foreground object duplicated into bottom strip");
     assert!(max_seam <= 4, "border-exit horizontal seam remained on vignetted background: jump={max_seam}");
+    }
+
+    // SAFETY: no command using the status buffer is in flight.
+    unsafe { *(status.cpu as *mut u32) = u32::MAX };
 
     // Part B: uniform horizontal camera pan must stay unattenuated at the exiting border.
     let pan_mv = fg_f32_to_f16(12.0);
     for frame in 0..4u16 {
+        // SAFETY: the previous submit completed before reusing this buffer.
+        unsafe { *(status.cpu as *mut u32) = u32::MAX };
         // SAFETY: previous submit completed via `m.wait`.
         let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
         let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
@@ -2985,7 +3007,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
         s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.barrier();
-        s.metalfx_interpolate(&MetalfxInterpolate {
+        s.metalfx_interpolate_with_status(&MetalfxInterpolate {
             color: curr_t.handle,
             prev_color: prev_t.handle,
             depth: depth_t.handle,
@@ -3002,7 +3024,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
             reset_history: frame == 0,
             depth_reversed: true,
             ui_composited: false,
-        });
+        }, status.handle);
         if frame == 3 {
             s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
         }
@@ -3013,18 +3035,66 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
 
     // SAFETY: frame 3 download completed.
     let out_pan = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
-    let mut pan_err = 0.0f32;
-    for x in 0..16u32 {
-        let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
-        let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
-        pan_err += (got - gt).abs();
+    // SAFETY: the submit and wait above completed before this read.
+    let actual_mfx = match unsafe { *(status.cpu as *const u32) } {
+        0 => false,
+        1 => true,
+        value => panic!("interpolation path was not reported: {value}"),
+    };
+    if require_fg { assert!(actual_mfx, "MetalFX pan path was not exercised"); }
+    // SAFETY: the last upload completed before its command buffer finished.
+    let current = unsafe { std::slice::from_raw_parts(stg_c.cpu as *const u8, c_img as usize) };
+    if !actual_mfx {
+        // The bridge reports the real path, including unavailable GPU support
+        // and interpolator creation failure, rather than a host OS guess.
+        eprintln!("MetalFX interpolation was not exercised; verifying the actual copy fallback");
+        assert_eq!(out_pan, current, "fallback must copy the current frame");
+    } else {
+        let mut pan_err = 0.0f32;
+        for x in 0..16u32 {
+            let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
+            let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
+            pan_err += (got - gt).abs();
+        }
+        let pan_l1 = pan_err / 16.0;
+        assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
     }
-    let pan_l1 = pan_err / 16.0;
-    assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
+
+    // A missing previous texture forces the same copy fallback on every OS,
+    // so the fallback itself remains exercised on newer Macs as well.
+    // SAFETY: the previous submit completed before resetting the status.
+    unsafe { *(status.cpu as *mut u32) = u32::MAX };
+    let mut s = Stream::default();
+    s.metalfx_interpolate_with_status(&MetalfxInterpolate {
+        color: curr_t.handle,
+        prev_color: 0,
+        depth: depth_t.handle,
+        motion: motion_t.handle,
+        ui: 0,
+        output: out_t.handle,
+        motion_scale: [1.0, 1.0],
+        jitter: [0.0, 0.0],
+        delta_time: 1.0 / 30.0,
+        near_plane: 0.1,
+        far_plane: 10000.0,
+        fov_deg: 60.0,
+        aspect_ratio: OW as f32 / OH as f32,
+        reset_history: false,
+        depth_reversed: true,
+        ui_composited: false,
+    }, status.handle);
+    s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+    let serial = m.submit(&mut s).expect("forced fallback submit");
+    assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "forced fallback timed out");
+    // SAFETY: the forced-fallback download completed.
+    let fallback = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    assert_eq!(fallback, current, "frame interpolation fallback must copy the current frame");
+    assert_eq!(unsafe { *(status.cpu as *const u32) }, 0, "forced path must report copy fallback");
+    assert_eq!(m.errors(), errors_before, "Metal error during fallback test");
 
     for h in [
         prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
-        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
+        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle, status.handle,
     ] {
         m.release(h);
     }
