@@ -25,7 +25,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and keeps your shader cache cleanly pruned on your main SSD:
+`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
 
 ```bash
 # Easiest: opens a macOS file picker (and remembers your last title next time!)
@@ -80,7 +80,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / GPU / RAM / SYS HUD pill in the top-left corner (`0` hides it). |
 | `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Directory for translated DXIL/shader caches. Keep on a fast local SSD. |
 | `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Directory for Metal IR and sharded `MTLBinaryArchive` pipeline caches. Keep on a fast local SSD. |
-| `MACBOX_PRUNE_CACHE` | `0`, `1` | `0` | Opt into age-based Metal archive cleanup at launch. This also removes old `gpuarchiver-*` directories shared with other Wine/Metal processes; stop those processes first. Age does not prove a cache is unused, and removed caches may need to be rebuilt. |
+| `MACBOX_PRUNE_CACHE` | `0`, `1` | `0` | Opt into age-based cleanup of old Metal cache variants at launch. The newest variant is preserved. Old `gpuarchiver-*` scratch is cleaned by default unless `MACBOX_SKIP_CACHE_PRUNE=1`; age alone does not establish that it is inactive. Stop other Wine/Metal users before removing shared cache data. |
 | `MACBOX_DATA_DIR` | path | external runtime dir | Directory for title save data and persistent storage (must be outside this repo). |
 
 ### Advanced Performance, Shader & Memory Switches

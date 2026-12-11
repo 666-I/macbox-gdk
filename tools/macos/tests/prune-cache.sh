@@ -15,20 +15,44 @@ archive="$tmp/global/com.apple.gpuarchiver/gpuarchiver-old"
 variant="$tmp/cache/metal-cache-v2-f9-c0"
 touch "$tmp/cache/archive.tmp.123"
 touch -t 202001010000 "$archive" "$variant" "$tmp/cache/archive.tmp.123"
-check_present() {
-    [ -d "$archive" ] && [ -d "$variant" ] && [ -f "$tmp/cache/archive.tmp.123" ] || {
-        echo "$1: cleanup removed a cache unexpectedly" >&2; exit 1;
-    }
-}
 (unset MACBOX_PRUNE_CACHE MACBOX_SKIP_CACHE_PRUNE; sh "$root/tools/macos/prune-cache.sh")
-check_present 'default'
+[ ! -e "$archive" ] && [ -d "$variant" ] && [ -f "$tmp/cache/archive.tmp.123" ] || {
+    echo 'default: orphaned GPU scratch was not removed or Metal cache changed' >&2; exit 1;
+}
+mkdir -p "$tmp/global/com.apple.gpuarchiver/gpuarchiver-old" "$tmp/cache/metal-cache-v2-f9-c0"
+touch -t 202001010000 "$tmp/global/com.apple.gpuarchiver/gpuarchiver-old" "$tmp/cache/metal-cache-v2-f9-c0"
 MACBOX_PRUNE_CACHE=1 MACBOX_SKIP_CACHE_PRUNE=1 sh "$root/tools/macos/prune-cache.sh"
-check_present 'explicit skip'
+[ -d "$tmp/global/com.apple.gpuarchiver/gpuarchiver-old" ] || { echo 'explicit skip removed GPU scratch' >&2; exit 1; }
 MACBOX_PRUNE_CACHE=1 MACBOX_SKIP_CACHE_PRUNE=0 sh "$root/tools/macos/prune-cache.sh"
-[ ! -e "$archive" ] && [ ! -e "$variant" ] && [ ! -e "$tmp/cache/archive.tmp.123" ] || {
-    echo 'opt-in: expected stale fixtures to be cleaned' >&2; exit 1;
-}
-[ -d "$tmp/global/com.apple.gpuarchiver/gpuarchiver-new" ] && [ -d "$tmp/cache/metal-cache-v2-f10-c0" ] || {
-    echo 'opt-in: fresh fixtures were removed' >&2; exit 1;
-}
+[ ! -e "$tmp/cache/archive.tmp.123" ] && [ ! -d "$tmp/cache/metal-cache-v2-f9-c0" ] || { echo 'opt-in: stale cache fixtures retained' >&2; exit 1; }
+[ -d "$tmp/cache/metal-cache-v2-f10-c0" ] && [ -d "$tmp/global/com.apple.gpuarchiver/gpuarchiver-new" ] || { echo 'opt-in: fresh fixtures removed' >&2; exit 1; }
+
+# The newest variant is preserved even if every variant is older than a week.
+mkdir -p "$tmp/old cache/metal-cache-v2-a" "$tmp/old cache/metal-cache-v2-b"
+touch -t 202001010000 "$tmp/old cache/metal-cache-v2-a"
+touch -t 202101010000 "$tmp/old cache/metal-cache-v2-b"
+MACBOX_METAL_CACHE="$tmp/old cache" MACBOX_PRUNE_CACHE=1 sh "$root/tools/macos/prune-cache.sh"
+[ ! -e "$tmp/old cache/metal-cache-v2-a" ] && [ -d "$tmp/old cache/metal-cache-v2-b" ] || { echo 'newest old variant was not preserved' >&2; exit 1; }
+
+# Exercise the GNU-stat fallback as well as macOS stat.
+mkdir -p "$tmp/old cache/metal-cache-v2-a"
+touch -t 202001010000 "$tmp/old cache/metal-cache-v2-a"
+cat > "$tmp/bin/stat" <<'EOF'
+#!/bin/sh
+[ "$1" = -c ] || exit 1
+exec /usr/bin/stat -f %m "$3"
+EOF
+chmod +x "$tmp/bin/stat"
+if /usr/bin/stat -f %m "$tmp/old cache/metal-cache-v2-a" >/dev/null 2>&1; then
+    MACBOX_METAL_CACHE="$tmp/old cache" MACBOX_PRUNE_CACHE=1 sh "$root/tools/macos/prune-cache.sh"
+    [ ! -e "$tmp/old cache/metal-cache-v2-a" ] && [ -d "$tmp/old cache/metal-cache-v2-b" ] || { echo 'stat fallback failed' >&2; exit 1; }
+fi
+
+# Do not remove any variant if modification times cannot be read.
+mkdir -p "$tmp/old cache/metal-cache-v2-a"
+touch -t 202001010000 "$tmp/old cache/metal-cache-v2-a"
+printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/stat"
+chmod +x "$tmp/bin/stat"
+MACBOX_METAL_CACHE="$tmp/old cache" MACBOX_PRUNE_CACHE=1 sh "$root/tools/macos/prune-cache.sh"
+[ -d "$tmp/old cache/metal-cache-v2-a" ] && [ -d "$tmp/old cache/metal-cache-v2-b" ] || { echo 'removed a variant after stat failure' >&2; exit 1; }
 echo 'prune-cache: ok'

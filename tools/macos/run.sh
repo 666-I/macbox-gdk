@@ -205,8 +205,9 @@ d WINEMSYNC 1
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
 
-# Age alone does not establish that archive files are unused. Pruning shared
-# caches is opt-in and should only be requested while other users are stopped.
+# Old GPU-archiver scratch is reclaimed by default. Age-based pruning of
+# shared Metal cache variants is opt-in and should only be requested while
+# other users are stopped; the newest variant is always preserved.
 sh tools/macos/prune-cache.sh
 
 # Convert leading POSIX path arguments (before `--`) to Wine Z:\... paths.
