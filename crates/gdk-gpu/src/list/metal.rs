@@ -1185,6 +1185,12 @@ impl Recording {
         self.pending_clears = keep;
     }
 
+    fn undiscard(&mut self, handle: Handle) {
+        if !self.discarded.is_empty() {
+            self.discarded.retain(|&h| h != handle);
+        }
+    }
+
     fn open_pass_uses_handle(&self, handle: Handle) -> bool {
         self.pass.is_some()
             && (self
@@ -2393,6 +2399,9 @@ impl Recording {
             s.args(*stage, heaps, args);
             s.fix_bytes(fixes);
         }
+        if p.writes_tex_uavs {
+            self.discarded.clear();
+        }
         self.stage_args = stages;
         Some(p)
     }
@@ -2891,6 +2900,7 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
         r.current.stream.spatial_upscale(source.handle, target.handle, input, output);
         r.current.stream.barrier();
         target.gpu_wrote();
+        r.undiscard(target.handle);
         r.current.keep.extend([source, target]);
         r.note_texback(dst);
     });
@@ -2980,6 +2990,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         );
         r.current.stream.barrier();
         target.gpu_wrote();
+        r.undiscard(target.handle);
         r.current.keep.push(color);
         if let Some(d) = depth { r.current.keep.push(d); }
         if let Some(m) = motion { r.current.keep.push(m); }
@@ -3028,6 +3039,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let hflags = r.prepare_compute_dispatch(p, &[]);
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.writes_tex_uavs {
+            r.discarded.clear();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
     });
@@ -3755,6 +3769,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     } else {
                         u64::from(slice_count)
                     };
+                    let mut wrote = false;
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
@@ -3770,7 +3785,11 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                                 z_param,
                                 vals,
                             );
+                            wrote = true;
                         }
+                    }
+                    if wrote {
+                        r.undiscard(t.handle);
                     }
                     r.current.keep.push(t);
                     return;
@@ -3995,6 +4014,9 @@ impl Recording {
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.writes_tex_uavs {
+                self.discarded.clear();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             return true;
@@ -4299,6 +4321,7 @@ impl Recording {
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
+                    self.undiscard(to.handle);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
                     return true;
@@ -4331,6 +4354,7 @@ impl Recording {
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
                     s.barrier();
                     to.gpu_wrote();
+                    self.undiscard(to.handle);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
                     self.note_texback(dst.resource);
@@ -4380,6 +4404,7 @@ impl Recording {
                     s.barrier();
                 }
                 to.gpu_wrote();
+                self.undiscard(to.handle);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
                 true
@@ -4427,6 +4452,7 @@ impl Recording {
                     });
                 }
                 to.gpu_wrote();
+                self.undiscard(to.handle);
                 self.current.keep.push(to);
                 true
             }
@@ -4538,6 +4564,7 @@ impl Recording {
             self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
         }
         to.gpu_wrote();
+        self.undiscard(to.handle);
         self.note_texback(dst);
         let s = &mut self.current.stream;
         s.barrier();
@@ -4731,7 +4758,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 };
                 (d[0], d[1], lvl, sl, sls, pl)
             }
-            None => (0, 4, 0, 0, 1, 0),
+            None => (0, 4, 0, 0, t.depth_or_layers.max(1), 0),
         };
         let pc = if dxgi == 0 { 0 } else { crate::resource::pc_format(dxgi) };
         let (dst_tex, view_format, int_kind) = if format::has_depth(t.format) || format::has_stencil(t.format) {
@@ -4769,22 +4796,41 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         };
         let level = level.min(dst_tex.mips.saturating_sub(1));
         let is_3d = dst_tex.kind == crate::metal::texture::kind::THREE;
+        let is_1d = matches!(
+            dst_tex.kind,
+            crate::metal::texture::kind::ONE | crate::metal::texture::kind::ONE_ARRAY
+        );
         let max_slices = if is_3d { (dst_tex.depth_or_layers >> level).max(1) } else { dst_tex.depth_or_layers.max(1) };
         let first_slice = first_slice.min(max_slices.saturating_sub(1));
         let avail_slices = max_slices.saturating_sub(first_slice).max(1);
         let view_kind = if is_3d {
             crate::metal::texture::kind::THREE
+        } else if is_1d {
+            if dim == 3 || slice_count > 1 || dst_tex.kind == crate::metal::texture::kind::ONE_ARRAY {
+                crate::metal::texture::kind::ONE_ARRAY
+            } else {
+                crate::metal::texture::kind::ONE
+            }
         } else if matches!(dim, 3 | 5) || slice_count > 1 {
             crate::metal::texture::kind::TWO_ARRAY
         } else {
             crate::metal::texture::kind::TWO
         };
-        let view_slices = if view_kind == crate::metal::texture::kind::TWO { 1 } else { slice_count.min(avail_slices).max(1) };
+        let view_slices = if matches!(
+            view_kind,
+            crate::metal::texture::kind::ONE | crate::metal::texture::kind::TWO
+        ) {
+            1
+        } else {
+            slice_count.min(avail_slices).max(1)
+        };
         let (v_sl, v_cnt) = if is_3d { (0, 1) } else { (first_slice, view_slices) };
         let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else { return };
         let mip_w = (dst_tex.width >> level).max(1);
-        let mip_h = (dst_tex.height >> level).max(1);
+        let mip_h = if is_1d { 1 } else { (dst_tex.height >> level).max(1) };
         let base = match view_kind {
+            crate::metal::texture::kind::ONE => 13,
+            crate::metal::texture::kind::ONE_ARRAY => 16,
             crate::metal::texture::kind::TWO_ARRAY => 4,
             crate::metal::texture::kind::THREE => 7,
             _ => 1,
@@ -4827,6 +4873,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         } else {
             u64::from(view_slices)
         };
+        let mut wrote = false;
         if rects.is_empty() {
             r.current.stream.clear_uav(
                 base + type_off,
@@ -4836,6 +4883,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 z_param,
                 clear_vals,
             );
+            wrote = true;
         } else {
             for rc in rects {
                 let x0 = rc.left.max(0) as u32;
@@ -4851,7 +4899,20 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                         z_param,
                         clear_vals,
                     );
+                    wrote = true;
                 }
+            }
+        }
+        if wrote {
+            r.undiscard(dst_tex.handle);
+            if dst_tex.handle != t.handle {
+                r.undiscard(t.handle);
+            }
+            if let Some(orig) = crate::metal::texture::texture(resource)
+                && orig.handle != t.handle
+                && orig.handle != dst_tex.handle
+            {
+                r.undiscard(orig.handle);
             }
         }
         r.current.keep.push(dst_tex);

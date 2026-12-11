@@ -192,6 +192,8 @@ impl ComputeAccess {
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
     pub(crate) mesh: bool,
+    /// True if any stage in this pipeline may write a texture UAV.
+    pub(crate) writes_tex_uavs: bool,
     /// Static compute-shader read/write domain & unbounded-access summary.
     pub(crate) compute_access: ComputeAccess,
     /// The compute or render pipeline.
@@ -788,6 +790,7 @@ impl MetalPipeline {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
+                    writes_tex_uavs: (compute_access.uav_write_mask & 2) != 0,
                     compute_access,
                     handle: p.handle,
                     threads: p.threads,
@@ -876,9 +879,14 @@ impl MetalPipeline {
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        let writes_tex_uavs = stages.iter().any(|(s, _)| {
+            s.translated()
+                .map_or(true, |t| (ComputeAccess::from_translated(&t).uav_write_mask & 2) != 0)
+        });
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
+            writes_tex_uavs,
             compute_access: ComputeAccess::CONSERVATIVE,
             handle: pipeline.handle,
             threads: pipeline.threads,

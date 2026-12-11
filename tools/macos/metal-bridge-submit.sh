@@ -2324,6 +2324,29 @@ static NTSTATUS submit(void *p)
                     [compute memoryBarrierWithResources:&r count:1];
                     compute_dirty |= 2;
                     compute_wrote_since_enc = 1;
+                } else if (mode >= 13 && mode <= 18) {
+                    if (!ca.w) break;
+                    if (mode >= 16 && !ca.slices) ca.slices = 1;
+                    u64 z = (mode >= 16) ? ca.slices : 1;
+                    ERR_AUX_COMPUTE("aux:clear-uav-tex1d");
+                    COMPUTE
+                    __unsafe_unretained id<MTLResource> r = OBJ(o[1]);
+                    if (compute_dirty & 2) [compute memoryBarrierWithResources:&r count:1];
+                    [compute setComputePipelineState:cp];
+                    RESET_COMPUTE_CACHE();
+                    [compute setTexture:(id<MTLTexture>)r atIndex:0];
+                    [compute setBytes:&ca length:sizeof(ca) atIndex:0];
+                    if (mode <= 15) {
+                        [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    } else {
+                        [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, z, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+                    GPROF_TAG(4);
+                    [compute memoryBarrierWithResources:&r count:1];
+                    compute_dirty |= 2;
+                    compute_wrote_since_enc = 1;
                 }
                 break;
             }
