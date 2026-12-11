@@ -1050,6 +1050,117 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     }
 }
 
+/// Indirect rectangle-list records through the geometry emulation, plain
+/// (kind 4) and through 16-bit indices (kind 5), clamped on the GPU before
+/// the pass: a record of no vertices or no instances runs no groups, one of
+/// six vertices and two instances draws rectangles 0, 1, 8 and 9, and
+/// records past the count never run. A pipeline size of no vertices a group
+/// runs every record empty (no division by zero). Every pixel is checked.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_geometry_records_are_clamped_and_cut_by_the_count() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_geometry_records_are_clamped_and_cut_by_the_count";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_RECT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let geometry = gdk_shader::emit::rectangle_gs(&vertex).expect("the rectangle geometry shader");
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let program = crate::metal::Program::Geometry { vertex: &vertex, geometry: &geometry };
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(64 << 10);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // Vertices (or indices) and instances a record; the rest 0.
+    const RECORDS: [[u32; 2]; 5] = [[3, 1], [0, 2], [6, 0], [6, 2], [24, 2]];
+    let words = memory.words();
+    for (i, [count, instances]) in RECORDS.iter().enumerate() {
+        // Draws 16 bytes apart; indexed draws 20 bytes apart from 0x100.
+        words[i * 4..i * 4 + 4].copy_from_slice(&[*count, *instances, 0, 0]);
+        words[0x100 / 4 + i * 5..0x100 / 4 + i * 5 + 5].copy_from_slice(&[*count, *instances, 0, 0, 0]);
+    }
+    // Indices 0 to 47, 16-bit, at 0x400: the same vertices as without.
+    for (i, v) in memory.bytes()[0x400..].chunks_mut(2).take(48).enumerate() {
+        v.copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let all: Vec<u32> = (0..16).collect();
+    let cases: [(Option<u32>, u64, &[u32]); 4] = [
+        (Some(4), pipeline.threads[0], &[0, 1, 8, 9]),
+        (Some(1), pipeline.threads[0], &[0]),
+        (None, pipeline.threads[0], &all),
+        (None, 0, &[]),
+    ];
+    for indexed in [false, true] {
+        for &(count, vertices, drawn) in &cases {
+            memory.words()[0x300 / 4] = count.unwrap_or(0);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Object, (0, 0), &[]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let sizes = [vertices, pipeline.threads[1], pipeline.threads[2]];
+            let counted = count.map(|_| (w.handle, 0x300));
+            if indexed {
+                let indices = Some(stream::GeometryIndices { wide: false, address: w.gpu + 0x400 });
+                s.indirect(stream::Indirect::Geometry { sizes, indices }, (w.handle, 0x100), 20, RECORDS.len() as u32, counted, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Geometry { sizes, indices: None }, (w.handle, 0), 16, RECORDS.len() as u32, counted, 1 << 20);
+            }
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+            let want = [64u8, 128, 191, 255];
+            let mut wrong = Vec::new();
+            for (i, p) in pixels.chunks(4).enumerate() {
+                // Row 0 is clip space's top (y = 1).
+                let (x, y) = (i % 64, 63 - i / 64);
+                let r = (y / 16 * 4 + x / 16) as u32;
+                let inside = drawn.contains(&r) && (4..12).contains(&(x % 16)) && (4..12).contains(&(y % 16));
+                let expected = if inside { want } else { [0; 4] };
+                if p.iter().zip(expected).any(|(&a, b)| a.abs_diff(b) > 1) {
+                    wrong.push((x, y));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "indexed {indexed}, count {count:?}, {vertices} vertices a group: {} pixels wrong, the first at {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+            m.release(target.handle);
+        }
+    }
+    for h in [w.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 const PAGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pages.dxil"));
 
@@ -1307,6 +1418,88 @@ fn indirect_draws_run_their_records_up_to_the_count() {
         let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
         assert_eq!(wrong, 0, "indexed {indexed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
         m.release(target.handle);
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// Indirect draws share a budget of 2^27 vertex instances a command buffer,
+/// past which records run empty. Records of 2^24 indices, all 0 (no
+/// triangle covers a pixel), spend the budget; a full-target triangle after
+/// them shows whether any was left. At 3 instances (2^24 x 3 a record, each
+/// under 2^26) two leave room and three do not. At 2^26 instances, cut to 4
+/// (2^26 a record: the clamp's path for records that large), one leaves
+/// room and two do not; uncut, the cost would wrap and the triangle draw.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_draws_past_the_budget_run_empty() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_draws_past_the_budget_run_empty";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // Records at 0; 16-bit indices from 0x10000: 2^24 zeros, then 0, 1, 2.
+    const INDICES: u64 = 0x10000;
+    const SPENT: u32 = 1 << 24;
+    let memory = Memory::new(INDICES as usize + (SPENT as usize + 3) * 2 + (64 << 10));
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let triangle = INDICES as usize + SPENT as usize * 2;
+    memory.bytes()[triangle..triangle + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    for (instances, enough) in [(3u32, 3usize), (1 << 26, 2)] {
+        for (spenders, drawn) in [(enough - 1, true), (enough, false)] {
+            let words = memory.words();
+            for i in 0..spenders {
+                words[i * 5..i * 5 + 5].copy_from_slice(&[SPENT, instances, 0, 0, 0]);
+            }
+            words[spenders * 5..spenders * 5 + 5].copy_from_slice(&[3, 1, SPENT, 0, 0]);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 8, 8]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let what = stream::Indirect::Indexed { primitive: 3, wide: false, index: (w.handle, INDICES) };
+            s.indirect(what, (w.handle, 0), 20, spenders as u32 + 1, None, 1 << 20);
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(30)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 8 * 8 * 4];
+            m.texture_region(target.handle, false, (8, 8), pixels.as_mut_ptr(), 32);
+            let want = if drawn { [64u8, 128, 191, 255] } else { [0; 4] };
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(
+                wrong,
+                0,
+                "{spenders} records of {instances} instances: {wrong} of 64 pixels are not {want:?}; the first is {:?}",
+                &pixels[..4]
+            );
+            m.release(target.handle);
+        }
     }
     m.release(w.handle);
     m.release(pipeline.handle);
