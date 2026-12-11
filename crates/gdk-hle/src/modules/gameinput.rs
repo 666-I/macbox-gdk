@@ -31,7 +31,7 @@ mod hid;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
         "Enter" => 0x0D,
@@ -45,6 +45,44 @@ fn virtual_key(name: &str) -> Option<u8> {
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
         _ => return None,
     })
+}
+
+/// Scripted keys (`MACBOX_KEYS`, `MACBOX_KEYS_FILE`): when each is pressed
+/// after the script starts, the key, and how long it is held.
+#[cfg(any(windows, test))]
+type Script = Vec<(Duration, u8, Duration)>;
+
+/// Reads `<seconds>:<key>[:<held seconds>]` entries separated by commas
+/// or new lines, leaving out the ones it cannot read.
+#[cfg(any(windows, test))]
+fn parse_script(list: &str) -> Script {
+    list.split([',', '\n'])
+        .filter_map(|entry| {
+            let (at, key) = entry.split_once(':')?;
+            let (key, held) = match key.split_once(':') {
+                Some((key, held)) => (
+                    key,
+                    Duration::try_from_secs_f64(held.trim().parse().ok()?).ok()?,
+                ),
+                None => (key, Duration::from_millis(200)),
+            };
+            let vk = virtual_key(key)?;
+            Some((
+                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
+                vk,
+                held,
+            ))
+        })
+        .collect()
+}
+
+/// The keys `script` holds `elapsed` after it starts.
+#[cfg(any(windows, test))]
+fn held_at(script: &Script, elapsed: Duration) -> impl Iterator<Item = u8> + '_ {
+    script
+        .iter()
+        .filter(move |&&(at, _, held)| (at..at + held).contains(&elapsed))
+        .map(|&(_, vk, _)| vk)
 }
 
 /// The documented errors.
@@ -1425,7 +1463,7 @@ pub(crate) fn module() -> HleModule {
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -1847,35 +1885,58 @@ mod host {
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     /// In every build, so that unattended runs can get past the title's
-    /// prompts; unset, it holds nothing.
+    /// prompts; unset, it holds nothing. `MACBOX_KEYS_FILE` adds the keys of
+    /// [`file_keys`].
     fn scripted() -> Vec<u8> {
-        type Script = (Instant, Vec<(Duration, u8, Duration)>);
-        static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, Script)> = LazyLock::new(|| {
             let list = std::env::var("MACBOX_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let (key, held) = match key.split_once(':') {
-                    Some((key, held)) => (
-                        key,
-                        Duration::try_from_secs_f64(held.trim().parse().ok()?).ok()?,
-                    ),
-                    None => (key, Duration::from_millis(200)),
-                };
-                let vk = super::virtual_key(key)?;
-                Some((
-                    Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                    vk,
-                    held,
-                ))
-            });
-            (Instant::now(), keys.collect())
+            (Instant::now(), parse_script(&list))
         });
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(at, _, held)| (at..at + held).contains(&now))
-            .map(|&(_, vk, _)| vk)
-            .collect()
+        let mut down: Vec<u8> = held_at(keys, start.elapsed()).collect();
+        down.extend(file_keys());
+        down
+    }
+
+    /// Debugging aid: `MACBOX_KEYS_FILE=<path>` holds keys written to that
+    /// file in the `MACBOX_KEYS` format, timed from when the file was first
+    /// read or last changed, so a test driver can send keys to a running
+    /// title without focusing its window. The file is looked at every 100 ms.
+    fn file_keys() -> Vec<u8> {
+        struct FileScript {
+            checked: Instant,
+            modified: Option<SystemTime>,
+            start: Instant,
+            keys: Script,
+        }
+        static PATH: LazyLock<Option<String>> =
+            LazyLock::new(|| std::env::var("MACBOX_KEYS_FILE").ok());
+        static STATE: Mutex<Option<FileScript>> = Mutex::new(None);
+        let Some(path) = PATH.as_deref() else {
+            return Vec::new();
+        };
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = state
+            .as_ref()
+            .is_none_or(|script| script.checked.elapsed() >= Duration::from_millis(100));
+        if due {
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            match state.as_mut() {
+                Some(script) if script.modified == modified => script.checked = Instant::now(),
+                _ => {
+                    *state = Some(FileScript {
+                        checked: Instant::now(),
+                        modified,
+                        start: Instant::now(),
+                        keys: parse_script(&std::fs::read_to_string(path).unwrap_or_default()),
+                    });
+                }
+            }
+        }
+        state
+            .as_ref()
+            .map(|script| held_at(&script.keys, script.start.elapsed()).collect())
+            .unwrap_or_default()
     }
 
     /// Returns the foreground window if it belongs to our process.
@@ -1929,6 +1990,22 @@ mod tests {
     use crate::HostPolicy;
     use gdk_loader::Provenance;
     use gdk_pe::ImportSymbol;
+
+    #[test]
+    fn scripted_keys_read_commas_new_lines_and_hold_times() {
+        let script = parse_script("1:W:0.5,2.5:Enter\n4:J:2\nbad,5:Nope,6:\n");
+        assert_eq!(
+            script,
+            vec![
+                (Duration::from_secs(1), b'W', Duration::from_millis(500)),
+                (Duration::from_millis(2500), 0x0D, Duration::from_millis(200)),
+                (Duration::from_secs(4), b'J', Duration::from_secs(2)),
+            ]
+        );
+        assert_eq!(held_at(&script, Duration::from_millis(1200)).collect::<Vec<_>>(), [b'W']);
+        assert_eq!(held_at(&script, Duration::from_millis(1600)).count(), 0);
+        assert_eq!(held_at(&script, Duration::from_millis(4500)).collect::<Vec<_>>(), [b'J']);
+    }
 
     #[derive(Default)]
     struct FakeHost {
