@@ -4059,11 +4059,10 @@ mod tests {
         base.format = 10; // DXGI_FORMAT_R16G16B16A16_FLOAT
         base.sample_count = 1;
         base.flags = RENDER_TARGET;
-        // Default (rt_compress=false) keeps ShaderWrite (0x2); no_pfv=false keeps PixelFormatView (0x10).
-        let sw = if rt_compress_enabled() { 0 } else { 2 };
-        assert_eq!(usage_for_with(&base, false), 1 | sw | 4 | 0x10);
+        // no_pfv=false keeps PixelFormatView (0x10) and omits ShaderWrite (0x2).
+        assert_eq!(usage_for_with(&base, false), 1 | 4 | 0x10);
         // no_pfv=true omits 0x10 on concrete single-sample single-mip 2D RT.
-        assert_eq!(usage_for_with(&base, true), 1 | sw | 4);
+        assert_eq!(usage_for_with(&base, true), 1 | 4);
 
         // Concrete D32_FLOAT depth target also qualifies for no_pfv=true.
         base.format = 40; // DXGI_FORMAT_D32_FLOAT
