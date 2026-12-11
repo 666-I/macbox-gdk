@@ -58,3 +58,17 @@ if grep -q -e 'SKIPPED' -e 'Invalid Metal usage' "$log" || ! grep -q '^test resu
     echo "The indirect buffer view test must pass under Metal Shader Validation." >&2
     exit 1
 fi
+
+# GPU validation must see indirectly referenced resources under the default
+# residency mode. Run in a fresh process so the bridge reads the test env.
+if ! env -u MACBOX_METAL_RESIDENCY_DETACH -u MACBOX_METAL_PER_CB_RESIDENCY MTL_SHADER_VALIDATION=1 \
+    tools/macos/test-wine.sh -p gdk-gpu --lib metal::tests::the_binding_contract_runs_on_metal_through_the_converter \
+        -- --exact --nocapture >"$log" 2>&1; then
+    cat "$log"
+    exit 1
+fi
+cat "$log"
+if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+    echo "The GPU-validation binding test must run without skips." >&2
+    exit 1
+fi
