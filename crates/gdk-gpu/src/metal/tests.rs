@@ -5094,3 +5094,279 @@ kernel void main_cs(
         m.release(h);
     }
 }
+
+#[test]
+fn contended_r32g32_uint_image_atomic_umax_matches_64bit_max() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, root::{ParamKind, Visibility, with_root_signature}};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "contended_r32g32_uint_image_atomic_umax_matches_64bit_max";
+    let Some(m) = bridge(name) else { return };
+
+    const W: u32 = 4;
+    const H: u32 = 1;
+    const GROUPS: u32 = 128;
+    const GROUP_THREADS: u32 = 64;
+    const TOTAL_THREADS: usize = (GROUPS * GROUP_THREADS) as usize;
+    const ITERS: usize = 8;
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_lshl_b32 = |sdst: u8, s0: u8, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | s0 as u32;
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let s_load_x8 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    let mimg = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32, glc: bool| -> [u32; 2] {
+        [
+            0xF000_0000 | (op << 18) | (u32::from(glc) << 13) | (1 << 12) | (dmask << 8) | (1 << 3),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // Each thread reads `[x, y, val_lo, val_hi]` from `t0` at `gid * 16`
+    // and executes an unused-return 64-bit `image_atomic_umax` on `u0(x, y)`.
+    let mut words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x8(8, 4, 0)[0],     // s[8:15] = u0 (RG32_UINT UAV)
+        s_load_x8(8, 4, 0)[1],
+        s_load_x4(16, 4, 32)[0],   // s[16:19] = t0 (input SRV buffer)
+        s_load_x4(16, 4, 32)[1],
+        s_lshl_b32(20, 7, 128 + 6),          // s20 = tgid_x * 64
+        vop2(0x25, 1, 0, 20),                // v1 = gid = s20 + v0
+        vop2(0x1A, 1, 1, 128 + 4),           // v1 = gid << 4 (16 bytes/thread)
+        mubuf(0x0e, 1, 2, 16)[0],            // buffer_load_dwordx4 v[2:5], v1, s[16:19], 0 offen
+        mubuf(0x0e, 1, 2, 16)[1],
+    ];
+    words.extend(mimg(0x17, 4, 2, 8, 3, false)); // image_atomic_umax v[4:5], v[2:3], s[8:15] dmask:0x3 dim:2d
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [GROUP_THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("r32g32 umax ir");
+    let st = gdk_shader::structure::structure(&ir).expect("r32g32 umax st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("r32g32 umax res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("r32g32 umax io");
+
+    let gpu_family = super::gpu_family();
+    let native_supported = super::supports_rg32_shader_atomic();
+    let tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::RG32_UINT,
+        width: W as u64,
+        height: H as u64,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        // Lock-emulated atomics only need Read|Write; ShaderAtomic (0x20) is
+        // only supported on RG32_UINT at gpu_family >= 1009 (Apple9+).
+        usage: if native_supported { 1 | 2 | 0x20 } else { 1 | 2 },
+        ..Default::default()
+    }).expect("rg32_uint tex");
+    let in_bytes = TOTAL_THREADS * 16;
+    let in_buf = m.new_buffer(in_bytes).expect("in_buf");
+    let up_buf = m.new_buffer(256).expect("up_buf");
+    let rb_buf = m.new_buffer(256).expect("rb_buf");
+
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    // SAFETY: `heap` holds well over 2 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: 0, view: tex.resource_id, metadata: 0 });
+        e.add(1).write(Entry { gpu: in_buf.gpu, view: 0, metadata: in_bytes as u64 });
+    }
+
+    for atomic_locks in [false, true] {
+        if !atomic_locks && !native_supported {
+            println!(
+                "r32g32_umax: atomic_locks=false omitted (gpu_family={gpu_family} < 1009; RG32_UINT shader atomics require Apple9+)"
+            );
+            continue;
+        }
+        let opts = emit::Options {
+            view_marks: false,
+            atomic_locks,
+            atomic_lock_rounds: atomic_locks,
+            atomic_umax: false,
+            atomic_lock_helpers: atomic_locks,
+            atomic_lock_keys: atomic_locks,
+            host_wave32: true,
+            narrow_waves: true,
+            fast_math: true,
+            fast_flush: true,
+            ..emit::Options::default()
+        };
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts)
+            .expect("emit r32g32 umax");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont, false) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                for h in [rb_buf.handle, up_buf.handle, in_buf.handle, tex.handle, wh.handle] {
+                    m.release(h);
+                }
+                return;
+            }
+            Err(e) => panic!("r32g32 umax pipeline: {e}"),
+        };
+
+        let lock_bufs = built.marks.map(|_| {
+            let len = emit::VIEW_WRITES_BYTES as usize;
+            let mb = m.new_buffer(len).expect("marks_buf");
+            // SAFETY: `mb.cpu` points to `len >= 64` bytes of shared memory.
+            unsafe { *(mb.cpu as *mut u32) = emit::VIEW_MARK_NONE; }
+            let wb = m.new_buffer(len).expect("writes_buf");
+            (mb, wb)
+        });
+
+        let mut args = Vec::new();
+        for (idx, param) in built.root.params.iter().enumerate() {
+            match param.kind {
+                ParamKind::Constants { dwords } => args.extend(std::iter::repeat_n(0u8, dwords as usize * 4)),
+                _ => {
+                    args.resize(args.len().next_multiple_of(8), 0);
+                    let addr = if let (Some((marks_i, writes_i)), Some((mb, wb))) = (built.marks, &lock_bufs) {
+                        if idx as u32 == marks_i {
+                            mb.gpu
+                        } else if idx as u32 == writes_i {
+                            wb.gpu
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    args.extend_from_slice(&addr.to_le_bytes());
+                }
+            }
+        }
+
+        let mut last_got = [0u64; W as usize];
+        for iter in 0..ITERS {
+            // Non-zero seeds with huge low 32 bits so low-word-only comparisons fail.
+            let mut seed_want = [0u64; W as usize];
+            // SAFETY: `up_buf.cpu` points to 256 bytes of shared memory.
+            let up_u64 = unsafe { std::slice::from_raw_parts_mut(up_buf.cpu as *mut u64, W as usize) };
+            for (tx, slot) in up_u64.iter_mut().enumerate() {
+                let seed_hi = 2u64 + tx as u64 + iter as u64;
+                let seed_lo = 0xFFFF_FFF0u64 - (tx as u64) * 16;
+                let val = (seed_hi << 32) | seed_lo;
+                *slot = val;
+                seed_want[tx] = val;
+            }
+
+            let mut want = seed_want;
+            // SAFETY: `in_buf.cpu` points to `TOTAL_THREADS * 16` bytes of shared memory.
+            let in_u32 = unsafe { std::slice::from_raw_parts_mut(in_buf.cpu as *mut u32, TOTAL_THREADS * 4) };
+            for gid in 0..TOTAL_THREADS {
+                let tx = gid & (W as usize - 1);
+                let round = gid / W as usize;
+                let win_hi = 0x20u32 + tx as u32 * 4 + iter as u32;
+                let winner_round = (257 * (iter + 1) + 73 * tx) % (TOTAL_THREADS / W as usize);
+
+                let (lo, hi) = if round == winner_round {
+                    // Winner has higher `hi` than seed & all losers, but much smaller `lo`.
+                    (0x0000_1234 + tx as u32 * 0x100 + iter as u32, win_hi)
+                } else if tx == 3 && round.is_multiple_of(17) {
+                    // Same-high-word tie-breakers on texel 3 (still below winner's `lo`).
+                    let tie_lo = 0x0000_0100 + ((round as u32) & 0xFF);
+                    (tie_lo, win_hi)
+                } else {
+                    // Losers have smaller `hi` (down from seed_hi to win_hi - 1) and huge `lo`.
+                    let lo_off = ((round * 13 + iter * 7 + tx) % 1024) as u32;
+                    (0xFFFF_FFFF - lo_off, win_hi - 1 - ((round as u32) & 3))
+                };
+                let val = (u64::from(hi) << 32) | u64::from(lo);
+                want[tx] = want[tx].max(val);
+                in_u32[gid * 4] = tx as u32;
+                in_u32[gid * 4 + 1] = 0;
+                in_u32[gid * 4 + 2] = lo;
+                in_u32[gid * 4 + 3] = hi;
+            }
+
+            // Pre-seed readback buffer so an unexecuted download fails loudly.
+            // SAFETY: `rb_buf.cpu` points to 256 bytes of shared memory.
+            unsafe { std::slice::from_raw_parts_mut(rb_buf.cpu as *mut u8, 256) }.fill(0xA5);
+
+            let mut s = Stream::default();
+            s.upload(up_buf.handle, 0, 256, 256, tex.handle, 0, 0, [0; 3], [W, H, 1]);
+            s.barrier();
+            s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &args, [GROUPS, 1, 1]);
+            s.barrier();
+            s.download(tex.handle, 0, 0, [0; 3], [W, H, 1], rb_buf.handle, 0, 256, 256);
+            let ser = m.submit(&mut s).expect("submit r32g32 umax");
+            assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
+            assert_eq!(m.errors(), 0);
+
+            // SAFETY: GPU finished and `rb_buf.cpu` holds 4 `RG32_UINT` texels.
+            let got = unsafe { std::slice::from_raw_parts(rb_buf.cpu as *const u64, W as usize) };
+            last_got.copy_from_slice(got);
+            for tx in 0..W as usize {
+                assert_eq!(
+                    got[tx], want[tx],
+                    "contended R32G32_UINT umax mismatch on iter {iter} texel {tx} (atomic_locks={}): got {:#018x}, want {:#018x}",
+                    opts.atomic_locks, got[tx], want[tx]
+                );
+            }
+        }
+
+        println!(
+            "r32g32_umax: atomic_locks={} iters={} threads={} got={:#018x?}",
+            opts.atomic_locks, ITERS, TOTAL_THREADS, last_got
+        );
+
+        if let Some((mb, wb)) = lock_bufs {
+            m.release(wb.handle);
+            m.release(mb.handle);
+        }
+        m.release(pipe.handle);
+    }
+
+    for h in [rb_buf.handle, up_buf.handle, in_buf.handle, tex.handle, wh.handle] {
+        m.release(h);
+    }
+}

@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 35
+#define ABI 36
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1472,7 +1472,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; u64 archive_write; u64 gpu_family; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1577,6 +1577,7 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        a->gpu_family = (u64)gpu_family;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         static int logged_path = 0;
         if (!logged_path) {

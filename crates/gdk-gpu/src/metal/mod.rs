@@ -97,9 +97,23 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+/// Highest `MTLGPUFamilyApple*` reported at init (e.g. `1009` = Apple9, 0 if unknown).
+static GPU_FAMILY: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_family() -> u64 {
+    GPU_FAMILY.load(Ordering::Relaxed)
+}
+
+/// Matches `format_supports_shader_atomic` in `tools/macos/metal-bridge-submit.sh`:
+/// `RG32_UINT` / `RG32_SINT` texture atomics require `gpu_family >= 1009` (Apple9+).
+#[cfg(test)]
+pub(crate) fn supports_rg32_shader_atomic() -> bool {
+    gpu_family() >= 1009
 }
 
 /// The bridge's test switches: a save of the pipeline archive fails once when
@@ -141,6 +155,7 @@ fn make() -> Result<Metal, String> {
         err: [0; 128],
         archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0"))
             | (u64::from(std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1")) << 1),
+        gpu_family: 0,
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
@@ -148,6 +163,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    GPU_FAMILY.store(init.gpu_family, Ordering::Relaxed);
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -163,6 +179,7 @@ fn make() -> Result<Metal, String> {
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,
         argument_buffer_samplers = init.max_samplers,
+        gpu_family = init.gpu_family,
         call_ns,
         "Metal device ready through the bridge"
     );
