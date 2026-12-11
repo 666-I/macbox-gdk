@@ -52,6 +52,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
 | `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository). At start, MacBox deletes the shader translations of every other translator build in this directory, so give each build you switch between a directory of its own to keep its translations. |
 | `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
+| `MACBOX_RATE_PREFIXES=<name>:<period>[:<phase>],...` | Experimental Metal-only cadence for explicitly selected compute dispatches. See below. |
 | `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |
 | `MACBOX_FAULT_TRACKING=0\|1` | Write-watch page tracking (`tools/macos/run.sh` defaults to `1` on macOS 27+ and `0` on macOS 26.x, where Rosetta cannot resume cross-page 32-byte AVX stores) |
 | `MACBOX_NMT_PAGES=<rules>` | Fewer guarded pages via staged copy tracking: `count`, `copies`, `views`, `heaps` (picture risk), or `1` = `count,copies,views`. `tools/macos/run.sh` defaults to `1` with fault tracking on (macOS 27+) and the Metal backend; `0`/`off` guards everything as before |
@@ -110,6 +111,21 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+
+`MACBOX_RATE_PREFIXES` is unset by default. Each entry matches an embedded
+shader debug-name prefix (case-sensitive), or a substring when prefixed with
+`*`. The first matching entry wins. Periods must be at least 2; phases are
+reduced modulo the period and default to a deterministic offset based on the
+shader digest. Invalid entries are ignored. Matching direct and indirect
+Metal compute dispatches run when the logical frame of the queue submission satisfies
+`frame % period == phase`. If no frame waits have been observed, they run as
+usual. Unmatched dispatches, graphics, builder work, untracked title-memory
+writes, depth-twin work, and non-dispatch commands are not removed.
+
+Use only with work whose outputs are known to remain valid across skipped
+frames. Skipping initialization, per-frame outputs, or required producers
+can cause incorrect rendering or GPU faults. This is not a general-purpose
+performance preset.
 
 ## Controllers & Keyboard/Mouse
 
