@@ -90,6 +90,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_REWRITE_TRAPS=0` | Keep emulating trapped AMD-only instructions instead of rewriting each site at its first trap (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`; default on) |
 | `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_FAST_FLUSH=0\|1` | Skip redundant 32-bit denormal flushes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_FAST_FP=0\|1` | Selective Apple-Silicon-safe fast-math in `gdk-shader`: emits non-strict `arcp`/`nsz`/`contract` flags, same-block `FMad` contraction, and BVH `ray.inv` reuse while protecting NaN/Inf/sign-sensitive bitcasts and comparisons (default `1` on native Metal; `0` restores strict IEEE rounding/contraction and invalidates shader cache key) |
+| `MACBOX_MESH_EXACT=0\|1` | Emit exact dynamic mesh vertex/primitive output counts from a dominating block instead of static shader max counts (default `1` on native Metal; `0` falls back to static max counts for debugging mesh output mismatches and invalidates shader cache key) |
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_SHADER_DUMP_DIR=<dir>` | Write each translated compute shader once as `<hash>.dxil` (and `<hash>.metal` when MSL was made) to a directory outside the repo, in the format `MACBOX_SHADER_OVERRIDE_DIR` reads back. Keep dumps local: they are derived from title code |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |

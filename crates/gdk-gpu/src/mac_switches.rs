@@ -702,6 +702,48 @@ pub(crate) fn coalesce_read_misses() -> bool {
     })
 }
 
+/// Selective Apple-Silicon-safe fast-math (`gdk_shader::emit::Options::fast_fp`):
+/// on by default on native Metal (`MACBOX_FAST_FP=0` disables it).
+pub(crate) fn fast_fp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("MACBOX_FAST_FP")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !cfg!(test) && metal_default(),
+        };
+        if on {
+            tracing::info!("fast_fp on: selective Apple-Silicon fast-math flags, FMA contraction, and BVH ray.inv reuse");
+        }
+        on
+    })
+}
+
+/// Exact dynamic mesh output counts (`gdk_shader::emit::Options::mesh_exact`):
+/// on by default on native Metal (`MACBOX_MESH_EXACT=0` disables it).
+pub(crate) fn mesh_exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("MACBOX_MESH_EXACT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !cfg!(test) && metal_default(),
+        };
+        if on {
+            tracing::info!("mesh_exact on: exact runtime mesh vertex/primitive counts emitted from dominating block");
+        }
+        on
+    })
+}
+
 /// Whether the dwords of one console load are read four a call
 /// (`gdk_shader::emit::Options::wide_loads`): bit 64 of
 /// `MACBOX_SHADER_OPT`, as in 64bitMango 759c4d6b and
