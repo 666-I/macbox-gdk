@@ -39,6 +39,7 @@ static void reset(void) {
     memset(done_bits_inline, 0, sizeof(done_bits_inline));
     done_contiguous = 0;
     done_pending = 0;
+    done_window_failed = 0;
     atomic_store(&observed, 0);
     stopped = fail_alloc = 0;
 }
@@ -105,6 +106,16 @@ int main(void) {
     fail_alloc = 0; mark_serial_done(1026);
     for (u64 i = 1; i < 1026; i++) mark_serial_done(i);
     expect(1026, "allocation retry");
+    reset();
+    mark_serial_done(DONE_WINDOW_MAX_SERIALS);
+    expect(0, "at window limit");
+    if (done_words * 64 != DONE_WINDOW_MAX_SERIALS) return 7;
+    mark_serial_done((u64)DONE_WINDOW_MAX_SERIALS + 1);
+    expect(0, "over window limit");
+    if (!done_window_failed || done_words * 64 != DONE_WINDOW_MAX_SERIALS) return 8;
+    stopped = 1;
+    mark_serial_done((u64)DONE_WINDOW_MAX_SERIALS + 1);
+    expect((u64)DONE_WINDOW_MAX_SERIALS + 1, "teardown after window limit");
     reset(); stopped = 1; mark_serial_done(5000); expect(5000, "teardown");
     reset(); mark_serial_done(5000); stopped = 1; mark_serial_done(2000);
     expect(2000, "teardown after growth");

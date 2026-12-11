@@ -104,6 +104,9 @@ static u64 done_bits_inline[16];
 static u64 *done_bits = done_bits_inline;
 static size_t done_words = 16;
 static size_t done_pending;
+// 1,048,576 serials use at most 128 KiB for the bitmap.
+#define DONE_WINDOW_MAX_SERIALS (1u << 20)
+static int done_window_failed;
 // Every resource is untracked, so Metal orders nothing by itself:
 // `queue_order_event` orders separate command buffers on `queue` (so a faulted
 // CB can bump the shared event instead of wedging later CBs on an unsignaled
@@ -582,8 +585,15 @@ static void mark_serial_done(u64 serial)
             done_contiguous = serial;
             memset(done_bits, 0, done_words * sizeof(*done_bits));
             done_pending = 0;
+            done_window_failed = 0;
         } else {
             if (diff / 64 >= done_words) {
+                if (diff >= DONE_WINDOW_MAX_SERIALS) {
+                    if (!done_window_failed)
+                        fprintf(stderr, "macbox_metal: completion window limit reached; progress held until teardown\n");
+                    done_window_failed = 1;
+                    goto publish_done;
+                }
                 u64 need = diff / 64 + 1;
                 size_t words = done_words;
                 while (words < need && words <= SIZE_MAX / 2 / 64) words *= 2;
@@ -593,7 +603,9 @@ static void mark_serial_done(u64 serial)
                 }
                 u64 *grown = calloc(words, sizeof(*grown));
                 if (!grown) {
-                    fprintf(stderr, "macbox_metal: cannot grow completion window\n");
+                    if (!done_window_failed)
+                        fprintf(stderr, "macbox_metal: cannot grow completion window; progress held until teardown\n");
+                    done_window_failed = 1;
                     goto publish_done;
                 }
                 // The window is a ring indexed by serial. Remap its live bits
