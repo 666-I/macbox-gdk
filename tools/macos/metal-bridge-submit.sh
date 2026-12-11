@@ -2980,8 +2980,23 @@ static int tight_heaps(void)
     return cached;
 }
 
+// Textures the GPU writes (render targets, shader writes) get allocations of
+// their own: a heap gives a freed texture's range to the next texture, and a
+// write still bound to the freed one then lands in that texture.
+// `MACBOX_METAL_WRITABLE_TEX_HEAPS=1` puts them in heaps again.
+static int writable_tex_heaps(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("MACBOX_METAL_WRITABLE_TEX_HEAPS");
+        cached = (e && e[0] == '1') ? 1 : 0;
+    }
+    return cached;
+}
+
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 {
+    if (!writable_tex_heaps() && (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) return nil;
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     // Under MACBOX_TIGHT_HEAPS=1, keep 2 MiB small-texture heap packing for
