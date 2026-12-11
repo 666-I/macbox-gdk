@@ -9,6 +9,7 @@ mkdir -p "$tmp/bin"
 cat > "$tmp/bin/sysctl" <<'EOF'
 #!/bin/sh
 case "${MACBOX_TEST_MEM_GIB:-}" in
+    bad-output) printf '%s\n' invalid ;;
     ''|*[!0-9]*) exit 1 ;;
     *) printf '%s\n' "$((MACBOX_TEST_MEM_GIB * 1073741824))" ;;
 esac
@@ -35,6 +36,7 @@ assert_preset() {
 assert_preset 16 low-ram
 assert_preset 24 balanced
 assert_preset 0 balanced
+assert_preset bad-output balanced
 assert_preset 32 high
 assert_preset 36 high
 assert_preset 48 high
