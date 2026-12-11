@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 35;
+pub(crate) const ABI: u64 = 36;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -309,6 +309,8 @@ pub(crate) struct InitArgs {
     /// Bit 0: enable archive writes (`MACBOX_METAL_ARCHIVE_WRITE != 0`).
     /// Bit 1: offline prebuild archive-only mode (`MACBOX_PREBUILD=1`).
     pub(crate) archive_write: u64,
+    /// Highest `MTLGPUFamilyApple*` supported by the device (`gpu_family`, e.g. 1009 = Apple9).
+    pub(crate) gpu_family: u64,
 }
 
 #[repr(C)]
