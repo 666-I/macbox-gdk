@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 34
+#define ABI 35
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5783,6 +5783,7 @@ enum {
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_DETILE_UPLOAD = 32, // src_buf, src_off, dst_tex, packed_meta, pitch_blocks, tail_x|tail_y, elem_w|elem_h, row_start, dst_row_bytes, ox, oy, sw, sh
     K_SHADOW_SYNC = 33, // src_buf, src_off, dst_buf, dst_off, count, mode | (w_bits << 32)
+    K_DRAIN = 34, // MACBOX_DRAIN_BEFORE: wait (1 = also wait on CPU, 0 = cut with GPU ordering)
 };
 
 // Compute kernels for GPU-side console texture detiling (`MACBOX_METAL_GPU_DETILE=1`):

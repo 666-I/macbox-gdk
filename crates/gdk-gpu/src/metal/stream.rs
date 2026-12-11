@@ -79,6 +79,10 @@ pub(crate) enum Kind {
     DetileUpload = 32,
     /// GPU refresh of a shadowed typed-buffer SRV (`RGB32` widened 12->16B or unaligned copy).
     ShadowSync = 33,
+    /// `MACBOX_DRAIN_BEFORE`: commit the current command buffer with GPU-side
+    /// ordering and continue in a fresh command buffer (operand: 1 = also wait
+    /// on CPU, 0 = cut only).
+    Drain = 34,
 }
 
 /// Parameters for [`Stream::detile_upload`].
@@ -739,6 +743,12 @@ impl Stream {
         if src_va != 0 && src_len != 0 {
             self.fix_place(0, 1, src_va, src_len);
         }
+    }
+
+    /// Commits the current command buffer with GPU-side ordering before what
+    /// follows (`MACBOX_DRAIN_BEFORE`). When `wait` is true, also waits on CPU.
+    pub(crate) fn drain(&mut self, wait: bool) {
+        self.push(Kind::Drain, &[u64::from(wait)]);
     }
 
     /// Begins a render pass on up to 8 colour targets (their clear colours

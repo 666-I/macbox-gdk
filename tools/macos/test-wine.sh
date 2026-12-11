@@ -44,5 +44,5 @@ export MACBOX_HLE_PROBE
 # Tests must not inherit launcher defaults: MACBOX_NULL_PAGE=1
 # (a launcher default since) and MACBOX_POINTER_PAGES change what the
 # memory tests expect, and memory::tests fail under them.
-unset MACBOX_NULL_PAGE MACBOX_POINTER_PAGES
+unset MACBOX_NULL_PAGE MACBOX_POINTER_PAGES MACBOX_DRAIN_BEFORE MACBOX_DRAIN_BEFORE_LOG
 cargo test --target "$TARGET" "$@"

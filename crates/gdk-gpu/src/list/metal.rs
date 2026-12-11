@@ -4624,6 +4624,13 @@ impl Recording {
                 n_ind = 2;
             }
             let hflags = self.prepare_compute_dispatch(p, &ind_bufs[..n_ind]);
+            let title_pipe = self.pipeline as This;
+            if let Some(wait) = crate::drain_before::before(|| crate::pipeline::shader_hashes(title_pipe)) {
+                self.current.stream.drain(wait);
+            }
+            if crate::drain_before::logging() {
+                crate::drain_before::note_indirect(crate::pipeline::shader_hashes(title_pipe), counted.is_some());
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);

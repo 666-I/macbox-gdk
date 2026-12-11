@@ -581,6 +581,9 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let status = unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.drains != 0 {
+            crate::drain_before::note_bridge(a.drains, a.drain_empty, a.drain_ns);
+        }
         if status != 0 || a.ok == 0 {
             Err(SubmitFail { bad: a.bad, status, tag: a.serial })
         } else {
@@ -766,6 +769,7 @@ impl Metal {
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+        crate::drain_before::on_present();
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -847,6 +851,8 @@ impl Metal {
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
             let archive = self.archive_stats(false);
+            let drain = crate::drain_before::window_text(frames);
+            crate::drain_before::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -881,6 +887,7 @@ impl Metal {
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 rt_as = ?bvh_builder::stats(),
+                drain = drain.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {

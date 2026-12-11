@@ -20,10 +20,13 @@ static inline void mfx_note_gpu_time(id<MTLCommandBuffer> done, int st_on, id<MT
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad, flags; };
+struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns; };
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    a->drains = 0;
+    a->drain_empty = 0;
+    a->drain_ns = 0;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -2021,6 +2024,26 @@ static NTSTATUS submit(void *p)
                 compute_dirty |= 3;
                 compute_wrote_since_enc = 1;
                 in_shadow_sync = 1;
+                break;
+            }
+            case K_DRAIN: {
+                // MACBOX_DRAIN_BEFORE (crates/gdk-gpu/src/drain_before.rs):
+                // End active encoders, commit residency and the current CB with
+                // MTLSharedEvent GPU-side ordering, and open a fresh ordered CB.
+                if (len != 2) { ok = 0; break; }
+                u64 dr_t0 = now_ns();
+                if (!cb_encoded) {
+                    a->drain_empty++;
+                } else {
+                    id<MTLCommandBuffer> dr_prev = commands;
+                    FLUSH_PRE_MFX();
+                    START_POST_MFX_CB();
+                    if (o[0] && dr_prev) {
+                        [dr_prev waitUntilCompleted];
+                    }
+                }
+                a->drains++;
+                a->drain_ns += now_ns() - dr_t0;
                 break;
             }
             case K_SPATIAL_UPSCALE: {
