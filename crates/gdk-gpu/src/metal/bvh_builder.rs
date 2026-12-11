@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::fx::FxHashMap as HashMap;
 
 use super::bridge::{RtBlasJob, RtCompactJob, RtGeomDesc};
-use super::rt::{self, Blas, MetalInstanceDesc, Tlas};
+use super::rt::{self, Blas, MetalInstanceDesc};
 use super::Handle;
 
 /// Whether hardware RT shadowing is enabled (`MACBOX_METAL_HW_RT=1`).
@@ -64,6 +64,65 @@ pub(crate) fn hw_rt_all_enabled() -> bool {
 fn skip_static_tlas_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_SKIP_STATIC_TLAS").is_none_or(|v| v != "0"))
+}
+
+/// Coordinate magnitude threshold above which an `f32` triangle vertex is
+/// treated as an uninitialized/inactive sentinel (e.g. `[1e6, 1e6, 1e6]` in
+/// pre-skinning dynamic buffers). Sanitizing sentinels to `NaN` (or skipping
+/// all-sentinel geometries) makes Metal exclude inactive triangles instead of
+/// building world-spanning AABBs that inflate every ray query.
+const SENTINEL_COORD_LIMIT: f32 = 100_000.0;
+
+#[inline]
+fn is_invalid_vertex(v: [f32; 3]) -> bool {
+    !v[0].is_finite()
+        || !v[1].is_finite()
+        || !v[2].is_finite()
+        || v[0].abs() >= SENTINEL_COORD_LIMIT
+        || v[1].abs() >= SENTINEL_COORD_LIMIT
+        || v[2].abs() >= SENTINEL_COORD_LIMIT
+}
+
+/// Scans `count` `Float3`/`Float4` vertices spaced `stride` bytes apart.
+/// Returns `0` when all vertices are valid, `count` when every vertex is an
+/// uninitialized/sentinel coordinate, or the count of bad vertices otherwise.
+fn count_invalid_float3_vertices(src: &[u8], count: usize, stride: usize) -> usize {
+    let mut bad = 0usize;
+    for k in 0..count {
+        let off = k * stride;
+        let Some(chunk) = src.get(off..off + 12) else {
+            bad += 1;
+            continue;
+        };
+        let v = [
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+        ];
+        if is_invalid_vertex(v) {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// Copies `count` `Float3`/`Float4` vertices into `out`, replacing invalid or
+/// sentinel vertices with `[f32::NAN; 3]` so Metal's BVH builder ignores those
+/// triangles cleanly.
+fn sanitize_float3_vertices_into(src: &[u8], count: usize, stride: usize, out: &mut [[f32; 3]]) {
+    for (k, dst) in out.iter_mut().take(count).enumerate() {
+        let off = k * stride;
+        let Some(chunk) = src.get(off..off + 12) else {
+            *dst = [f32::NAN; 3];
+            continue;
+        };
+        let v = [
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+        ];
+        *dst = if is_invalid_vertex(v) { [f32::NAN; 3] } else { v };
+    }
 }
 
 /// Non-blocking VRAM-gated static BLAS compaction (`MACBOX_METAL_RT_COMPACT`,
@@ -208,10 +267,31 @@ impl TlasFingerprint {
     }
 }
 
+/// Shared lifetime lease for a Metal TLAS, its GPU header buffer, and the
+/// BLAS leases it references. Cloned when `CopyRaytracingAccelerationStructure`
+/// aliases a TLAS to a new destination VA so rebuilding the source VA cannot
+/// bury a header/TLAS still bound at the copied VA.
+struct TlasLease {
+    handle: Handle,
+    header_handle: Handle,
+    _blas_leases: Vec<Arc<AccelLease>>,
+}
+
+impl Drop for TlasLease {
+    fn drop(&mut self) {
+        if self.header_handle != 0 {
+            super::memory::bury_view(self.header_handle);
+        }
+        if self.handle != 0 {
+            super::memory::bury_view(self.handle);
+        }
+    }
+}
+
 struct TlasEntry {
-    tlas: Tlas,
-    fingerprint: TlasFingerprint,
-    blas_leases: Vec<Arc<AccelLease>>,
+    header_gpu_va: u64,
+    lease: Arc<TlasLease>,
+    fingerprint: Option<TlasFingerprint>,
 }
 
 /// Persistent shared buffer holding up to 32 `u64` compacted size readbacks.
@@ -256,6 +336,8 @@ static BLAS_ALIAS: OnceLock<RwLock<HashMap<u64, u64>>> = OnceLock::new();
 static TLAS_MAP: OnceLock<Mutex<HashMap<u64, TlasEntry>>> = OnceLock::new();
 static RETIRED_BLAS_PREV: OnceLock<Mutex<Vec<Arc<AccelLease>>>> = OnceLock::new();
 static RETIRED_BLAS_CURR: OnceLock<Mutex<Vec<Arc<AccelLease>>>> = OnceLock::new();
+static RETIRED_TLAS_PREV: OnceLock<Mutex<Vec<Arc<TlasLease>>>> = OnceLock::new();
+static RETIRED_TLAS_CURR: OnceLock<Mutex<Vec<Arc<TlasLease>>>> = OnceLock::new();
 
 /// Selects BLAS keys to evict (oldest `last_used_tlas` first, never evicting
 /// BLASes used in the current TLAS `tlas_gen`) until `total_bytes <= target_bytes`.
@@ -319,18 +401,18 @@ fn is_readable(va: u64, len: usize) -> bool {
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
         };
         struct VqCache {
-            epoch: u64,
+            epoch: (u64, u64),
             next: usize,
             slots: [(usize, usize); 16],
         }
         thread_local! {
             static VQ_CACHE: RefCell<VqCache> = const {
-                RefCell::new(VqCache { epoch: u64::MAX, next: 0, slots: [(0, 0); 16] })
+                RefCell::new(VqCache { epoch: (u64::MAX, u64::MAX), next: 0, slots: [(0, 0); 16] })
             };
         }
         let va_u = va as usize;
         let req_end = va_u.saturating_add(len);
-        let epoch = super::memory::epochs().0;
+        let epoch = (super::memory::epochs().0, TLAS_BUILT.load(Ordering::Relaxed));
         let hit = VQ_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.epoch != epoch {
@@ -396,7 +478,7 @@ impl<const N: usize> ChunkedStagingRing<N> {
         &mut self,
         need: usize,
         wait_fn: impl FnOnce(u64),
-    ) -> Option<(u64, u64, *mut u8)> {
+    ) -> Option<(u64, u64, *mut u8, usize)> {
         if need > self.chunk_size {
             return None;
         }
@@ -409,21 +491,22 @@ impl<const N: usize> ChunkedStagingRing<N> {
                 self.chunk_sig[self.cur_chunk] = 0;
             }
         }
-        let off = self.cur_chunk * self.chunk_size + self.chunk_off;
+        let chunk = self.cur_chunk;
+        let off = chunk * self.chunk_size + self.chunk_off;
         self.chunk_off += need;
         // SAFETY: `off + need <= N * self.chunk_size`.
         let ptr = unsafe { self.cpu.add(off) };
-        Some((self.handle, off as u64, ptr))
+        Some((self.handle, off as u64, ptr, chunk))
     }
 
-    fn stamp(&mut self, sig: u64, span_bytes: usize) {
-        if sig == 0 {
+    fn stamp_mask(&mut self, sig: u64, chunk_mask: u32) {
+        if sig == 0 || chunk_mask == 0 {
             return;
         }
-        self.chunk_sig[self.cur_chunk] = self.chunk_sig[self.cur_chunk].max(sig);
-        if span_bytes > self.chunk_off {
-            let prev = (self.cur_chunk + N - 1) % N;
-            self.chunk_sig[prev] = self.chunk_sig[prev].max(sig);
+        for c in 0..N {
+            if (chunk_mask & (1u32 << c)) != 0 {
+                self.chunk_sig[c] = self.chunk_sig[c].max(sig);
+            }
         }
     }
 }
@@ -431,7 +514,7 @@ impl<const N: usize> ChunkedStagingRing<N> {
 static RT_BLAS_STAGING: OnceLock<Mutex<Option<ChunkedStagingRing<BLAS_STAGING_CHUNKS>>>> = OnceLock::new();
 static RT_TLAS_STAGING: OnceLock<Mutex<Option<ChunkedStagingRing<TLAS_STAGING_CHUNKS>>>> = OnceLock::new();
 
-fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> {
+fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8, usize)> {
     let need = (bytes.max(16) + 15) & !15;
     let cell = RT_BLAS_STAGING.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -452,18 +535,18 @@ fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> 
     ring.alloc(need, |sig| m.rt_wait_blas(sig))
 }
 
-fn stamp_blas_staging(sig: u64, bytes: usize) {
-    if sig == 0 || bytes == 0 {
+fn stamp_blas_staging(sig: u64, chunk_mask: u32) {
+    if sig == 0 || chunk_mask == 0 {
         return;
     }
     if let Some(cell) = RT_BLAS_STAGING.get()
         && let Some(ring) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
-        ring.stamp(sig, bytes);
+        ring.stamp_mask(sig, chunk_mask);
     }
 }
 
-fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> {
+fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8, usize)> {
     let need = (bytes.max(64) + 15) & !15;
     let cell = RT_TLAS_STAGING.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,14 +567,14 @@ fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut 
     ring.alloc(need, |sig| m.rt_wait_tlas(sig))
 }
 
-fn stamp_tlas_staging(sig: u64, bytes: usize) {
-    if sig == 0 || bytes == 0 {
+fn stamp_tlas_staging(sig: u64, chunk_mask: u32) {
+    if sig == 0 || chunk_mask == 0 {
         return;
     }
     if let Some(cell) = RT_TLAS_STAGING.get()
         && let Some(ring) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
-        ring.stamp(sig, bytes);
+        ring.stamp_mask(sig, chunk_mask);
     }
 }
 
@@ -674,12 +757,53 @@ pub extern "system" fn rehydrate(
     0
 }
 
-pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
-    // Alias/register destination VA for both TLAS headers and compacted/copied BLASes.
-    if let Some(hdr) = rt::lookup_tlas_header(source) {
-        rt::register_tlas_header(dest, hdr);
+/// Clones an existing TLAS lease to `dest` when `CopyRaytracingAccelerationStructure`
+/// copies a TLAS so rebuilding `source` cannot retire a header/TLAS still bound at `dest`.
+fn copy_tlas_entry(
+    map: &mut HashMap<u64, TlasEntry>,
+    dest: u64,
+    source: u64,
+) -> Option<(u64, Option<Arc<TlasLease>>)> {
+    if dest == 0 || source == 0 || dest == source {
+        return None;
     }
+    let (hdr_va, lease) = {
+        let src = map.get(&source)?;
+        (src.header_gpu_va, Arc::clone(&src.lease))
+    };
+    let replaced = map
+        .insert(
+            dest,
+            TlasEntry {
+                header_gpu_va: hdr_va,
+                lease,
+                fingerprint: None,
+            },
+        )
+        .map(|old| old.lease);
+    Some((hdr_va, replaced))
+}
+
+pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+    // Alias/register destination VA for both TLAS headers (with shared lease)
+    // and compacted/copied BLASes.
     if dest != 0 && source != 0 {
+        let copied_tlas = {
+            let mut tmap = tlas_map().lock().unwrap_or_else(|e| e.into_inner());
+            copy_tlas_entry(&mut tmap, dest, source)
+        };
+        if let Some((hdr_va, replaced)) = copied_tlas {
+            rt::register_tlas_header(dest, hdr_va);
+            if let Some(old_lease) = replaced {
+                RETIRED_TLAS_CURR
+                    .get_or_init(|| Mutex::new(Vec::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(old_lease);
+            }
+        } else if let Some(hdr) = rt::lookup_tlas_header(source) {
+            rt::register_tlas_header(dest, hdr);
+        }
         let mut aliases = blas_alias().write().unwrap_or_else(|e| e.into_inner());
         let root = aliases.get(&source).copied().unwrap_or(source);
         if root != dest {
@@ -705,26 +829,63 @@ struct PreparedBlas {
     geoms: Vec<RtGeomDesc>,
     allow_refit: bool,
     perform_update: bool,
-    refit_handle: Handle,
-    _refit_lease: Option<Arc<AccelLease>>,
 }
 
-fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u64, batch_staging: usize) {
+/// Transfers ownership of a BLAS entry at `dest_va` to its first reverse alias
+/// (from `CopyRaytracingAccelerationStructure`) before `dest_va` is overwritten,
+/// repointing any additional aliases to the new owner. Returns the entry that
+/// should be retired (if any).
+fn preserve_reverse_aliases(
+    map: &mut HashMap<u64, BlasEntry>,
+    aliases: &mut HashMap<u64, u64>,
+    dest_va: u64,
+    replaced: Option<BlasEntry>,
+) -> Option<BlasEntry> {
+    aliases.remove(&dest_va);
+    let rev: Vec<u64> = aliases
+        .iter()
+        .filter_map(|(&k, &v)| (v == dest_va).then_some(k))
+        .collect();
+    if rev.is_empty() {
+        return replaced;
+    }
+    for &k in &rev {
+        aliases.remove(&k);
+    }
+    let Some(old) = replaced else {
+        return None;
+    };
+    let new_owner = rev[0];
+    for &other in &rev[1..] {
+        aliases.insert(other, new_owner);
+    }
+    map.insert(new_owner, old)
+}
+
+fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u64, batch_chunks: u32) {
     if batch.is_empty() {
         return;
     }
     let t0 = std::time::Instant::now();
+    // Always build fresh immutable BLASes on `rt_queue` rather than refitting
+    // existing BLAS handles in place: `shadow_build_batch` runs at command-list
+    // recording time, so in-place `refitAccelerationStructure` on `rt_queue`
+    // can overwrite a BLAS while already-queued `queue`/`compute_queue` RayQuery
+    // encoders or older live TLASes are still traversing it (and breaks
+    // `AccelLease` immutability / risks topology or size mismatches).
+    // Bit 3 (`0x8`): dynamic vertex buffer (waits on prior direct/compute work).
+    // Bit 4 (`0x10`): per-frame update (`PERFORM_UPDATE`, uses `UsageNone` /
+    // opt-in `PreferFastBuild` instead of `PreferFastIntersection`).
     let mut jobs: Vec<RtBlasJob> = batch
         .iter()
         .map(|p| {
-            let do_refit = p.perform_update && p.refit_handle != 0;
-            let flags = (u64::from(p.allow_refit || p.perform_update) << 1)
-                | (u64::from(do_refit) << 2);
+            let flags = (u64::from(p.allow_refit || p.perform_update) << 3)
+                | (u64::from(p.perform_update) << 4);
             RtBlasJob {
                 geoms_ptr: p.geoms.as_ptr() as u64,
                 geom_count: p.geoms.len() as u64,
                 flags,
-                handle: if do_refit { p.refit_handle } else { 0 },
+                handle: 0,
                 gpu_resource_id: 0,
                 as_size: 0,
                 ok: 0,
@@ -733,7 +894,7 @@ fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u
         .collect();
 
     if let Some(sig) = m.rt_build_blas_batch(&mut jobs, false) {
-        stamp_blas_staging(sig, batch_staging);
+        stamp_blas_staging(sig, batch_chunks);
         let mut retired: Vec<Arc<AccelLease>> = Vec::new();
         let mut map = blas_map().write().unwrap_or_else(|e| e.into_inner());
         let mut aliases_guard = BLAS_ALIAS.get().map(|a| a.write().unwrap_or_else(|e| e.into_inner()));
@@ -741,19 +902,8 @@ fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u
             if job.ok == 0 || job.handle == 0 {
                 continue;
             }
-            let did_refit = (job.flags & 4) != 0;
             let epoch = NEXT_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
             BLAS_BUILT.fetch_add(1, Ordering::Relaxed);
-            if did_refit {
-                if let Some(entry) = map.get(&prep.dest_va) {
-                    entry.epoch.store(epoch, Ordering::Release);
-                    entry.last_used_tlas.store(tlas_gen, Ordering::Relaxed);
-                }
-                continue;
-            }
-            if let Some(aliases) = aliases_guard.as_mut() {
-                aliases.remove(&prep.dest_va);
-            }
             let new_sz = job.as_size;
             let blas = Blas {
                 handle: job.handle,
@@ -772,8 +922,13 @@ fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u
                     last_used_tlas: AtomicU64::new(tlas_gen),
                 },
             );
+            let to_retire = if let Some(aliases) = aliases_guard.as_mut() {
+                preserve_reverse_aliases(&mut map, aliases, prep.dest_va, replaced)
+            } else {
+                replaced
+            };
             BLAS_TOTAL_BYTES.fetch_add(new_sz, Ordering::Relaxed);
-            if let Some(old) = replaced {
+            if let Some(old) = to_retire {
                 BLAS_TOTAL_BYTES
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                         Some(cur.saturating_sub(old.blas.size))
@@ -811,6 +966,7 @@ fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
     let tlas_gen = TLAS_BUILT.load(Ordering::Relaxed);
     let mut blas_batch: Vec<PreparedBlas> = Vec::new();
     let mut batch_staging = 0usize;
+    let mut batch_chunks = 0u32;
     let staging_flush_limit = BLAS_STAGING_CHUNK_SIZE / 2;
     for i in 0..count as usize {
         let d = &unsafe { descs.add(i * stride).cast::<D3d12BuildDesc>().read_unaligned() };
@@ -819,35 +975,44 @@ fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
         }
         match d.inputs.ty {
             1 => {
-                if blas_batch.len() >= 32 || batch_staging >= staging_flush_limit {
-                    flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_staging);
+                if blas_batch.len() >= 32
+                    || batch_staging >= staging_flush_limit
+                    || batch_chunks.count_ones() >= 2
+                {
+                    flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_chunks);
                     batch_staging = 0;
+                    batch_chunks = 0;
                 }
-                if let Some((prep, used_staging)) = prepare_blas(m, d, tlas_gen) {
+                if let Some((prep, used_staging, used_chunks)) = prepare_blas(m, d) {
                     batch_staging += used_staging;
+                    batch_chunks |= used_chunks;
                     blas_batch.push(prep);
                 }
             }
             0 => {
-                flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_staging);
+                flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_chunks);
                 batch_staging = 0;
+                batch_chunks = 0;
                 shadow_build_tlas(m, d);
             }
             _ => {}
         }
     }
-    flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_staging);
+    flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_chunks);
 }
 
 /// Decodes Xbox GDK packed index format 53 directly into `out` (`3 * triangles`
 /// `R16_UINT` entries). `swap` exchanges corners 0 and 2 (geometry stride bit 15).
+/// Any triangle referencing an index `>= vertex_count` is degenerated to
+/// `(0, 0, 0)` so Metal's BLAS builder cannot read past `vertex_buf`.
 pub(crate) fn decode_format53_indices_into(
     src: &[u8],
     triangles: usize,
+    vertex_count: usize,
     swap: bool,
     out: &mut [u16],
 ) -> bool {
-    if src.len() < 12 || out.len() < triangles * 3 {
+    if src.len() < 12 || out.len() < triangles * 3 || vertex_count == 0 {
         return false;
     }
     let u32_at = |off: usize| -> Option<u32> {
@@ -868,6 +1033,7 @@ pub(crate) fn decode_format53_indices_into(
     let Some(at) = words.checked_mul(4).and_then(|w| first.checked_add(w)) else {
         return false;
     };
+    let max_v = vertex_count.min(usize::from(u16::MAX) + 1);
     for t in 0..triangles {
         let dst = t * 3;
         if t >= words {
@@ -887,17 +1053,31 @@ pub(crate) fn decode_format53_indices_into(
         if swap {
             std::mem::swap(&mut c0, &mut c2);
         }
-        out[dst] = u16_at(at + 2 * (base + c0)).unwrap_or(0);
-        out[dst + 1] = u16_at(at + 2 * (base + c1)).unwrap_or(0);
-        out[dst + 2] = u16_at(at + 2 * (base + c2)).unwrap_or(0);
+        let i0 = u16_at(at + 2 * (base + c0)).unwrap_or(0);
+        let i1 = u16_at(at + 2 * (base + c1)).unwrap_or(0);
+        let i2 = u16_at(at + 2 * (base + c2)).unwrap_or(0);
+        if usize::from(i0) < max_v && usize::from(i1) < max_v && usize::from(i2) < max_v {
+            out[dst] = i0;
+            out[dst + 1] = i1;
+            out[dst + 2] = i2;
+        } else {
+            out[dst] = 0;
+            out[dst + 1] = 0;
+            out[dst + 2] = 0;
+        }
     }
     true
 }
 
 #[cfg(test)]
-pub(crate) fn decode_format53_indices(src: &[u8], triangles: usize, swap: bool) -> Option<Vec<u16>> {
+pub(crate) fn decode_format53_indices(
+    src: &[u8],
+    triangles: usize,
+    vertex_count: usize,
+    swap: bool,
+) -> Option<Vec<u16>> {
     let mut out = vec![0u16; triangles * 3];
-    decode_format53_indices_into(src, triangles, swap, &mut out).then_some(out)
+    decode_format53_indices_into(src, triangles, vertex_count, swap, &mut out).then_some(out)
 }
 
 /// Decodes Xbox GDK quantized vertex format 16 (32-byte header immediately
@@ -940,8 +1120,8 @@ pub(crate) fn decode_format16_vertices_into(
             1 => [p[1], p[2], p[0]],
             _ => p,
         };
-        if !r[0].is_finite() || !r[1].is_finite() || !r[2].is_finite() {
-            r = [0.0; 3];
+        if is_invalid_vertex(r) {
+            r = [f32::NAN; 3];
         }
         *dst = r;
     }
@@ -959,7 +1139,7 @@ pub(crate) fn decode_format16_vertices(
     out
 }
 
-fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(PreparedBlas, usize)> {
+fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc) -> Option<(PreparedBlas, usize, u32)> {
     let t0 = std::time::Instant::now();
     if d.inputs.data == 0 {
         return None;
@@ -975,6 +1155,7 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
     }
     let mut geoms = Vec::with_capacity(n);
     let mut staging_used = 0usize;
+    let mut staging_chunks = 0u32;
     for i in 0..n {
         let g = unsafe {
             if d.inputs.descs_layout == 1 {
@@ -994,14 +1175,44 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
         let stride = g.tris.vertex_stride & 0x7FFF;
 
         // Pass standard DXGI vertex formats zero-copy via native MTLAttributeFormat;
-        // decode Xbox quantized format 16 into Float3 staging.
+        // sanitize `Float3`/`Float4` buffers containing uninitialized/sentinel
+        // coordinates (e.g. `[1e6, 1e6, 1e6]`) so Metal never builds world-spanning
+        // AABBs, and decode Xbox quantized format 16 into Float3 staging.
         let (vhandle, voff, vstride, vfmt) = if let Some((mtl_fmt, min_stride)) = native_vertex_format(g.tris.vertex_format) {
             let eff_stride = stride.max(min_stride);
+            let vc = g.tris.vertex_count as usize;
             let vbytes = u64::from(g.tris.vertex_count).saturating_mul(eff_stride).max(min_stride);
-            if let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) {
+            let mut sanitized: Option<(u64, u64, u64, u64)> = None;
+            if (g.tris.vertex_format == 6 || g.tris.vertex_format == 2)
+                && vc > 0
+                && is_readable(g.tris.vertex_buffer_va, vbytes as usize)
+            {
+                let vsrc = unsafe {
+                    std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vbytes as usize)
+                };
+                let bad_count = count_invalid_float3_vertices(vsrc, vc, eff_stride as usize);
+                if bad_count == vc {
+                    // Entire geometry is uninitialized/sentinel vertices -> skip cleanly.
+                    continue;
+                } else if bad_count > 0 {
+                    let bytes = (vc * 12).max(16);
+                    let Some((sh, soff, sptr, chunk)) = alloc_staging(m, bytes) else {
+                        continue;
+                    };
+                    // SAFETY: `sptr` is 16-byte aligned and holds at least `vc * 12` bytes.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(sptr.cast::<[f32; 3]>(), vc) };
+                    sanitize_float3_vertices_into(vsrc, vc, eff_stride as usize, dst);
+                    staging_used += bytes;
+                    staging_chunks |= 1u32 << chunk;
+                    sanitized = Some((sh, soff, 12, 0u64));
+                }
+            }
+            if let Some(s) = sanitized {
+                s
+            } else if let Some(vplace) = super::memory::translate(g.tris.vertex_buffer_va, vbytes) {
                 (vplace.handle, vplace.offset, eff_stride, mtl_fmt)
             } else if is_readable(g.tris.vertex_buffer_va, vbytes as usize)
-                && let Some((sh, soff, sptr)) = alloc_staging(m, vbytes as usize)
+                && let Some((sh, soff, sptr, chunk)) = alloc_staging(m, vbytes as usize)
             {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -1011,6 +1222,7 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                     );
                 }
                 staging_used += vbytes as usize;
+                staging_chunks |= 1u32 << chunk;
                 (sh, soff, eff_stride, mtl_fmt)
             } else {
                 continue;
@@ -1028,13 +1240,14 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                 std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vlen)
             };
             let bytes = (vc * 12).max(16);
-            let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
+            let Some((sh, soff, sptr, chunk)) = alloc_staging(m, bytes) else {
                 continue;
             };
             // SAFETY: `sptr` is 16-byte aligned and holds at least `vc * 12` bytes.
             let dst = unsafe { std::slice::from_raw_parts_mut(sptr.cast::<[f32; 3]>(), vc) };
             decode_format16_vertices_into(&hdr, vsrc, vc, eff_stride as usize, dst);
             staging_used += bytes;
+            staging_chunks |= 1u32 << chunk;
             (sh, soff, 12, 0u64)
         } else {
             let dropped = BLAS_DROPPED_FMTS.fetch_add(1, Ordering::Relaxed);
@@ -1055,7 +1268,13 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                 };
                 let blocks = (u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0x1FFFF) as usize;
                 let words = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-                let est = 12 + blocks * 16 + words * 4 + (tris * 6).max(1024);
+                let Some(est) = 12usize
+                    .checked_add(blocks.saturating_mul(16))
+                    .and_then(|v| v.checked_add(words.checked_mul(4)?))
+                    .and_then(|v| v.checked_add(tris.checked_mul(6)?.max(1024)))
+                else {
+                    continue;
+                };
                 if !is_readable(g.tris.index_buffer_va, est) {
                     continue;
                 }
@@ -1064,15 +1283,16 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                 };
                 let idx_count = tris * 3;
                 let bytes = (idx_count * 2).max(16);
-                let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
+                let Some((sh, soff, sptr, chunk)) = alloc_staging(m, bytes) else {
                     continue;
                 };
                 // SAFETY: `sptr` is 16-byte aligned and holds at least `idx_count * 2` bytes.
                 let dst = unsafe { std::slice::from_raw_parts_mut(sptr.cast::<u16>(), idx_count) };
-                if !decode_format53_indices_into(isrc, tris, swap_corners, dst) {
+                if !decode_format53_indices_into(isrc, tris, g.tris.vertex_count as usize, swap_corners, dst) {
                     continue;
                 }
                 staging_used += bytes;
+                staging_chunks |= 1u32 << chunk;
                 (sh, soff, 1u64, idx_count as u64)
             } else {
                 let (it, esz) = match g.tris.index_format {
@@ -1084,7 +1304,7 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                 if let Some(iplace) = super::memory::translate(g.tris.index_buffer_va, ibytes) {
                     (iplace.handle, iplace.offset, it, u64::from(g.tris.index_count))
                 } else if is_readable(g.tris.index_buffer_va, ibytes as usize)
-                    && let Some((sh, soff, sptr)) = alloc_staging(m, ibytes as usize)
+                    && let Some((sh, soff, sptr, chunk)) = alloc_staging(m, ibytes as usize)
                 {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -1094,6 +1314,7 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                         );
                     }
                     staging_used += ibytes as usize;
+                    staging_chunks |= 1u32 << chunk;
                     (sh, soff, it, u64::from(g.tris.index_count))
                 } else {
                     continue;
@@ -1106,12 +1327,13 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
             if let Some(tplace) = super::memory::translate(g.tris.transform3x4_va, 48) {
                 (tplace.handle, tplace.offset)
             } else if is_readable(g.tris.transform3x4_va, 48)
-                && let Some((sh, soff, sptr)) = alloc_staging(m, 48)
+                && let Some((sh, soff, sptr, chunk)) = alloc_staging(m, 48)
             {
                 unsafe {
                     std::ptr::copy_nonoverlapping(g.tris.transform3x4_va as *const u8, sptr, 48);
                 }
                 staging_used += 48;
+                staging_chunks |= 1u32 << chunk;
                 (sh, soff)
             } else {
                 (0, 0)
@@ -1140,22 +1362,6 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
     }
     let allow_refit = (d.inputs.flags & BUILD_FLAG_ALLOW_UPDATE) != 0;
     let perform_update = (d.inputs.flags & BUILD_FLAG_PERFORM_UPDATE) != 0;
-    let (refit_handle, refit_lease) = if perform_update {
-        let existing = blas_map()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&d.dest_va)
-            .and_then(|e| {
-                e.last_used_tlas.store(tlas_gen, Ordering::Relaxed);
-                e.refittable.then(|| (e.blas.handle, Arc::clone(&e.lease)))
-            });
-        match existing {
-            Some((h, l)) => (h, Some(l)),
-            None => (0, None),
-        }
-    } else {
-        (0, None)
-    };
     BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some((
         PreparedBlas {
@@ -1163,10 +1369,9 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
             geoms,
             allow_refit,
             perform_update,
-            refit_handle,
-            _refit_lease: refit_lease,
         },
         staging_used,
+        staging_chunks,
     ))
 }
 
@@ -1286,7 +1491,14 @@ fn enqueue_compaction_query(m: &super::Metal, candidates: Vec<PendingCompactItem
             cpu: buf.cpu as *mut u64,
         });
     }
-    let buf_handle = state.buf.as_ref().unwrap().handle;
+    let buf = state.buf.as_ref().unwrap();
+    let buf_handle = buf.handle;
+    // Zero the readback slots before submitting so a GPU error on the query CB
+    // (which still bumps `rt_event`) cannot expose stale sizes from an earlier batch.
+    for i in 0..candidates.len().min(COMPACT_BATCH_MAX) {
+        // SAFETY: `buf.cpu` holds `COMPACT_BATCH_MAX` `u64` entries and no query CB is in flight.
+        unsafe { *buf.cpu.add(i) = 0 };
+    }
     let handles: Vec<Handle> = candidates.iter().map(|c| c.orig_handle).collect();
     if let Some(sig) = m.rt_compact_query(&handles, buf_handle, 0, false) {
         state.sig = sig;
@@ -1512,9 +1724,10 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             if let Some(prev) = guard.get(&d.dest_va)
                 && prev
                     .fingerprint
-                    .matches(fp_hash, metal_insts, blas_handle_epochs, instance_contribs)
+                    .as_ref()
+                    .is_some_and(|fp| fp.matches(fp_hash, metal_insts, blas_handle_epochs, instance_contribs))
             {
-                let hdr_va = prev.tlas.header_gpu_va;
+                let hdr_va = prev.header_gpu_va;
                 drop(guard);
                 rt::register_tlas_header(d.dest_va, hdr_va);
                 TLAS_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -1522,7 +1735,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             }
         }
         let byte_len = (metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>()).max(64);
-        let Some((sh, soff, sptr)) = alloc_tlas_staging(m, byte_len) else {
+        let Some((sh, soff, sptr, tlas_chunk)) = alloc_tlas_staging(m, byte_len) else {
             return;
         };
         unsafe {
@@ -1543,41 +1756,52 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             false,
             false,
         ) {
-            stamp_tlas_staging(tlas.tlas_sig, byte_len);
+            stamp_tlas_staging(tlas.tlas_sig, 1u32 << tlas_chunk);
             TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
             TLAS_INSTS_TOTAL.fetch_add(n as u64, Ordering::Relaxed);
             TLAS_MATCHED_TOTAL.fetch_add(matched_insts, Ordering::Relaxed);
             rt::register_tlas_header(d.dest_va, tlas.header_gpu_va);
+            let lease = Arc::new(TlasLease {
+                handle: tlas.handle,
+                header_handle: tlas.header_handle,
+                _blas_leases: blas_leases,
+            });
             let entry = TlasEntry {
-                tlas,
-                fingerprint: TlasFingerprint {
+                header_gpu_va: tlas.header_gpu_va,
+                lease,
+                fingerprint: Some(TlasFingerprint {
                     hash: fp_hash,
                     insts: metal_insts.clone(),
                     blas_handle_epochs: blas_handle_epochs.clone(),
                     contribs: instance_contribs.clone(),
-                },
-                blas_leases,
+                }),
             };
             let replaced_tlas = tlas_map()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(d.dest_va, entry);
-            let mut old_tlas_leases = Vec::new();
-            if let Some(old) = replaced_tlas {
-                super::memory::bury_view(old.tlas.header_handle);
-                super::memory::bury_view(old.tlas.handle);
-                old_tlas_leases = old.blas_leases;
+            // Advance the two-generation TLAS and BLAS retirement rings before
+            // replaced leases enter `GRAVE`. Any lease still cloned into another
+            // live or copied `TlasEntry` stays alive until all holders drop it.
+            let tprev = RETIRED_TLAS_PREV.get_or_init(|| Mutex::new(Vec::new()));
+            let tcurr = RETIRED_TLAS_CURR.get_or_init(|| Mutex::new(Vec::new()));
+            let mut to_drop_tlas = Vec::new();
+            {
+                let mut tp = tprev.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tc = tcurr.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = replaced_tlas {
+                    tc.push(old.lease);
+                }
+                std::mem::swap(&mut *tp, &mut to_drop_tlas);
+                std::mem::swap(&mut *tp, &mut *tc);
             }
-            // Advance the two-generation BLAS retirement ring now that a new TLAS
-            // has been built against the current BLAS_MAP. Any lease still cloned
-            // into another live `TlasEntry` stays alive until that TLAS updates.
+            drop(to_drop_tlas);
             let prev = RETIRED_BLAS_PREV.get_or_init(|| Mutex::new(Vec::new()));
             let curr = RETIRED_BLAS_CURR.get_or_init(|| Mutex::new(Vec::new()));
             let mut to_drop = Vec::new();
             {
                 let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
                 let mut c = curr.lock().unwrap_or_else(|e| e.into_inner());
-                c.extend(old_tlas_leases);
                 std::mem::swap(&mut *p, &mut to_drop);
                 std::mem::swap(&mut *p, &mut *c);
             }
@@ -1628,8 +1852,10 @@ mod tests {
         for idx in [10u16, 20, 30] {
             src.extend_from_slice(&idx.to_le_bytes());
         }
-        assert_eq!(decode_format53_indices(&src, 1, false), Some(vec![10, 20, 30]));
-        assert_eq!(decode_format53_indices(&src, 1, true), Some(vec![30, 20, 10]));
+        assert_eq!(decode_format53_indices(&src, 1, 64, false), Some(vec![10, 20, 30]));
+        assert_eq!(decode_format53_indices(&src, 1, 64, true), Some(vec![30, 20, 10]));
+        // Out-of-bounds vertex index must degenerate the triangle cleanly.
+        assert_eq!(decode_format53_indices(&src, 1, 25, false), Some(vec![0, 0, 0]));
     }
 
     #[test]
@@ -1684,21 +1910,13 @@ mod tests {
             last_used_tlas: AtomicU64::new(1),
         };
         let tlas_entry = TlasEntry {
-            tlas: Tlas {
+            header_gpu_va: 0,
+            lease: Arc::new(TlasLease {
                 handle: 0,
                 header_handle: 0,
-                header_gpu_va: 0,
-                gpu_resource_id: 0,
-                size: 1024,
-                tlas_sig: 0,
-            },
-            fingerprint: TlasFingerprint {
-                hash: 0,
-                insts: Vec::new(),
-                blas_handle_epochs: Vec::new(),
-                contribs: Vec::new(),
-            },
-            blas_leases: vec![Arc::clone(&blas_entry.lease)],
+                _blas_leases: vec![Arc::clone(&blas_entry.lease)],
+            }),
+            fingerprint: None,
         };
         drop(lease);
         assert_eq!(Arc::strong_count(&blas_entry.lease), 2);
@@ -1707,6 +1925,48 @@ mod tests {
         assert!(weak.upgrade().is_some(), "AccelLease must stay alive while TlasEntry references it");
         drop(tlas_entry);
         assert!(weak.upgrade().is_none(), "AccelLease must drop once all TlasEntry references are gone");
+    }
+
+    #[test]
+    fn tlas_lease_keeps_copied_tlas_alive_after_source_overwrite() {
+        let mut map: HashMap<u64, TlasEntry> = HashMap::default();
+        let blas_lease = Arc::new(AccelLease(0));
+        let blas_weak = Arc::downgrade(&blas_lease);
+        let tlas_lease = Arc::new(TlasLease {
+            handle: 0,
+            header_handle: 0,
+            _blas_leases: vec![blas_lease],
+        });
+        let tlas_weak = Arc::downgrade(&tlas_lease);
+        map.insert(
+            0x1000,
+            TlasEntry {
+                header_gpu_va: 0xAA00,
+                lease: tlas_lease,
+                fingerprint: None,
+            },
+        );
+        let (hdr, replaced) = copy_tlas_entry(&mut map, 0x2000, 0x1000).expect("copy");
+        assert_eq!(hdr, 0xAA00);
+        assert!(replaced.is_none());
+        // Overwrite source TLAS at 0x1000 with a new TLAS.
+        map.insert(
+            0x1000,
+            TlasEntry {
+                header_gpu_va: 0xBB00,
+                lease: Arc::new(TlasLease {
+                    handle: 0,
+                    header_handle: 0,
+                    _blas_leases: Vec::new(),
+                }),
+                fingerprint: None,
+            },
+        );
+        assert!(tlas_weak.upgrade().is_some(), "copied TLAS VA must keep old TlasLease alive");
+        assert!(blas_weak.upgrade().is_some(), "copied TLAS VA must keep referenced BLAS lease alive");
+        map.remove(&0x2000);
+        assert!(tlas_weak.upgrade().is_none());
+        assert!(blas_weak.upgrade().is_none());
     }
 
     #[test]
@@ -1734,14 +1994,67 @@ mod tests {
             chunk_sig: [0; 4],
         };
         let mut waited = Vec::new();
-        for chunk in 0..4u64 {
-            let (_, off, _) = ring.alloc(48, |s| waited.push(s)).expect("alloc");
-            assert_eq!(off, chunk * 64);
-            ring.stamp(chunk + 10, 48);
+        for chunk in 0..4usize {
+            let (_, off, _, c) = ring.alloc(48, |s| waited.push(s)).expect("alloc");
+            assert_eq!(c, chunk);
+            assert_eq!(off, (chunk * 64) as u64);
+            ring.stamp_mask(chunk as u64 + 10, 1u32 << c);
         }
         assert!(waited.is_empty(), "fresh chunks must not wait");
-        let (_, off, _) = ring.alloc(48, |s| waited.push(s)).expect("wrap to chunk 0");
+        let (_, off, _, c0) = ring.alloc(48, |s| waited.push(s)).expect("wrap to chunk 0");
+        assert_eq!(c0, 0);
         assert_eq!(off, 0);
         assert_eq!(waited, vec![10], "wrapping to chunk 0 must wait only for chunk 0's signal");
+        // Multi-chunk batch + interleaved allocation still stamps every chunk in the mask.
+        let (_, _, _, c1) = ring.alloc(48, |s| waited.push(s)).expect("chunk 1");
+        let (_, _, _, c2) = ring.alloc(48, |s| waited.push(s)).expect("chunk 2");
+        ring.stamp_mask(99, (1u32 << c0) | (1u32 << c1));
+        assert_eq!(ring.chunk_sig[c0], 99);
+        assert_eq!(ring.chunk_sig[c1], 99);
+        assert_eq!(ring.chunk_sig[c2], 0, "unrelated chunk must remain unstamped");
+    }
+
+    #[test]
+    fn preserve_reverse_aliases_keeps_copied_blas_when_source_rebuilt() {
+        let mut map: HashMap<u64, BlasEntry> = HashMap::default();
+        let mut aliases: HashMap<u64, u64> = HashMap::default();
+        let mk = |sz| BlasEntry {
+            blas: Blas { handle: 0, gpu_resource_id: sz, size: sz },
+            lease: Arc::new(AccelLease(0)),
+            refittable: false,
+            compacted: false,
+            epoch: AtomicU64::new(1),
+            last_used_tlas: AtomicU64::new(1),
+        };
+        // Build A at 0x1000, copy to 0x2000 and 0x3000, then overwrite 0x1000 with B.
+        map.insert(0x1000, mk(111));
+        aliases.insert(0x2000, 0x1000);
+        aliases.insert(0x3000, 0x1000);
+        let replaced = map.insert(0x1000, mk(222));
+        let retired = preserve_reverse_aliases(&mut map, &mut aliases, 0x1000, replaced);
+        assert!(retired.is_none(), "old BLAS must transfer to alias owner, not retire");
+        assert_eq!(map[&0x1000].blas.size, 222);
+        let owner_2000 = aliases.get(&0x2000).copied().unwrap_or(0x2000);
+        let owner_3000 = aliases.get(&0x3000).copied().unwrap_or(0x3000);
+        assert_eq!(map[&owner_2000].blas.size, 111);
+        assert_eq!(map[&owner_3000].blas.size, 111);
+    }
+
+    #[test]
+    fn sanitize_float3_replaces_sentinel_and_nonfinite_vertices_with_nan() {
+        let verts: [[f32; 3]; 3] = [
+            [1.0, 2.0, 3.0],
+            [1.0e6, 1.0e6, 1.0e6],
+            [f32::INFINITY, 0.0, 0.0],
+        ];
+        let raw = unsafe {
+            std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), std::mem::size_of_val(&verts))
+        };
+        assert_eq!(count_invalid_float3_vertices(raw, 3, 12), 2);
+        let mut out = [[0.0f32; 3]; 3];
+        sanitize_float3_vertices_into(raw, 3, 12, &mut out);
+        assert_eq!(out[0], [1.0, 2.0, 3.0]);
+        assert!(out[1].iter().all(|v| v.is_nan()));
+        assert!(out[2].iter().all(|v| v.is_nan()));
     }
 }

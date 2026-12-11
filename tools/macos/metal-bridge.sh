@@ -94,7 +94,7 @@ static _Atomic u64 rt_tlas_event_val = 0;
 static _Atomic u64 rt_blas_inflight = 0;
 static int async_compute_on = 0;
 static _Atomic u64 last_direct_serial;
-static u64 last_compute_serial;
+static _Atomic u64 last_compute_serial;
 static u64 last_upload_serial;
 static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
 static u64 done_contiguous;
@@ -1470,6 +1470,11 @@ static NTSTATUS init(void *p)
                     [queue addResidencySet:residency];
                     [queue addResidencySet:residency_wraps];
                     [queue addResidencySet:residency_recent];
+                    if (compute_queue) {
+                        [compute_queue addResidencySet:residency];
+                        [compute_queue addResidencySet:residency_wraps];
+                        [compute_queue addResidencySet:residency_recent];
+                    }
                 }
                 // Acceleration structures stay attached in every mode: a
                 // dispatch reaches instanced BLASes only through the TLAS, and

@@ -53,6 +53,7 @@ static NTSTATUS submit(void *p)
         u64 *clamped_at = NULL, *rect_offs = NULL;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
+        u64 saved_rt_event_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
         int cb_fence_armed = 0;
         rfence_armed = 0;
         render_barrier_pending = 0;
@@ -71,11 +72,18 @@ static NTSTATUS submit(void *p)
         if (!use_compute && queue_order_event && queue_order_seq > 0) {
             [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
         } else if (use_compute) {
-            if (compute_event && last_compute_serial > 0) {
-                [commands encodeWaitForEvent:compute_event value:last_compute_serial];
+            u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
+            if (compute_event && c_ser > 0) {
+                [commands encodeWaitForEvent:compute_event value:c_ser];
             }
             if (last_upload_serial > done_contiguous) {
                 [commands encodeWaitForEvent:event value:last_upload_serial];
+            }
+            if (rt_tlas_event) {
+                u64 tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
+                if (tv > 0 && rt_tlas_event.signaledValue < tv) {
+                    [commands encodeWaitForEvent:rt_tlas_event value:tv];
+                }
             }
         }
         if (rt_event) {
@@ -2676,6 +2684,7 @@ static NTSTATUS submit(void *p)
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
+                atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
             }
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             free(gprof_recs); gprof_recs = NULL;
@@ -2763,11 +2772,8 @@ static NTSTATUS submit(void *p)
         last_commit_at = committed;
         if (use_compute) {
             [commands encodeSignalEvent:compute_event value:serial];
-            last_compute_serial = serial;
         } else {
             [commands encodeSignalEvent:event value:serial];
-            last_direct_serial = serial;
-            if (a->flags & 2) last_upload_serial = serial;
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
         if (qseq > 0) [commands encodeSignalEvent:queue_order_event value:qseq];
@@ -2894,6 +2900,13 @@ static NTSTATUS submit(void *p)
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        sub_cb_committed = 1;
+        if (use_compute) {
+            atomic_store_explicit(&last_compute_serial, serial, memory_order_release);
+        } else {
+            atomic_store_explicit(&last_direct_serial, serial, memory_order_release);
+            if (a->flags & 2) last_upload_serial = serial;
+        }
         if (sub_enter_ns) {
             u64 sub_done_ns = now_ns();
             u64 sub_tot = sub_done_ns - sub_enter_ns;
@@ -2925,6 +2938,7 @@ static NTSTATUS submit(void *p)
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
+                atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
             }
             if (!gprof_handed_off) {
                 if (gprof_recs) { free(gprof_recs); gprof_recs = NULL; }
@@ -3796,6 +3810,18 @@ static MTLAccelerationStructureUsage rt_refit_blas_usage(void)
         : MTLAccelerationStructureUsageRefit;
 }
 
+static MTLAccelerationStructureUsage rt_dynamic_blas_usage(void)
+{
+    static int fast_build = -1;
+    if (fast_build < 0) {
+        const char *v = getenv("MACBOX_METAL_RT_REFIT_FAST_BUILD");
+        fast_build = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return fast_build
+        ? MTLAccelerationStructureUsagePreferFastBuild
+        : MTLAccelerationStructureUsageNone;
+}
+
 static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct rt_geom_desc *geoms, u64 count, u64 flags)
 {
     NSMutableArray<MTLAccelerationStructureTriangleGeometryDescriptor *> *arr = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
@@ -3830,7 +3856,13 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
     }
     MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = arr;
-    desc.usage = (flags & 2) ? rt_refit_blas_usage() : rt_static_blas_usage();
+    if (flags & 2) {
+        desc.usage = rt_refit_blas_usage();
+    } else if (flags & 16) {
+        desc.usage = rt_dynamic_blas_usage();
+    } else {
+        desc.usage = rt_static_blas_usage();
+    }
     return desc;
 }
 
@@ -3997,6 +4029,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
+            attach_residency(cb);
             [cb commit];
             os_unfair_lock_unlock(&rt_queue_lock);
             if (a->flags & 1) {
@@ -4065,6 +4098,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
+            attach_residency(cb);
             [cb commit];
             os_unfair_lock_unlock(&rt_queue_lock);
             if (a->flags & 1) {
@@ -4117,7 +4151,7 @@ static NTSTATUS rt_build(void *p)
                 jobs[i].gpu_resource_id = as.gpuResourceID._impl;
                 jobs[i].as_size = need;
                 jobs[i].ok = 1;
-                if (jobs[i].flags & 2) any_dynamic = 1;
+                if (jobs[i].flags & (2 | 8)) any_dynamic = 1;
                 if (do_refit) any_refit = 1;
                 refits[valid_n] = (uint8_t)do_refit;
                 valid_n++;
@@ -4128,9 +4162,18 @@ static NTSTATUS rt_build(void *p)
                 free(refits);
                 return 0;
             }
+            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             if (any_new) commit_residency_rt();
             id<MTLBuffer> scratch = ensure_rt_scratch(0, max_scratch);
             if (!scratch) {
+                for (u64 i = 0; i < a->count; i++) {
+                    if (jobs[i].ok && !(jobs[i].flags & 4) && jobs[i].handle) {
+                        id<MTLAccelerationStructure> old_as = (id<MTLAccelerationStructure>)CFBridgingRelease((void *)(uintptr_t)jobs[i].handle);
+                        unmake_resident(old_as);
+                        jobs[i].handle = 0;
+                    }
+                    jobs[i].ok = 0;
+                }
                 free(refits);
                 return 0;
             }
@@ -4141,6 +4184,12 @@ static NTSTATUS rt_build(void *p)
                 u64 d_ser = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
                 if (d_ser > 0 && event.signaledValue < d_ser) {
                     [cb encodeWaitForEvent:event value:d_ser];
+                }
+            }
+            if (any_dynamic && compute_event) {
+                u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                if (c_ser > 0 && compute_event.signaledValue < c_ser) {
+                    [cb encodeWaitForEvent:compute_event value:c_ser];
                 }
             }
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
@@ -4179,6 +4228,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
+            attach_residency(cb);
             [cb commit];
             os_unfair_lock_unlock(&rt_queue_lock);
             free(refits);
@@ -4250,7 +4300,14 @@ static NTSTATUS rt_build(void *p)
             u64 n_contrib = (a->contrib_ptr && a->count > 0) ? a->count : 0;
             u64 hdr_size = 64 + ((n_contrib * 4 + 15) & ~15ULL);
             id<MTLBuffer> hdr = [device newBufferWithLength:(NSUInteger)hdr_size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-            if (!hdr) return 0;
+            if (!hdr) {
+                if (a->handle) {
+                    id<MTLAccelerationStructure> old_as = (id<MTLAccelerationStructure>)CFBridgingRelease((void *)(uintptr_t)a->handle);
+                    unmake_resident(old_as);
+                    a->handle = 0;
+                }
+                return 0;
+            }
             memset(hdr.contents, 0, (size_t)hdr_size);
             u64 *words = (u64 *)hdr.contents;
             words[0] = as.gpuResourceID._impl;
@@ -4263,26 +4320,26 @@ static NTSTATUS rt_build(void *p)
             make_resident_rt(hdr);
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
-            a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
+            a->header_handle = hand_out(hdr);
             a->header_gpu_va = hdr.gpuAddress;
             commit_residency_rt();
         } else if (a->kind == 0 && !do_refit) {
             commit_residency_rt();
         }
 
+        commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
         id<MTLCommandBuffer> cb = nil;
         if (a->kind == 1) {
             pthread_mutex_lock(&submit_lock);
             u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
-            u64 prev_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
             cb = new_command_buffer(queue, 1, do_refit ? @"rt-tlas-refit" : @"rt-tlas-build");
             if (queue_order_event && queue_order_seq > 0) {
                 [cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
             }
-            if (rt_event && wait_val > prev_waited) {
+            if (rt_event && wait_val > 0 && rt_event.signaledValue < wait_val) {
                 [cb encodeWaitForEvent:rt_event value:wait_val];
-                atomic_store_explicit(&rt_event_waited, wait_val, memory_order_release);
             }
+            atomic_store_explicit(&rt_event_waited, wait_val, memory_order_release);
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
             if (rt_err_info > 0) enc.label = do_refit ? @"rt-tlas-refit" : @"rt-tlas-build";
             if (do_refit) {
@@ -4315,16 +4372,23 @@ static NTSTATUS rt_build(void *p)
                     }
                 }
             }];
+            attach_residency(cb);
             [cb commit];
             pthread_mutex_unlock(&submit_lock);
         } else {
             os_unfair_lock_lock(&rt_queue_lock);
             id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
             cb = new_command_buffer(bq, 1, do_refit ? @"rt-blas-refit" : @"rt-blas-build");
-            if ((a->flags & 2) && event) {
+            if ((a->flags & (2 | 8)) && event) {
                 u64 d_ser = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
                 if (d_ser > 0 && event.signaledValue < d_ser) {
                     [cb encodeWaitForEvent:event value:d_ser];
+                }
+            }
+            if ((a->flags & (2 | 8)) && compute_event) {
+                u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                if (c_ser > 0 && compute_event.signaledValue < c_ser) {
+                    [cb encodeWaitForEvent:compute_event value:c_ser];
                 }
             }
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
@@ -4361,6 +4425,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
+            attach_residency(cb);
             [cb commit];
             os_unfair_lock_unlock(&rt_queue_lock);
         }

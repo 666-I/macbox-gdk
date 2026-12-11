@@ -1739,6 +1739,9 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, new_typed_view);
         self.set_rtas_slot(index, meta.rtas_va);
+        if meta.rtas_va != 0 {
+            late = true;
+        }
         if let Some(tb) = new_texback {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tb);
             self.texback_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
@@ -2404,7 +2407,7 @@ pub(crate) fn update_rtas_slots(title_va: u64, header_gpu_va: u64) {
             .copied()
             == Some(title_va);
         if still_bound {
-            h.set(slot, entry, false, None);
+            h.set(slot, entry, true, None);
         }
     }
 }
