@@ -277,6 +277,13 @@ pub fn metal_poll_gamepad(slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, 
     metal::metal()?.poll_gamepad(slot)
 }
 
+/// Sets a native controller's motor levels. Returns whether the slot was last
+/// polled through GameController, even if the device has no haptic actuators.
+#[cfg(windows)]
+pub fn metal_rumble_gamepad(slot: usize, low: u16, high: u16) -> bool {
+    metal::metal().is_some_and(|metal| metal.rumble_gamepad(slot, low, high))
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {

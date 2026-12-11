@@ -58,6 +58,7 @@ cat <<'OBJC'
 #import <QuartzCore/CAMetalLayer.h>
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
+#import <CoreHaptics/CoreHaptics.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
@@ -85,7 +86,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -6991,7 +6992,7 @@ sh "$(dirname "$0")/metal-barrier-batch.sh"
 sh "$(dirname "$0")/metal-bridge-submit.sh"
 } | /usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController -framework IOKit -framework CoreFoundation
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController -framework CoreHaptics -framework IOKit -framework CoreFoundation
 codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
 mv -f "$so_tmp" "$so"

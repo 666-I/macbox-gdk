@@ -1866,9 +1866,13 @@ mod host {
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.watch.rumble(slot, low, high, now());
-            // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; not while
-            // `MACBOX_PAD_REARM` re-arms XInput.
-            if super::mac::rumble_dropped() || !self.rearm.rumble(slot, low, high, now()) {
+            // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; a pad the Metal
+            // backend reads through GameController takes it natively; not
+            // while `MACBOX_PAD_REARM` re-arms XInput.
+            if super::mac::rumble_dropped()
+                || gdk_gpu::metal_rumble_gamepad(slot, low, high)
+                || !self.rearm.rumble(slot, low, high, now())
+            {
                 return;
             }
             let speeds = XINPUT_VIBRATION {

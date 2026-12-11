@@ -20,6 +20,24 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+#[test]
+fn native_rumble_boost_preserves_silence_and_caps_full_strength() {
+    assert_eq!(native_rumble_speed(0), 0);
+    assert_eq!(native_rumble_speed(16_384), 20_480);
+    assert_eq!(native_rumble_speed(60_000), u64::from(u16::MAX));
+    assert_eq!(native_rumble_speed(u16::MAX), u64::from(u16::MAX));
+}
+
+#[test]
+fn native_rumble_leaves_unpolled_and_invalid_slots_to_the_caller() {
+    let Some(m) = bridge("native_rumble_leaves_unpolled_and_invalid_slots_to_the_caller") else {
+        return;
+    };
+    // A plugged-in device cannot take this slot until the native backend polls it.
+    assert!(!m.rumble_gamepad(0, u16::MAX, 1));
+    assert!(!m.rumble_gamepad(usize::MAX, u16::MAX, 1));
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
