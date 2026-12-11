@@ -3169,6 +3169,12 @@ static void *ap_worker_main(void *unused)
                 }
                 [renc endEncoding];
                 [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
+                u64 done_v = job.done_val;
+                [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusError) {
+                        bump_shared_event(ap_done_ev, done_v);
+                    }
+                }];
                 track_drawable_gpu(cb2);
                 fgp_watch(d_real, 2, job.pace_dt);
                 [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
@@ -3178,6 +3184,12 @@ static void *ap_worker_main(void *unused)
                 id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
                 [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
+                u64 done_v = job.done_val;
+                [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusError) {
+                        bump_shared_event(ap_done_ev, done_v);
+                    }
+                }];
                 [cb_nop commit];
             }
             job.out_c = nil;
