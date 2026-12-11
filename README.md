@@ -25,7 +25,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
+`./macbox.sh` automatically detects your Mac's RAM and picks a conservative preset (`low-ram` through 18 GiB, `balanced` through 28 GiB, `high` through 48 GiB, and `quality` above 48 GiB). The automatic 32–48 GiB tier keeps the Series S profile because Series X can exceed the safe unified-memory working set on those Macs; choose `--preset quality` explicitly when you have measured that it is stable. The `high` preset uses Series S with frame generation, full textures and a 1600x900 window. MacBox also enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
 
 ```bash
 # Easiest: opens a macOS file picker (and remembers your last title next time!)
@@ -61,7 +61,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | Argument | Default | Meaning |
 |---|---|---|
 | `run --execute <exe>` | — | Load and execute a PE32+ title executable. |
-| `--console series-x` | **default** | Report an Xbox Series X profile (52 CUs, ~13.5 GiB title RAM budget, higher quality/internal resolution). Best stability for heavy titles on 24 GiB+ Macs. |
+| `--console series-x` | **default** | Report an Xbox Series X profile (52 CUs, ~13.5 GiB title RAM budget, higher quality/internal resolution). Use it when the title's working set fits your Mac; the automatic launcher waits until more than 48 GiB before selecting it. |
 | `--console series-s` | off | Report an Xbox Series S profile (20 CUs, ~7.6 GiB title RAM budget, lighter GPU load & lower memory footprint). Recommended on 16 GiB Macs or when GPU-bound, though some heavy titles may run tighter on internal pools. |
 | `inspect <exe>` | — | Inspect PE headers, imports, and metadata without executing. |
 | `config` | — | Print resolved runtime configuration and paths. |
@@ -127,10 +127,15 @@ MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute /path/to/title.exe
 
-# 32 GiB+ Apple Silicon Mac (higher visual fidelity)
+# 32–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
+MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 MACBOX_METALFX_FG=1 \
+MACBOX_WINDOW_MAX=1600x900 MACBOX_METAL_MAX_TEX_DIM=0 \
+  tools/macos/run.sh run --execute --console series-s /path/to/title.exe
+
+# More than 48 GiB Apple Silicon Mac (Series X quality profile)
 MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+  tools/macos/run.sh run --execute --console series-x /path/to/title.exe
 
 # Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
 MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \

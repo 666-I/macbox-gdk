@@ -22,8 +22,8 @@ Usage:
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
-  high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
-  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
+  high        32–48 GiB Mac: Series S, 1600x900, no retina, full textures, FG on
+  quality     >48 GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
@@ -306,6 +306,12 @@ detect_preset() {
         PRESET="low-ram"
     elif [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
         PRESET="balanced"
+    elif [ "$DETECTED_GIB" -le 48 ]; then
+        # Series X can grow a much larger unified-memory working set. Keep
+        # the automatic path on the Series S profile through 48 GiB: users
+        # with 32–36 GiB have reported device page faults with `quality`,
+        # while `high` keeps the larger texture budget without that jump.
+        PRESET="high"
     else
         PRESET="quality"
     fi
