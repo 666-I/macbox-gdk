@@ -883,6 +883,7 @@ impl Metal {
                 archive_misses = archive.misses,
                 archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),
                 dropped = ?crate::list::metal::dropped(),
+                dropped_indirect = ?crate::list::metal::dropped_indirect(),
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
