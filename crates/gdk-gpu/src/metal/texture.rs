@@ -1834,11 +1834,11 @@ fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
     }
 }
 
-/// `MACBOX_METAL_RT_COMPRESS` (default ON; `=0` restores speculative
+/// `MACBOX_METAL_RT_COMPRESS` (default OFF; `=1` omits speculative
 /// `MTLTextureUsageShaderWrite` on pure render targets).
 pub(crate) fn rt_compress_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_COMPRESS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_RT_COMPRESS").is_some_and(|v| v == "1"))
 }
 
 /// `MACBOX_METAL_RT_NO_PFV` (default ON; `=0` disables and restores
@@ -1941,7 +1941,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     // upfront so aliased UAVs never force a remake, while leaving depth/stencil
     // and read-only sampled textures without ShaderWrite so Apple Silicon keeps
     // lossless compression (and never requests invalid depth ShaderWrite).
-    // With `MACBOX_METAL_RT_COMPRESS` (default ON; `=0` disables), omit
+    // With `MACBOX_METAL_RT_COMPRESS=1` (opt-in; default OFF), omit
     // speculative ShaderWrite on pure render targets (keeping it for UNORDERED
     // and RGB9E5) so Apple7-9 GPUs retain lossless TBDR render-target compression.
     let rt_compress = rt_compress_enabled();
@@ -3985,10 +3985,11 @@ mod tests {
         base.format = 10; // DXGI_FORMAT_R16G16B16A16_FLOAT
         base.sample_count = 1;
         base.flags = RENDER_TARGET;
-        // no_pfv=false keeps PixelFormatView (0x10) and omits ShaderWrite (0x2).
-        assert_eq!(usage_for_with(&base, false), 1 | 4 | 0x10);
+        // Default (rt_compress=false) keeps ShaderWrite (0x2); no_pfv=false keeps PixelFormatView (0x10).
+        let sw = if rt_compress_enabled() { 0 } else { 2 };
+        assert_eq!(usage_for_with(&base, false), 1 | sw | 4 | 0x10);
         // no_pfv=true omits 0x10 on concrete single-sample single-mip 2D RT.
-        assert_eq!(usage_for_with(&base, true), 1 | 4);
+        assert_eq!(usage_for_with(&base, true), 1 | sw | 4);
 
         // Concrete D32_FLOAT depth target also qualifies for no_pfv=true.
         base.format = 40; // DXGI_FORMAT_D32_FLOAT

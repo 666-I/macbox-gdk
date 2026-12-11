@@ -28,10 +28,17 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 fn prune_old_shader_caches(parent: PathBuf, keep: String) {
+    if std::env::var_os("MACBOX_SHADER_CACHE_PRUNE").is_some_and(|v| v == "0") {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("macbox-cache-prune".into())
         .spawn(move || {
+            const KEEP_OTHER: usize = 3;
+            const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+            let now = std::time::SystemTime::now();
             let Ok(entries) = std::fs::read_dir(&parent) else { return };
+            let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
                 if !path.is_dir() {
@@ -44,6 +51,20 @@ fn prune_old_shader_caches(parent: PathBuf, keep: String) {
                     && name.len() == 16
                     && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    others.push((mtime, path));
+                }
+            }
+            // Keep the newest KEEP_OTHER sibling caches and any touched within MAX_AGE
+            // so switching branches or A/B testing flags does not wipe warm caches (#174).
+            others.sort_by(|a, b| b.0.cmp(&a.0));
+            for (mtime, path) in others.into_iter().skip(KEEP_OTHER) {
+                let age = now.duration_since(mtime).unwrap_or(MAX_AGE);
+                if age >= MAX_AGE {
+                    tracing::info!(dir = %path.display(), "pruning stale shader cache");
                     let _ = std::fs::remove_dir_all(&path);
                 }
             }
