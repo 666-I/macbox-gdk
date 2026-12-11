@@ -37,6 +37,9 @@ struct Owed {
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
     staging: Vec<super::texture::Staging>,
+    /// Shadowed typed-buffer SRVs refreshed by submission-order preludes, kept
+    /// alive until the GPU finishes running this batch.
+    shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
 }
 
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
@@ -403,9 +406,44 @@ fn pump(s: &mut State) -> u32 {
                 batch_words.push(JOIN_BARRIER);
             }
             if has_commands {
-                // Depth/stencil textures with compute-writable twins: bring the side
-                // this segment's first use needs up to date in submission order.
+                // Depth/stencil textures with compute-writable twins and dirty
+                // shadowed typed-buffer SRVs: bring them up to date once in
+                // GPU submission order (only when this segment actually reads
+                // formatted/typed buffers).
                 let mut prelude = super::Stream::default();
+                if segment.reads_typed_buffer && crate::descriptor::metal::has_live_shadow_typed() {
+                    let dirty = crate::descriptor::metal::take_dirty_shadow_typed();
+                    if !dirty.is_empty() {
+                        let mut shadow_emitted = false;
+                        let mut keep_shadows = Vec::with_capacity(dirty.len());
+                        super::memory::collecting_into(&mut o.pins, || {
+                            for tv in dirty {
+                                let Some(sh) = tv.shadow.as_ref() else { continue };
+                                let Some(pl) = super::memory::translate(sh.address, sh.src_bytes) else {
+                                    continue;
+                                };
+                                if (pl.left as u64) < sh.src_bytes {
+                                    continue;
+                                }
+                                prelude.shadow_sync(
+                                    (pl.handle, pl.offset),
+                                    sh.address,
+                                    sh.src_bytes,
+                                    sh.dst_buf,
+                                    sh.dst_offset,
+                                    sh.count,
+                                    sh.widen_w,
+                                );
+                                keep_shadows.push(tv);
+                                shadow_emitted = true;
+                            }
+                        });
+                        if shadow_emitted {
+                            prelude.barrier_scoped(super::Stream::BARRIER_NO_INDIRECT_BIT);
+                            o.shadows.extend(keep_shadows);
+                        }
+                    }
+                }
                 for u in &segment.twin_uses {
                     let Some(newer) = u.depth.twin_newer() else { continue };
                     let was = newer.load(Ordering::Relaxed);
@@ -465,7 +503,19 @@ fn pump(s: &mut State) -> u32 {
                 } else {
                     batch_words.extend_from_slice(segment.stream.words());
                 }
-                segment.ack_shadow_syncs();
+                if segment.shadow_dirty_all {
+                    crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
+                } else {
+                    if segment.shadow_dirty_uav {
+                        crate::descriptor::metal::mark_shadows_dirty_uav_except(&segment.shadows_synced_clean);
+                    }
+                    if !segment.shadow_dirty_ranges.is_empty() {
+                        crate::descriptor::metal::mark_shadows_dirty_ranges_except(
+                            &segment.shadow_dirty_ranges,
+                            &segment.shadows_synced_clean,
+                        );
+                    }
+                }
                 any_commands = true;
             }
             o.segments.push(segment);
@@ -566,6 +616,7 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
             last.segments.extend(o.segments);
             last.pins.extend_from(o.pins);
             last.staging.extend(o.staging);
+            last.shadows.extend(o.shadows);
         }
         _ => owed.push_back((serial, o)),
     }

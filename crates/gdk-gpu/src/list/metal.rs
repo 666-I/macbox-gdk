@@ -167,9 +167,17 @@ pub(crate) struct Segment {
     keep: Vec<Arc<MetalTexture>>,
     /// Shadowed typed-buffer SRVs synced by `K_SHADOW_SYNC` in this segment, kept alive until GPU completion.
     keep_shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
-    /// `ShadowSyncInfo` dirty generations captured for each entry in `keep_shadows`,
-    /// acknowledged in `metal::queue` once this segment is actually submitted.
-    shadow_sync_gens: Vec<u64>,
+    /// True if any draw or compute dispatch in this segment uses a pipeline that
+    /// executes formatted/typed buffer loads (`buffer_load_format_*` /
+    /// `tbuffer_load_format_*`), gating `metal::queue::pump`'s shadow-sync prelude.
+    pub(crate) reads_typed_buffer: bool,
+    /// Outgoing shadow invalidations applied in submission order by `metal::queue::pump`.
+    pub(crate) shadow_dirty_all: bool,
+    pub(crate) shadow_dirty_uav: bool,
+    pub(crate) shadow_dirty_ranges: Vec<(u64, u64)>,
+    /// Shadow IDs refreshed inside this segment after its last local buffer write;
+    /// `metal::queue::pump` skips re-dirtying these when applying `shadow_dirty_*`.
+    pub(crate) shadows_synced_clean: Vec<u64>,
     /// Staging memory of the uploads it records (copy sources brought up
     /// to date), kept until then.
     staging: Vec<crate::metal::texture::Staging>,
@@ -277,14 +285,6 @@ impl Segment {
         }
         for &(at, len) in &self.gpu_writes {
             crate::watch::notify_written(at, len);
-        }
-    }
-
-    /// Acknowledges the shadow refresh generations recorded in this segment
-    /// once it is actually submitted to the Metal queue.
-    pub(crate) fn ack_shadow_syncs(&self) {
-        if !self.keep_shadows.is_empty() {
-            crate::descriptor::metal::ack_shadow_syncs(&self.keep_shadows, &self.shadow_sync_gens);
         }
     }
 }
@@ -399,8 +399,10 @@ pub(crate) struct Recording {
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
     wave_plan: bool,
     wave: ComputeWave,
-    /// Highest `ShadowSyncInfo::dirty_gen` already refreshed in this segment, keyed by shadow id.
-    synced_shadows: std::collections::HashMap<u64, u64>,
+    /// Intra-segment shadow writes since the last local `K_SHADOW_SYNC` refresh.
+    local_shadow_dirty_all: bool,
+    local_shadow_dirty_uav: bool,
+    local_shadow_dirty_ranges: Vec<(u64, u64)>,
 }
 
 fn wave_plan_enabled() -> bool {
@@ -1241,19 +1243,55 @@ impl Recording {
         }
     }
 
-    /// Refreshes any dirty live shadowed typed-buffer SRVs via `K_SHADOW_SYNC`
-    /// right before a render pass opens (hoisted before `K_PASS` to avoid
-    /// mid-pass TBDR splits) or before a compute dispatch.
-    fn sync_dirty_shadows(&mut self) {
-        if !crate::descriptor::metal::has_live_shadow_typed() {
+    #[inline]
+    fn has_local_shadow_dirty(&self) -> bool {
+        self.local_shadow_dirty_all || self.local_shadow_dirty_uav || !self.local_shadow_dirty_ranges.is_empty()
+    }
+
+    fn note_shadow_buf_range(&mut self, va: u64, len: u64) {
+        if len == 0 {
             return;
         }
-        let dirty = crate::descriptor::metal::dirty_shadow_typed(&self.synced_shadows);
-        if dirty.is_empty() {
+        let end = va.saturating_add(len);
+        self.current.shadows_synced_clean.clear();
+        if !self.local_shadow_dirty_all {
+            if self.local_shadow_dirty_ranges.len() >= 64 {
+                self.local_shadow_dirty_ranges.clear();
+                self.local_shadow_dirty_all = true;
+            } else {
+                self.local_shadow_dirty_ranges.push((va, end));
+            }
+        }
+        if !self.current.shadow_dirty_all {
+            if self.current.shadow_dirty_ranges.len() >= 64 {
+                self.current.shadow_dirty_ranges.clear();
+                self.current.shadow_dirty_all = true;
+            } else {
+                self.current.shadow_dirty_ranges.push((va, end));
+            }
+        }
+    }
+
+    fn note_shadow_uav_write(&mut self) {
+        self.current.shadows_synced_clean.clear();
+        self.local_shadow_dirty_uav = true;
+        self.current.shadow_dirty_uav = true;
+    }
+
+    fn note_shadow_raw_memory_write(&mut self) {
+        self.current.shadows_synced_clean.clear();
+        self.local_shadow_dirty_all = true;
+        self.local_shadow_dirty_ranges.clear();
+        self.current.shadow_dirty_all = true;
+        self.current.shadow_dirty_ranges.clear();
+    }
+
+    fn emit_shadow_syncs(&mut self, views: Vec<Arc<crate::descriptor::metal::TypedView>>, before_render_pass: bool) {
+        if views.is_empty() {
             return;
         }
         let mut emitted = false;
-        for (tv, dirty_gen) in dirty {
+        for tv in views {
             let Some(sh) = tv.shadow.as_ref() else { continue };
             let Some(pl) = self.translate_cached(sh.address, sh.src_bytes) else { continue };
             if (pl.left as u64) < sh.src_bytes {
@@ -1261,7 +1299,11 @@ impl Recording {
             }
             if !emitted {
                 self.flush_compute_wave();
-                self.current.stream.barrier_scoped(crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+                self.current.stream.barrier_scoped(
+                    crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT
+                        | crate::metal::Stream::BARRIER_NO_RENDER_BIT
+                        | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT,
+                );
                 emitted = true;
             }
             self.current.stream.shadow_sync(
@@ -1273,13 +1315,62 @@ impl Recording {
                 sh.count,
                 sh.widen_w,
             );
-            self.synced_shadows.insert(sh.id, dirty_gen);
+            let id = sh.id;
+            if !self.current.shadows_synced_clean.contains(&id) {
+                self.current.shadows_synced_clean.push(id);
+            }
             self.current.keep_shadows.push(tv);
-            self.current.shadow_sync_gens.push(dirty_gen);
         }
-        if emitted {
-            self.current.stream.barrier();
+        if emitted && !before_render_pass {
+            // Before a render pass, `END_COMPUTE` -> `RENDER` already orders via
+            // the bridge fence (`waitForFence:fence beforeStages:ALL_RENDER`);
+            // before compute we only need a compute-side buffer+texture barrier.
+            self.current.stream.barrier_scoped(
+                crate::metal::Stream::BARRIER_NO_RENDER_BIT
+                    | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT,
+            );
         }
+    }
+
+    /// Refreshes any live shadowed typed-buffer SRVs affected by writes recorded
+    /// earlier in THIS segment before a typed-buffer-reading render pass or
+    /// compute dispatch. Cross-segment refreshes are handled once per segment in
+    /// submission order by `metal::queue::pump`.
+    fn sync_local_dirty_shadows(&mut self, before_render_pass: bool) {
+        self.current.reads_typed_buffer = true;
+        if !self.has_local_shadow_dirty() || !crate::descriptor::metal::has_live_shadow_typed() {
+            return;
+        }
+        let all = std::mem::take(&mut self.local_shadow_dirty_all);
+        let uav = std::mem::take(&mut self.local_shadow_dirty_uav);
+        let ranges = std::mem::take(&mut self.local_shadow_dirty_ranges);
+        let views = crate::descriptor::metal::collect_matching_live_shadows(all, uav, &ranges);
+        self.emit_shadow_syncs(views, before_render_pass);
+    }
+
+    /// Test helper for unit tests that submit a single `Recording`'s stream
+    /// directly via `m.submit_words` without going through `metal::queue::pump`.
+    /// Refreshes both local intra-segment writes and globally dirty shadows
+    /// without consuming global dirty bits (so discarded recordings never steal
+    /// another list's refresh).
+    #[cfg(test)]
+    fn sync_dirty_shadows(&mut self) {
+        self.current.reads_typed_buffer = true;
+        if !crate::descriptor::metal::has_live_shadow_typed() {
+            return;
+        }
+        let all = std::mem::take(&mut self.local_shadow_dirty_all);
+        let uav = std::mem::take(&mut self.local_shadow_dirty_uav);
+        let ranges = std::mem::take(&mut self.local_shadow_dirty_ranges);
+        let mut views = crate::descriptor::metal::collect_matching_live_shadows(all, uav, &ranges);
+        for tv in crate::descriptor::metal::peek_dirty_shadow_typed() {
+            if let Some(sh) = tv.shadow.as_ref()
+                && !views.iter().any(|v| v.shadow.as_ref().is_some_and(|s| s.id == sh.id))
+            {
+                views.push(tv);
+            }
+        }
+        self.emit_shadow_syncs(views, false);
     }
 
     /// Flushes any deferred in-wave compute barrier and resets the compute wave
@@ -1628,7 +1719,9 @@ impl Recording {
         }
         self.cache_unmap_epoch = 0;
         self.cache_grow_epoch = 0;
-        self.synced_shadows.clear();
+        self.local_shadow_dirty_all = false;
+        self.local_shadow_dirty_uav = false;
+        self.local_shadow_dirty_ranges.clear();
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -2095,7 +2188,7 @@ impl Recording {
     }
 
     /// Opens the render pass the targets need, unless it is open.
-    fn pass(&mut self) -> bool {
+    fn pass(&mut self, reads_typed_buffer: bool) -> bool {
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -2278,7 +2371,9 @@ impl Recording {
             colors.clear();
             layers = 1;
         }
-        self.sync_dirty_shadows();
+        if reads_typed_buffer {
+            self.sync_local_dirty_shadows(true);
+        }
         self.flush_compute_wave();
         self.current.stream.pass(
             &colors,
@@ -2341,7 +2436,17 @@ impl Recording {
             return None;
         }
         self.apply_pending_twin_uses();
-        if !self.pass() {
+        if p.reads_typed_buffer {
+            if self.pass.is_some()
+                && self.has_local_shadow_dirty()
+                && crate::descriptor::metal::has_live_shadow_typed()
+            {
+                self.end_pass();
+            } else {
+                self.current.reads_typed_buffer = true;
+            }
+        }
+        if !self.pass(p.reads_typed_buffer) {
             self.stage_args = stages;
             return None;
         }
@@ -2476,6 +2581,11 @@ impl Recording {
         }
         if p.writes_tex_uavs {
             self.discarded.clear();
+        }
+        if p.writes_title_memory {
+            self.note_shadow_raw_memory_write();
+        } else if p.writes_buf_uavs {
+            self.note_shadow_uav_write();
         }
         self.stage_args = stages;
         Some(p)
@@ -3431,17 +3541,19 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         }
         r.apply_pending_twin_uses();
-        r.sync_dirty_shadows();
+        if p.reads_typed_buffer {
+            r.sync_local_dirty_shadows(false);
+        }
         let hflags = r.prepare_compute_dispatch(p, &[]);
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.writes_tex_uavs {
             r.discarded.clear();
         }
-        if p.compute_access.writes_title_memory {
-            crate::descriptor::metal::mark_shadows_dirty_all();
-        } else if (p.compute_access.uav_write_mask & 1) != 0 {
-            crate::descriptor::metal::mark_shadows_dirty_uav();
+        if p.writes_title_memory {
+            r.note_shadow_raw_memory_write();
+        } else if p.writes_buf_uavs {
+            r.note_shadow_uav_write();
         }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
@@ -3637,17 +3749,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
-            if crate::descriptor::metal::has_live_shadow_typed() {
-                if global_barrier {
-                    crate::descriptor::metal::mark_shadows_dirty_all();
-                } else {
-                    for &res in &touched {
-                        if let Some((p, n)) = crate::resource::buffer_bytes(res) {
-                            crate::descriptor::metal::mark_shadows_dirty_range(p as u64, n as u64);
-                        }
-                    }
-                }
-            }
             let mut flags = 0u64;
             if !global_barrier && all_textures {
                 flags |= crate::metal::Stream::BARRIER_NO_INDIRECT_BIT
@@ -4017,17 +4118,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
         }
         if need_barrier {
-            if crate::descriptor::metal::has_live_shadow_typed() {
-                if global_barrier {
-                    crate::descriptor::metal::mark_shadows_dirty_all();
-                } else {
-                    for &res in &touched {
-                        if let Some((p, n)) = crate::resource::buffer_bytes(res) {
-                            crate::descriptor::metal::mark_shadows_dirty_range(p as u64, n as u64);
-                        }
-                    }
-                }
-            }
             let mut flags = 0u64;
             if !global_barrier && all_textures {
                 flags |= crate::metal::Stream::BARRIER_NO_INDIRECT_BIT
@@ -4371,7 +4461,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
-        crate::descriptor::metal::mark_shadows_dirty_range(dst, bytes);
+        r.note_shadow_buf_range(dst, bytes);
     });
 }
 
@@ -4456,7 +4546,9 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
-            self.sync_dirty_shadows();
+            if p.reads_typed_buffer {
+                self.sync_local_dirty_shadows(false);
+            }
             let mut ind_bufs = [(0u64, 0u64); 2];
             let mut n_ind = 1usize;
             ind_bufs[0] = (records_va, len);
@@ -4472,10 +4564,10 @@ impl Recording {
             if p.writes_tex_uavs {
                 self.discarded.clear();
             }
-            if p.compute_access.writes_title_memory {
-                crate::descriptor::metal::mark_shadows_dirty_all();
-            } else if (p.compute_access.uav_write_mask & 1) != 0 {
-                crate::descriptor::metal::mark_shadows_dirty_uav();
+            if p.writes_title_memory {
+                self.note_shadow_raw_memory_write();
+            } else if p.writes_buf_uavs {
+                self.note_shadow_uav_write();
             }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
@@ -4954,7 +5046,7 @@ impl Recording {
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
-                    crate::descriptor::metal::mark_shadows_dirty_range(base as u64 + offset, bytes);
+                    self.note_shadow_buf_range(base as u64 + offset, bytes);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
@@ -5187,7 +5279,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             if vals == [0; 4] || (channels == 1 && uniform_byte) {
                 r.current.stream.fill(place.handle, place.offset, avail, byte);
                 r.current.stream.fix_place(0, 1, va, avail);
-                crate::descriptor::metal::mark_shadows_dirty_range(va, avail);
+                r.note_shadow_buf_range(va, avail);
             } else {
                 let dwords = (avail / 4) as u32;
                 if dwords > 0 {
@@ -5200,7 +5292,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                         vals,
                     );
                     r.current.stream.fix_place(1, 2, va, avail);
-                    crate::descriptor::metal::mark_shadows_dirty_range(va, avail);
+                    r.note_shadow_buf_range(va, avail);
                 }
             }
             r.current.gpu_writes.push((va as usize, avail as usize));
@@ -5586,54 +5678,104 @@ mod tests {
         assert_eq!(refreshes, 1, "discarded recording must not consume the next list's refresh");
     }
 
-    /// Concurrent unsubmitted recordings must not steal each other's refresh,
-    /// submitting a segment must clear refreshes up to its captured generation,
-    /// and a newer write before submission must survive that acknowledgement.
+    /// Submission-order `metal::queue` prelude refreshes a dirty shadow once for
+    /// a typed-buffer-reading segment, skips segments that do not read typed
+    /// buffers, ignores discarded recordings, propagates outgoing writes across
+    /// segments, and skips re-dirtying shadows already refreshed locally.
     #[test]
-    fn submitted_segment_acknowledges_shadow_refresh_without_clobbering_newer_writes() {
+    fn queue_prelude_syncs_typed_readers_once_and_skips_non_readers() {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let errors_before = m.errors();
         let (src, dst) = (alloc(), alloc());
         assert_ne!(src, 0);
         assert_ne!(dst, 0);
+        unsafe { std::slice::from_raw_parts_mut(src as *mut u8, 64) }.fill(0x5a);
         crate::metal::memory::wrap(src as usize, 1 << 16);
         let dst_wrap = m.wrap(dst as *const u8, 1 << 16).expect("destination wrap");
         let tv = crate::descriptor::metal::test_live_shadow(src, dst_wrap.handle);
+        let wait_gpu = || {
+            crate::metal::queue::flush_submits();
+            let mut fence = crate::metal::Stream::default();
+            fence.barrier();
+            let serial = m.submit(&mut fence).expect("wait submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        };
 
-        let mut first = Recording::default();
-        first.sync_dirty_shadows();
-        first.sync_dirty_shadows();
-        assert_eq!(first.current.keep_shadows.len(), 1, "same recording deduplicates refresh");
+        // 1. A segment that does NOT read typed buffers must not consume or sync the dirty shadow.
+        let mut non_reader = Recording::default();
+        non_reader.current.stream.barrier();
+        non_reader.close();
+        crate::metal::queue::hold(0x9001, Arc::clone(&non_reader.done[0]));
+        wait_gpu();
+        let got_after_non_reader = unsafe { std::slice::from_raw_parts(dst as *const u8, 64) }.to_vec();
+        assert_eq!(got_after_non_reader, vec![0u8; 64], "non-reader segment must not sync shadow");
+        assert_eq!(crate::descriptor::metal::peek_dirty_shadow_typed().len(), 1, "non-reader must leave shadow dirty");
 
-        let mut second = Recording::default();
-        second.sync_dirty_shadows();
-        assert_eq!(second.current.keep_shadows.len(), 1, "concurrent recording still gets refresh");
+        // 2. Two concurrently recorded typed-buffer readers: submitting the first refreshes
+        //    the shadow on the GPU and drains dirty state so the second does not re-sync.
+        let mut reader_a = Recording::default();
+        reader_a.current.reads_typed_buffer = true;
+        reader_a.current.stream.barrier();
+        reader_a.close();
+        let mut reader_b = Recording::default();
+        reader_b.current.reads_typed_buffer = true;
+        reader_b.current.stream.barrier();
+        reader_b.close();
 
-        first.close();
-        for seg in &first.done {
-            seg.ack_shadow_syncs();
-        }
-        let mut third = Recording::default();
-        third.sync_dirty_shadows();
-        assert_eq!(third.current.keep_shadows.len(), 0, "submitted refresh suppresses redundant sync");
+        crate::metal::queue::hold(0x9001, Arc::clone(&reader_a.done[0]));
+        wait_gpu();
+        let got_a = unsafe { std::slice::from_raw_parts(dst as *const u8, 64) }.to_vec();
+        assert_eq!(got_a, vec![0x5a; 64], "first typed-buffer reader prelude must refresh shadow");
+        assert!(crate::descriptor::metal::peek_dirty_shadow_typed().is_empty(), "prelude must clear dirty bit");
 
-        crate::descriptor::metal::mark_shadows_dirty_range(src, 64);
-        second.close();
-        for seg in &second.done {
-            seg.ack_shadow_syncs();
-        }
-        let mut fourth = Recording::default();
-        fourth.sync_dirty_shadows();
-        assert_eq!(fourth.current.keep_shadows.len(), 1, "older submission must not clobber newer dirty write");
+        // Overwrite `src` without dirtying: submitting `reader_b` must NOT re-copy.
+        unsafe { std::slice::from_raw_parts_mut(src as *mut u8, 64) }.fill(0x33);
+        crate::metal::queue::hold(0x9001, Arc::clone(&reader_b.done[0]));
+        wait_gpu();
+        let got_b = unsafe { std::slice::from_raw_parts(dst as *const u8, 64) }.to_vec();
+        assert_eq!(got_b, vec![0x5a; 64], "second concurrent reader must not redundantly re-sync");
 
-        drop((first, second, third, fourth));
+        // 3. Outgoing segment writes propagate in submission order, while local intra-segment
+        //    refreshes populate `shadows_synced_clean` so the next segment skips re-dirtying.
+        let mut writer = Recording::default();
+        writer.note_shadow_buf_range(src, 64);
+        writer.current.stream.barrier();
+        writer.close();
+        crate::metal::queue::hold(0x9001, Arc::clone(&writer.done[0]));
+        wait_gpu();
+        assert_eq!(crate::descriptor::metal::peek_dirty_shadow_typed().len(), 1, "submitted writer dirties shadow");
+
+        let mut reader_c = Recording::default();
+        reader_c.current.reads_typed_buffer = true;
+        reader_c.current.stream.barrier();
+        reader_c.close();
+        crate::metal::queue::hold(0x9001, Arc::clone(&reader_c.done[0]));
+        wait_gpu();
+        let got_c = unsafe { std::slice::from_raw_parts(dst as *const u8, 64) }.to_vec();
+        assert_eq!(got_c, vec![0x33; 64], "reader after submitted writer refreshes new bytes");
+
+        let mut writer_and_local_reader = Recording::default();
+        writer_and_local_reader.note_shadow_buf_range(src, 64);
+        writer_and_local_reader.sync_local_dirty_shadows(false);
+        writer_and_local_reader.close();
+        crate::metal::queue::hold(0x9001, Arc::clone(&writer_and_local_reader.done[0]));
+        wait_gpu();
+        assert!(
+            crate::descriptor::metal::peek_dirty_shadow_typed().is_empty(),
+            "locally refreshed shadow must stay clean for subsequent segments"
+        );
+
+        let errors_after = m.errors();
+        drop((non_reader, reader_a, reader_b, writer, reader_c, writer_and_local_reader));
         crate::descriptor::metal::test_remove_live_shadow(&tv);
         drop(tv);
         crate::metal::memory::unwrap(src as usize, 0);
         m.release(dst_wrap.handle);
         unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
         unsafe { VirtualFree(dst as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
     }
 
     /// A texture download into a buffer invalidates overlapping shadow views.
