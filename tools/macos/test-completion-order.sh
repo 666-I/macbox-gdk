@@ -107,6 +107,7 @@ int main(void) {
     for (u64 i = 1; i < 1026; i++) mark_serial_done(i);
     expect(1025, "allocation failure remains a gap");
     stopped = 1; mark_serial_done(1027); expect(1027, "teardown after allocation failure");
+    mark_serial_done(1029); expect(1029, "later teardown after allocation failure");
     reset();
     mark_serial_done(DONE_WINDOW_MAX_SERIALS);
     expect(0, "at window limit");

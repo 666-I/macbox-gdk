@@ -585,7 +585,6 @@ static void mark_serial_done(u64 serial)
             done_contiguous = serial;
             memset(done_bits, 0, done_words * sizeof(*done_bits));
             done_pending = 0;
-            done_window_failed = 0;
         } else {
             if (diff / 64 >= done_words) {
                 if (diff >= DONE_WINDOW_MAX_SERIALS) {
