@@ -58,6 +58,8 @@ static NTSTATUS submit(void *p)
         render_barrier_pending = 0;
         NSMutableArray *cb_unresident = nil;
         NSMutableArray<id<MTLBuffer>> *detile_keep = nil;
+        id<MTLResidencySet> detile_overflow = nil;
+        int detile_overflow_requested = 0;
         int detile_used_slots[16];
         int detile_used_n = 0;
         int detile_jobs_used_slots[16];
@@ -316,6 +318,13 @@ static NTSTATUS submit(void *p)
             FLUSH_RESIDENCY(); \
             if (cb_encoded && !gpu_dead()) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
+                id<MTLResidencySet> _detile_overflow = detile_overflow; \
+                if (_detile_overflow) { \
+                    [_detile_overflow commit]; \
+                    [_detile_overflow requestResidency]; \
+                    detile_overflow_requested = 1; \
+                    [_pre_cb useResidencySet:_detile_overflow]; \
+                } \
                 u64 _pre_ser = last_serial + 1; \
                 id<MTLSharedEvent> _pre_ev = use_compute ? compute_order_event : queue_order_event; \
                 u64 _pre_qseq = _pre_ev ? (use_compute ? ++compute_order_seq : ++queue_order_seq) : 0; \
@@ -323,6 +332,7 @@ static NTSTATUS submit(void *p)
                 double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
                 last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
+                    if (_detile_overflow) [_detile_overflow endResidency]; \
                     if (done.status == MTLCommandBufferStatusError) { \
                         if (error_word) atomic_fetch_add(error_word, 1); \
                         report_error(done, _pre_ser); \
@@ -338,6 +348,8 @@ static NTSTATUS submit(void *p)
                 }]; \
                 attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
+                detile_overflow = nil; \
+                detile_overflow_requested = 0; \
                 sub_cb_committed = 1; \
                 st_extra_cbs++; \
             } \
@@ -1789,6 +1801,7 @@ static NTSTATUS submit(void *p)
                         MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked,
                         detile_done_serial, last_serial + 1, &dslot);
                     if (!dscratch) { ok = 0; break; }
+                    if (dslot < 0 && !detile_overflow_resident(&detile_overflow, dscratch)) { ok = 0; break; }
                     if (dslot >= 0 && detile_used_n < 16) detile_used_slots[detile_used_n++] = dslot;
                     if (!detile_keep) detile_keep = [NSMutableArray new];
                     [detile_keep addObject:dscratch];
@@ -1801,6 +1814,7 @@ static NTSTATUS submit(void *p)
                             MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked,
                             detile_done_serial, last_serial + 1, &jslot);
                         if (djobs) {
+                            if (jslot < 0 && !detile_overflow_resident(&detile_overflow, djobs)) { ok = 0; break; }
                             if (jslot >= 0 && detile_jobs_used_n < 16) detile_jobs_used_slots[detile_jobs_used_n++] = jslot;
                             [detile_keep addObject:djobs];
                         }
@@ -2885,6 +2899,12 @@ static NTSTATUS submit(void *p)
         }
         DBG_MARK(8, at, 0, 0);
         commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns);
+        if (detile_overflow) {
+            [detile_overflow commit];
+            [detile_overflow requestResidency];
+            detile_overflow_requested = 1;
+            [commands useResidencySet:detile_overflow];
+        }
         if (st_on) {
             gstats.cbs += 1 + st_extra_cbs;
             gstats.words += a->words;
@@ -2946,6 +2966,7 @@ static NTSTATUS submit(void *p)
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
         if (gpu_dead()) {
+            if (detile_overflow_requested) [detile_overflow endResidency];
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             mark_serial_done(serial);
             if (locked) { locked = 0; pthread_mutex_unlock(&submit_lock); }
@@ -2972,6 +2993,7 @@ static NTSTATUS submit(void *p)
             (void)rect_scratch;
             (void)depth_scratch;
             (void)detile_keep;
+            if (detile_overflow) [detile_overflow endResidency];
             (void)cb_retain;
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             if (done.status == MTLCommandBufferStatusError) {
@@ -3089,6 +3111,8 @@ static NTSTATUS submit(void *p)
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        detile_overflow = nil;
+        detile_overflow_requested = 0;
         if (sub_enter_ns) {
             u64 sub_done_ns = now_ns();
             u64 sub_tot = sub_done_ns - sub_enter_ns;
@@ -3105,6 +3129,7 @@ static NTSTATUS submit(void *p)
         a->serial = serial;
         a->ok = 1;
         } @catch (NSException *ex) {
+            if (detile_overflow_requested) [detile_overflow endResidency];
             NSArray<NSString *> *syms = ex.callStackSymbols;
             fprintf(stderr, "macbox_metal: submit NSException async=%d step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",
                     use_compute, dbg_step, dbg_at, a->words, dbg_kind, dbg_len,
