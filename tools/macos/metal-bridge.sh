@@ -82,6 +82,8 @@ static id<MTLSharedEvent> event;
 static id<MTLSharedEvent> compute_event;
 static id<MTLSharedEvent> queue_order_event;
 static u64 queue_order_seq;
+static id<MTLSharedEvent> compute_order_event;
+static u64 compute_order_seq;
 static int async_compute_on = 0;
 static u64 last_direct_serial;
 static u64 last_compute_serial;
@@ -1419,6 +1421,7 @@ static NTSTATUS init(void *p)
             if (async_compute_on) {
                 compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
                 compute_event = [device newSharedEvent];
+                compute_order_event = [device newSharedEvent];
             }
             fence = [device newFence];
             rfence = [device newFence];
