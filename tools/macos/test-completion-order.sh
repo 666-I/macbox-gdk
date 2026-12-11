@@ -103,9 +103,10 @@ int main(void) {
     expect(8000, "concurrent completions");
     reset(); mark_serial_done(50); fail_alloc = 1;
     mark_serial_done(1026); expect(0, "allocation failure");
-    fail_alloc = 0; mark_serial_done(1026);
+    fail_alloc = 0;
     for (u64 i = 1; i < 1026; i++) mark_serial_done(i);
-    expect(1026, "allocation retry");
+    expect(1025, "allocation failure remains a gap");
+    stopped = 1; mark_serial_done(1027); expect(1027, "teardown after allocation failure");
     reset();
     mark_serial_done(DONE_WINDOW_MAX_SERIALS);
     expect(0, "at window limit");

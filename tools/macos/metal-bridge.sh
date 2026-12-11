@@ -580,7 +580,7 @@ static void mark_serial_done(u64 serial)
     os_unfair_lock_lock(&done_lock);
     if (serial > done_contiguous) {
         u64 diff = serial - done_contiguous - 1;
-        if (diff >= 1024 && gpu_dead()) {
+        if (gpu_dead() && (diff >= 1024 || done_window_failed)) {
             // Teardown deliberately unblocks all outstanding work.
             done_contiguous = serial;
             memset(done_bits, 0, done_words * sizeof(*done_bits));
