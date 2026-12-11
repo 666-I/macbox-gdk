@@ -1017,9 +1017,6 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
         let mut runs: Vec<(Slice, usize)> = Vec::new();
         for page in pages {
             let slice = physical.pages.get(page)?.clone();
-            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
-                wait_serial = wait_serial.max(s);
-            }
             match runs.last_mut() {
                 Some((first, n))
                     if Arc::ptr_eq(&first.section, &slice.section)
@@ -1028,6 +1025,15 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
                     *n += 1;
                 }
                 _ => runs.push((slice, 1)),
+            }
+        }
+        // An unknown page returns None above. Do not consume any waits until
+        // every page has been validated, or that error would lose a wait.
+        for (slice, n) in &runs {
+            for k in 0..*n {
+                if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
+                    wait_serial = wait_serial.max(s);
+                }
             }
         }
         runs
@@ -2871,6 +2877,21 @@ mod tests {
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = physical().pages.get(&page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
+    }
+
+    #[test]
+    fn unknown_page_does_not_discard_earlier_wait() {
+        let pages = allocate(1);
+        let key = {
+            let mut physical = physical();
+            let key = physical.pages.get(&pages[0]).unwrap().key(0);
+            physical.unmapped_until.insert(key, 123);
+            key
+        };
+        assert!(runs(&[pages[0], 0x10], 0, 2 * PAGE).is_none());
+        let remaining = physical().unmapped_until.remove(&key);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        assert_eq!(remaining, Some(123));
     }
 
     #[test]
