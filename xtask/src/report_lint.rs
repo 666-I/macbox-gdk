@@ -31,6 +31,18 @@ const SHARING_HOSTS: &[&str] = &[
     "krakenfiles.com",
 ];
 
+/// Hosts commonly used to embed screenshots, galleries and video clips.
+const MEDIA_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "imgur.com",
+    "vimeo.com",
+    "giphy.com",
+    "streamable.com",
+    "twitch.tv",
+    "dailymotion.com",
+];
+
 /// Attachment types that carry game data rather than a report: saves,
 /// executables, packages, archives, shader binaries and captures. Logs (`.txt`,
 /// `.log`) and plain text stay allowed.
@@ -110,6 +122,14 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
     {
         problems.push("links to an image, video or audio file".to_owned());
     }
+    if urls.iter().any(|u| {
+        let host = host(u);
+        MEDIA_HOSTS
+            .iter()
+            .any(|media_host| host == *media_host || host.ends_with(&format!(".{media_host}")))
+    }) {
+        problems.push("links to a hosted image or video".to_owned());
+    }
     let attached = urls.iter().find_map(|u| {
         let (_, ext) = u
             .contains(FILES)
@@ -186,6 +206,7 @@ fn has_markdown_image(text: &str) -> bool {
         let Some(after) = after.strip_prefix(']') else {
             return false;
         };
+        let after = after.trim_start();
         if after.starts_with('(') {
             return true;
         }
@@ -283,11 +304,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_hosted_media_pages_without_file_extensions() {
+        for url in [
+            format!("https://{}/watch?v=abc", "youtube.com"),
+            format!("https://{}/abc123", "youtu.be"),
+            format!("https://{}/a/gallery", "imgur.com"),
+            format!("https://{}/watch/abc", "clips.twitch.tv"),
+        ] {
+            assert!(!clean(&url), "{url}");
+        }
+        assert!(clean("https://example.org/a-discussion-about-youtube.com"));
+    }
+
+    #[test]
     fn rejects_reference_style_images() {
         let def = format!("[shot]: https://{ASSETS}abc");
         assert!(!clean(&format!("crash: ![frame][shot]\n\n{def}")));
         assert!(!clean(&format!("crash: ![shot][]\n\n{def}")));
         assert!(!clean(&format!("crash: ![Shot]\n\n{def}")));
+        assert!(!clean(&format!("crash: ![frame] [shot]\n\n{def}")));
+        assert!(!clean(&format!("crash: ![frame]\n [shot]\n\n{def}")));
         // Without a definition the brackets render as text, and indexing
         // after `vec![…]` is code.
         assert!(clean("crash: ![frame][shot]"));

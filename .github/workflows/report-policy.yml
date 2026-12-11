@@ -1,7 +1,7 @@
 name: Report policy
 
 # Checks the text of new and edited issues, pull requests and comments with
-# `cargo xtask report-lint`, then labels the thread and explains what to remove.
+# `cargo xtask report-lint`, then labels the thread when the event token allows.
 # It only reads the text: it never checks out or runs a pull request's code.
 
 on:
@@ -75,7 +75,12 @@ jobs:
           # review events on fork pull requests a read-only token.
           sed -n 's/^POLICY: /::warning title=Report policy::/p' "$RUNNER_TEMP/findings.txt"
       - name: Label and explain
-        if: steps.check.outputs.found == 'true'
+        # Review-event tokens for fork PRs are read-only; their findings remain
+        # visible as Actions warnings from the Check step.
+        if: >-
+          steps.check.outputs.found == 'true' &&
+          github.event_name != 'pull_request_review' &&
+          github.event_name != 'pull_request_review_comment'
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
