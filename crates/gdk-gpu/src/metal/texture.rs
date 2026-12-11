@@ -2827,6 +2827,12 @@ impl MetalTexture {
     fn pinned(&self) -> bool {
         self.target || self.gpu_written.load(Ordering::Relaxed)
     }
+
+    /// Whether the GPU wrote it (a target, or written through a view or a
+    /// copy): its Metal copy, not title memory, holds its contents.
+    pub(crate) fn gpu_written(&self) -> bool {
+        self.pinned()
+    }
 }
 
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
