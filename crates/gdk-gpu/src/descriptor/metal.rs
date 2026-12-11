@@ -771,10 +771,14 @@ impl MetalHeap {
             _ => false,
         };
         if !same_shadow {
-            if let Some(s) = new_shadow {
+            if let Some(s) = new_shadow
+                && shadow_gpu_sync_enabled()
+            {
                 live_shadow_add(s);
             }
-            if let Some(s) = old_shadow {
+            if let Some(s) = old_shadow
+                && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0
+            {
                 live_shadow_sub(&s);
             }
         }
@@ -826,6 +830,7 @@ impl MetalHeap {
         };
         if let Some(tv) = &old
             && tv.shadow.is_some()
+            && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0
         {
             live_shadow_sub(tv);
         }
@@ -836,10 +841,15 @@ impl MetalHeap {
     fn set_uav_buf_slot(&self, index: u32, range: Option<(u64, u64)>) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
+        let had_bit = (self.uav_buf_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
+        if !shadow_gpu_sync_enabled() && !had_bit {
+            return;
+        }
+        let range = if shadow_gpu_sync_enabled() { range } else { None };
         let old = if let Some(r) = range {
             self.uav_buf_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
             self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, r)
-        } else if (self.uav_buf_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+        } else if had_bit {
             self.uav_buf_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
             self.uav_buf_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index)
         } else {
@@ -3217,15 +3227,49 @@ static LIVE_SHADOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 static LIVE_BUF_UAV_RANGES: RwLock<Option<HashMap<(u64, u64), u32>>> = RwLock::new(None);
 static LIVE_BUF_UAV_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// GPU refresh for shadowed typed-buffer SRVs (`MACBOX_METAL_SHADOW_GPU_SYNC`,
-/// default ON; `=0` keeps initial CPU-only fill).
+fn parse_shadow_gpu_sync_env(v: Option<&str>) -> bool {
+    v.is_some_and(|s| matches!(s.trim(), "1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES"))
+}
+
+#[cfg(test)]
+static TEST_SHADOW_GPU_SYNC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) struct TestShadowGpuSyncGuard {
+    prev: u8,
+}
+
+#[cfg(test)]
+impl Drop for TestShadowGpuSyncGuard {
+    fn drop(&mut self) {
+        TEST_SHADOW_GPU_SYNC.store(self.prev, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn enable_shadow_gpu_sync_for_test() -> TestShadowGpuSyncGuard {
+    let prev = TEST_SHADOW_GPU_SYNC.swap(2, Ordering::AcqRel);
+    TestShadowGpuSyncGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn disable_shadow_gpu_sync_for_test() -> TestShadowGpuSyncGuard {
+    let prev = TEST_SHADOW_GPU_SYNC.swap(1, Ordering::AcqRel);
+    TestShadowGpuSyncGuard { prev }
+}
+
+/// GPU refresh for shadowed typed-buffer SRVs (`MACBOX_METAL_SHADOW_GPU_SYNC=1`,
+/// opt-in; default OFF keeps initial CPU-only fill with zero runtime overhead).
+#[inline]
 pub(crate) fn shadow_gpu_sync_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_SHADOW_GPU_SYNC.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MACBOX_METAL_SHADOW_GPU_SYNC")
-            .map(|v| !matches!(v.trim(), "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"))
-            .unwrap_or(true)
-    })
+    *ON.get_or_init(|| parse_shadow_gpu_sync_env(std::env::var("MACBOX_METAL_SHADOW_GPU_SYNC").ok().as_deref()))
 }
 
 fn live_shadow_add(tv: Arc<TypedView>) {
@@ -5050,6 +5094,7 @@ mod tests {
     /// A cached shadow may miss GPU writes while it has no live heap slots.
     #[test]
     fn reactivated_cached_shadow_refreshes_writes_made_while_unbound() {
+        let _sync_guard = enable_shadow_gpu_sync_for_test();
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let errors_before = m.errors();
         // SAFETY: a fresh allocation of ours.
@@ -5115,6 +5160,7 @@ mod tests {
 
     #[test]
     fn shadow_uav_range_gating_dirties_only_overlapping_shadows() {
+        let _sync_guard = enable_shadow_gpu_sync_for_test();
         let s1 = Arc::new(TypedView {
             view_handle: 0,
             buf_handle: 0,
@@ -5178,5 +5224,19 @@ mod tests {
         live_buf_uav_sub(0x6000_1400, 0x800);
         live_shadow_sub(&s1);
         live_shadow_sub(&s2);
+    }
+
+    #[test]
+    fn shadow_gpu_sync_defaults_off_and_honors_env_override() {
+        assert!(!parse_shadow_gpu_sync_env(None));
+        for v in ["", "0", "false", "off", "no", "FALSE", "OFF", "NO"] {
+            assert!(!parse_shadow_gpu_sync_env(Some(v)), "expected false for {v:?}");
+        }
+        for v in ["1", " 1 ", "true", "TRUE", "on", "ON", "yes", "YES"] {
+            assert!(parse_shadow_gpu_sync_env(Some(v)), "expected true for {v:?}");
+        }
+        let _off = disable_shadow_gpu_sync_for_test();
+        assert!(!shadow_gpu_sync_enabled());
+        assert!(!has_live_shadow_typed());
     }
 }

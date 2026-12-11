@@ -399,10 +399,15 @@ pub(crate) struct Recording {
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
     wave_plan: bool,
     wave: ComputeWave,
-    /// Intra-segment shadow writes since the last local `K_SHADOW_SYNC` refresh.
-    local_shadow_dirty_all: bool,
-    local_shadow_dirty_uav: bool,
-    local_shadow_dirty_ranges: Vec<(u64, u64)>,
+    /// Intra-segment buffer writes not yet made visible by a D3D12 barrier.
+    local_shadow_written_all: bool,
+    local_shadow_written_uav: bool,
+    local_shadow_written_ranges: Vec<(u64, u64)>,
+    /// Intra-segment shadow invalidations promoted by an actual D3D12
+    /// `ResourceBarrier`/`BarrierGroups` and awaiting the next reader or pass.
+    local_shadow_ready_all: bool,
+    local_shadow_ready_uav: bool,
+    local_shadow_ready_ranges: Vec<(u64, u64)>,
 }
 
 fn wave_plan_enabled() -> bool {
@@ -1244,22 +1249,27 @@ impl Recording {
     }
 
     #[inline]
-    fn has_local_shadow_dirty(&self) -> bool {
-        self.local_shadow_dirty_all || self.local_shadow_dirty_uav || !self.local_shadow_dirty_ranges.is_empty()
+    fn has_local_shadow_written(&self) -> bool {
+        self.local_shadow_written_all || self.local_shadow_written_uav || !self.local_shadow_written_ranges.is_empty()
+    }
+
+    #[inline]
+    fn has_local_shadow_ready(&self) -> bool {
+        self.local_shadow_ready_all || self.local_shadow_ready_uav || !self.local_shadow_ready_ranges.is_empty()
     }
 
     fn note_shadow_buf_range(&mut self, va: u64, len: u64) {
-        if len == 0 {
+        if len == 0 || !crate::descriptor::metal::shadow_gpu_sync_enabled() {
             return;
         }
         let end = va.saturating_add(len);
         self.current.shadows_synced_clean.clear();
-        if !self.local_shadow_dirty_all {
-            if self.local_shadow_dirty_ranges.len() >= 64 {
-                self.local_shadow_dirty_ranges.clear();
-                self.local_shadow_dirty_all = true;
+        if !self.local_shadow_written_all {
+            if self.local_shadow_written_ranges.len() >= 64 {
+                self.local_shadow_written_ranges.clear();
+                self.local_shadow_written_all = true;
             } else {
-                self.local_shadow_dirty_ranges.push((va, end));
+                self.local_shadow_written_ranges.push((va, end));
             }
         }
         if !self.current.shadow_dirty_all {
@@ -1273,17 +1283,76 @@ impl Recording {
     }
 
     fn note_shadow_uav_write(&mut self) {
+        if !crate::descriptor::metal::shadow_gpu_sync_enabled() {
+            return;
+        }
         self.current.shadows_synced_clean.clear();
-        self.local_shadow_dirty_uav = true;
+        self.local_shadow_written_uav = true;
         self.current.shadow_dirty_uav = true;
     }
 
     fn note_shadow_raw_memory_write(&mut self) {
+        if !crate::descriptor::metal::shadow_gpu_sync_enabled() {
+            return;
+        }
         self.current.shadows_synced_clean.clear();
-        self.local_shadow_dirty_all = true;
-        self.local_shadow_dirty_ranges.clear();
+        self.local_shadow_written_all = true;
+        self.local_shadow_written_ranges.clear();
         self.current.shadow_dirty_all = true;
         self.current.shadow_dirty_ranges.clear();
+    }
+
+    /// Promotes pending intra-segment buffer writes into `local_shadow_ready_*`
+    /// only when the title actually issues a D3D12 `ResourceBarrier` or
+    /// `BarrierGroups`, avoiding mid-wave and mid-render-pass splits between
+    /// unbarriered draws or dispatches.
+    fn note_shadow_barrier(&mut self, global: bool, touched: &[This]) {
+        if !self.has_local_shadow_written() || !crate::descriptor::metal::has_live_shadow_typed() {
+            return;
+        }
+        if global {
+            if std::mem::take(&mut self.local_shadow_written_all) {
+                self.local_shadow_ready_all = true;
+                self.local_shadow_ready_ranges.clear();
+            }
+            if std::mem::take(&mut self.local_shadow_written_uav) {
+                self.local_shadow_ready_uav = true;
+            }
+            let ranges = std::mem::take(&mut self.local_shadow_written_ranges);
+            if !self.local_shadow_ready_all {
+                for r in ranges {
+                    if self.local_shadow_ready_ranges.len() >= 64 {
+                        self.local_shadow_ready_ranges.clear();
+                        self.local_shadow_ready_all = true;
+                        break;
+                    }
+                    self.local_shadow_ready_ranges.push(r);
+                }
+            }
+            return;
+        }
+        for &res in touched {
+            let Some((ptr, bytes)) = crate::resource::buffer_bytes(res) else { continue };
+            if bytes == 0 {
+                continue;
+            }
+            let va = ptr as u64;
+            let end = va.saturating_add(bytes);
+            let matches_written = self.local_shadow_written_all
+                || self.local_shadow_written_uav
+                || self.local_shadow_written_ranges.iter().any(|&(a, b)| a < end && va < b);
+            if !matches_written {
+                continue;
+            }
+            if !self.local_shadow_ready_all {
+                if self.local_shadow_ready_ranges.len() >= 64 {
+                    self.local_shadow_ready_ranges.clear();
+                    self.local_shadow_ready_all = true;
+                } else {
+                    self.local_shadow_ready_ranges.push((va, end));
+                }
+            }
+        }
     }
 
     fn emit_shadow_syncs(&mut self, views: Vec<Arc<crate::descriptor::metal::TypedView>>, before_render_pass: bool) {
@@ -1298,12 +1367,10 @@ impl Recording {
                 continue;
             }
             if !emitted {
+                // Flushing the wave emits any deferred D3D12 compute barrier;
+                // `K_SHADOW_SYNC` in the bridge emits `MTLBarrierScopeBuffers`
+                // on demand whenever `compute_dirty & 1` is still set.
                 self.flush_compute_wave();
-                self.current.stream.barrier_scoped(
-                    crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT
-                        | crate::metal::Stream::BARRIER_NO_RENDER_BIT
-                        | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT,
-                );
                 emitted = true;
             }
             self.current.stream.shadow_sync(
@@ -1332,18 +1399,17 @@ impl Recording {
         }
     }
 
-    /// Refreshes any live shadowed typed-buffer SRVs affected by writes recorded
-    /// earlier in THIS segment before a typed-buffer-reading render pass or
-    /// compute dispatch. Cross-segment refreshes are handled once per segment in
-    /// submission order by `metal::queue::pump`.
+    /// Refreshes any live shadowed typed-buffer SRVs promoted by an earlier
+    /// D3D12 barrier in THIS segment before opening a render pass or running a
+    /// typed-buffer-reading compute dispatch. Cross-segment refreshes are
+    /// handled once per segment in submission order by `metal::queue::pump`.
     fn sync_local_dirty_shadows(&mut self, before_render_pass: bool) {
-        self.current.reads_typed_buffer = true;
-        if !self.has_local_shadow_dirty() || !crate::descriptor::metal::has_live_shadow_typed() {
+        if !self.has_local_shadow_ready() || !crate::descriptor::metal::has_live_shadow_typed() {
             return;
         }
-        let all = std::mem::take(&mut self.local_shadow_dirty_all);
-        let uav = std::mem::take(&mut self.local_shadow_dirty_uav);
-        let ranges = std::mem::take(&mut self.local_shadow_dirty_ranges);
+        let all = std::mem::take(&mut self.local_shadow_ready_all);
+        let uav = std::mem::take(&mut self.local_shadow_ready_uav);
+        let ranges = std::mem::take(&mut self.local_shadow_ready_ranges);
         let views = crate::descriptor::metal::collect_matching_live_shadows(all, uav, &ranges);
         self.emit_shadow_syncs(views, before_render_pass);
     }
@@ -1359,9 +1425,12 @@ impl Recording {
         if !crate::descriptor::metal::has_live_shadow_typed() {
             return;
         }
-        let all = std::mem::take(&mut self.local_shadow_dirty_all);
-        let uav = std::mem::take(&mut self.local_shadow_dirty_uav);
-        let ranges = std::mem::take(&mut self.local_shadow_dirty_ranges);
+        let all = std::mem::take(&mut self.local_shadow_ready_all)
+            | std::mem::take(&mut self.local_shadow_written_all);
+        let uav = std::mem::take(&mut self.local_shadow_ready_uav)
+            | std::mem::take(&mut self.local_shadow_written_uav);
+        let mut ranges = std::mem::take(&mut self.local_shadow_ready_ranges);
+        ranges.extend(std::mem::take(&mut self.local_shadow_written_ranges));
         let mut views = crate::descriptor::metal::collect_matching_live_shadows(all, uav, &ranges);
         for tv in crate::descriptor::metal::peek_dirty_shadow_typed() {
             if let Some(sh) = tv.shadow.as_ref()
@@ -1719,9 +1788,12 @@ impl Recording {
         }
         self.cache_unmap_epoch = 0;
         self.cache_grow_epoch = 0;
-        self.local_shadow_dirty_all = false;
-        self.local_shadow_dirty_uav = false;
-        self.local_shadow_dirty_ranges.clear();
+        self.local_shadow_written_all = false;
+        self.local_shadow_written_uav = false;
+        self.local_shadow_written_ranges.clear();
+        self.local_shadow_ready_all = false;
+        self.local_shadow_ready_uav = false;
+        self.local_shadow_ready_ranges.clear();
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -2188,7 +2260,7 @@ impl Recording {
     }
 
     /// Opens the render pass the targets need, unless it is open.
-    fn pass(&mut self, reads_typed_buffer: bool) -> bool {
+    fn pass(&mut self) -> bool {
         let mut no_target_size = (0, 0);
         if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
             no_target_size = self
@@ -2371,9 +2443,7 @@ impl Recording {
             colors.clear();
             layers = 1;
         }
-        if reads_typed_buffer {
-            self.sync_local_dirty_shadows(true);
-        }
+        self.sync_local_dirty_shadows(true);
         self.flush_compute_wave();
         self.current.stream.pass(
             &colors,
@@ -2437,16 +2507,9 @@ impl Recording {
         }
         self.apply_pending_twin_uses();
         if p.reads_typed_buffer {
-            if self.pass.is_some()
-                && self.has_local_shadow_dirty()
-                && crate::descriptor::metal::has_live_shadow_typed()
-            {
-                self.end_pass();
-            } else {
-                self.current.reads_typed_buffer = true;
-            }
+            self.current.reads_typed_buffer = true;
         }
-        if !self.pass(p.reads_typed_buffer) {
+        if !self.pass() {
             self.stage_args = stages;
             return None;
         }
@@ -3542,6 +3605,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.apply_pending_twin_uses();
         if p.reads_typed_buffer {
+            r.current.reads_typed_buffer = true;
             r.sync_local_dirty_shadows(false);
         }
         let hflags = r.prepare_compute_dispatch(p, &[]);
@@ -3855,6 +3919,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 r.flush_compute_wave();
                 r.emit_barrier_with_res(flags, &res_handles);
             }
+            r.note_shadow_barrier(global_barrier, &touched);
         }
         if !syncs.is_empty() {
             r.flush_compute_wave();
@@ -4218,6 +4283,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 r.flush_compute_wave();
                 r.emit_barrier_with_res(flags, &res_handles);
             }
+            r.note_shadow_barrier(global_barrier, &touched);
         }
         if !syncs.is_empty() {
             r.flush_compute_wave();
@@ -4547,6 +4613,7 @@ impl Recording {
             }
             self.apply_pending_twin_uses();
             if p.reads_typed_buffer {
+                self.current.reads_typed_buffer = true;
                 self.sync_local_dirty_shadows(false);
             }
             let mut ind_bufs = [(0u64, 0u64); 2];
@@ -5641,6 +5708,7 @@ mod tests {
     /// A discarded list never executes its refresh; another list still needs it.
     #[test]
     fn discarded_recording_must_not_consume_shadow_refresh() {
+        let _sync_guard = crate::descriptor::metal::enable_shadow_gpu_sync_for_test();
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
@@ -5684,6 +5752,7 @@ mod tests {
     /// segments, and skips re-dirtying shadows already refreshed locally.
     #[test]
     fn queue_prelude_syncs_typed_readers_once_and_skips_non_readers() {
+        let _sync_guard = crate::descriptor::metal::enable_shadow_gpu_sync_for_test();
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
@@ -5758,6 +5827,7 @@ mod tests {
 
         let mut writer_and_local_reader = Recording::default();
         writer_and_local_reader.note_shadow_buf_range(src, 64);
+        writer_and_local_reader.note_shadow_barrier(true, &[]);
         writer_and_local_reader.sync_local_dirty_shadows(false);
         writer_and_local_reader.close();
         crate::metal::queue::hold(0x9001, Arc::clone(&writer_and_local_reader.done[0]));
@@ -5781,6 +5851,7 @@ mod tests {
     /// A texture download into a buffer invalidates overlapping shadow views.
     #[test]
     fn texture_download_refreshes_overlapping_shadow() {
+        let _sync_guard = crate::descriptor::metal::enable_shadow_gpu_sync_for_test();
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let errors_before = m.errors();
@@ -5822,6 +5893,7 @@ mod tests {
     /// A staged texture download invalidates its shadow when the CPU copy completes.
     #[test]
     fn staged_texture_download_refreshes_overlapping_shadow() {
+        let _sync_guard = crate::descriptor::metal::enable_shadow_gpu_sync_for_test();
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let errors_before = m.errors();
@@ -5867,6 +5939,66 @@ mod tests {
         crate::object::release_ref(tex);
         assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
         assert_eq!(got, vec![0x5a; 64], "completed staged bytes must reach the shadow");
+    }
+
+    /// Intra-segment shadow sync must only fire after an actual D3D12 barrier
+    /// touching an overlapping buffer (or global barrier), never splitting
+    /// unbarriered compute waves or unrelated buffer/texture barriers.
+    #[test]
+    fn barrier_driven_shadow_sync_avoids_unbarriered_splits_and_refreshes_named_buffers() {
+        let _sync_guard = crate::descriptor::metal::enable_shadow_gpu_sync_for_test();
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        let buf_a = test_buffer(1 << 16);
+        let buf_b = test_buffer(1 << 16);
+        let (va_a, len_a) = buffer_bytes(buf_a).expect("buf_a memory");
+        let (va_b, len_b) = buffer_bytes(buf_b).expect("buf_b memory");
+        unsafe { std::slice::from_raw_parts_mut(va_a as *mut u8, 64) }.fill(0x7c);
+        crate::metal::memory::wrap(va_a as usize, len_a as usize);
+        crate::metal::memory::wrap(va_b as usize, len_b as usize);
+        let dst = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!dst.is_null());
+        let dst_wrap = m.wrap(dst.cast(), 1 << 16).expect("shadow wrap");
+        let tv = crate::descriptor::metal::test_live_shadow(va_a as u64, dst_wrap.handle);
+        let _ = crate::descriptor::metal::take_dirty_shadow_typed();
+
+        let mut r = Recording::default();
+        r.wave.active = true;
+        // 1. Unbarriered UAV/range write + typed reader must NOT flush the wave or emit K_SHADOW_SYNC.
+        r.note_shadow_buf_range(va_a as u64, 64);
+        r.sync_local_dirty_shadows(false);
+        assert!(r.wave.active, "unbarriered write must not flush active ComputeWave");
+        assert!(r.current.stream.words().is_empty(), "unbarriered write must emit zero shadow sync commands");
+
+        // 2. A named barrier on unrelated buffer `buf_b` must NOT promote `buf_a`'s shadow.
+        r.note_shadow_barrier(false, &[buf_b]);
+        r.sync_local_dirty_shadows(false);
+        assert!(r.wave.active, "unrelated buffer barrier must not flush ComputeWave");
+        assert!(r.current.stream.words().is_empty(), "unrelated buffer barrier must emit zero shadow sync commands");
+
+        // 3. A named barrier on `buf_a` promotes and refreshes the overlapping shadow on the GPU.
+        r.note_shadow_barrier(false, &[buf_a]);
+        r.sync_local_dirty_shadows(false);
+        assert_eq!(r.current.keep_shadows.len(), 1, "named barrier on buf_a must sync overlapping shadow");
+        r.close();
+        for seg in &r.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit refresh");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst.cast::<u8>(), 64) }.to_vec();
+        let errors_after = m.errors();
+        drop(r);
+        crate::descriptor::metal::test_remove_live_shadow(&tv);
+        drop(tv);
+        crate::metal::memory::unwrap(va_a as usize, 0);
+        crate::metal::memory::unwrap(va_b as usize, 0);
+        m.release(dst_wrap.handle);
+        unsafe { VirtualFree(dst, 0, MEM_RELEASE) };
+        crate::object::release_ref(buf_a);
+        crate::object::release_ref(buf_b);
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x7c; 64], "named barrier refresh must copy buf_a bytes into shadow");
     }
 
     #[test]

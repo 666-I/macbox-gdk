@@ -4416,6 +4416,7 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
     }
     let _ = std::fs::remove_dir_all(&root);
     outcome.unwrap_or_else(|e| panic!("{e}"));
+}
 
 #[test]
 fn gpu_detile_handles_more_than_sixteen_batches_in_one_submit() {
