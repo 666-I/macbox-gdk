@@ -2399,6 +2399,9 @@ impl Recording {
             s.args(*stage, heaps, args);
             s.fix_bytes(fixes);
         }
+        if p.writes_tex_uavs {
+            self.discarded.clear();
+        }
         self.stage_args = stages;
         Some(p)
     }
@@ -3036,7 +3039,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let hflags = r.prepare_compute_dispatch(p, &[]);
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
-        if (p.compute_access.uav_write_mask & 2) != 0 {
+        if p.writes_tex_uavs {
             r.discarded.clear();
         }
         r.arg_buf = args;
@@ -4011,7 +4014,7 @@ impl Recording {
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
-            if (p.compute_access.uav_write_mask & 2) != 0 {
+            if p.writes_tex_uavs {
                 self.discarded.clear();
             }
             self.arg_buf = arguments;
