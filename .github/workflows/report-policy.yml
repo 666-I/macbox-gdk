@@ -60,10 +60,17 @@ jobs:
       - name: Check
         id: check
         run: |
-          if ! cargo run --locked -q -p xtask -- report-lint "$RUNNER_TEMP/report.md" > "$RUNNER_TEMP/findings.txt"; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          fi
+          status=0
+          cargo run --locked -q -p xtask -- report-lint "$RUNNER_TEMP/report.md" > "$RUNNER_TEMP/findings.txt" || status=$?
           cat "$RUNNER_TEMP/findings.txt"
+          # A non-zero exit with no finding means the checker did not run (a
+          # build error, an unreadable terms file): fail the job, label nothing.
+          if grep -q '^POLICY: ' "$RUNNER_TEMP/findings.txt"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -ne 0 ]; then
+            echo "::error title=Report policy::the checker did not run (exit $status)"
+            exit "$status"
+          fi
           # Shown on the run even where the token cannot label: GitHub gives
           # review events on fork pull requests a read-only token.
           sed -n 's/^POLICY: /::warning title=Report policy::/p' "$RUNNER_TEMP/findings.txt"

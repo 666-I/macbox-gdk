@@ -101,13 +101,14 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
         })
         .collect();
     let media = [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg",
+        ".flac", ".m4a", ".aac", ".opus",
     ];
     if urls
         .iter()
         .any(|u| media.iter().any(|e| url_path(u).ends_with(e)))
     {
-        problems.push("links to an image or video".to_owned());
+        problems.push("links to an image, video or audio file".to_owned());
     }
     let attached = urls.iter().find_map(|u| {
         let (_, ext) = u
@@ -124,18 +125,7 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
     if lower.contains("magnet:?") || urls.iter().any(|u| url_path(u).ends_with(".torrent")) {
         problems.push("links to a torrent".to_owned());
     }
-    let host = |u: &str| {
-        let rest = u.split_once("://").map_or(u, |(_, r)| r);
-        rest.split('/')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches("www.")
-            .to_owned()
-    };
-    if urls
-        .iter()
-        .any(|u| SHARING_HOSTS.contains(&host(u).as_str()))
-    {
+    if urls.iter().any(|u| SHARING_HOSTS.contains(&host(u))) {
         problems.push("links to a file-sharing host".to_owned());
     }
     // 64 hex digits standing alone: a SHA-256, the usual executable fingerprint.
@@ -158,6 +148,27 @@ pub fn check(text: &str, terms: &[String]) -> Vec<String> {
 fn url_path(url: &str) -> &str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     path.trim_end_matches(['.', ',', ';', ':', '!'])
+}
+
+/// The host a lowercased `http(s)` URL points at, as `SHARING_HOSTS` spells it.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    // The authority ends at a path, query or fragment. Within it the host sits
+    // after any `user:password@` and before any `:port`, so strip in that order.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_and_port = authority.rsplit('@').next().unwrap_or("");
+    host_and_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ',', ';', '!'])
+        .trim_start_matches("www.")
+}
+
+/// A reference label as CommonMark compares it: trimmed, with each run of
+/// whitespace collapsed to one space.
+fn collapse_whitespace(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A Markdown image: inline `![alt](url)`, or reference-style `![alt][ref]`,
@@ -186,8 +197,13 @@ fn has_markdown_image(text: &str) -> bool {
             },
             None => alt,
         };
-        let label = label.trim();
-        !label.is_empty() && text.contains(&format!("[{label}]:"))
+        let label = collapse_whitespace(label);
+        !label.is_empty()
+            && text.match_indices("]:").any(|(end, _)| {
+                text[..end]
+                    .rsplit_once('[')
+                    .is_some_and(|(_, defined)| collapse_whitespace(defined) == label)
+            })
     })
 }
 
@@ -300,6 +316,42 @@ mod tests {
         assert!(!clean("https://example.org/a.torrent"));
         // A host name inside a path is not the host.
         assert!(clean("https://github.com/someone/mega.nz-notes"));
+    }
+
+    #[test]
+    fn rejects_sharing_hosts_however_the_authority_is_written() {
+        assert!(!clean("https://mega.nz:443/file/abc"));
+        assert!(!clean("https://www.mediafire.com:443"));
+        assert!(!clean("It is on https://mega.nz."));
+        assert!(!clean("https://gofile.io?d=abc"));
+        assert!(!clean("https://mega.nz#file"));
+        assert!(!clean("https://user:pass@mega.nz/file/abc"));
+        // A sharing host used as a user name is not where the link goes.
+        assert!(clean("https://mega.nz@example.org/"));
+        // Another host with a port, naming a sharing host only in its path.
+        assert!(clean("https://example.org:443/mega.nz"));
+    }
+
+    #[test]
+    fn rejects_audio_links() {
+        // Built at run time so this file passes the repository's media check.
+        for ext in ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"] {
+            let link = format!("https://example.org/track.{ext}");
+            assert!(!clean(&link), "{link}");
+        }
+    }
+
+    #[test]
+    fn matches_reference_labels_with_collapsed_whitespace() {
+        let url = format!("https://{ASSETS}abc");
+        let image = |used: &str, defined: &str| {
+            let problems = check(&format!("![frame][{used}]\n\n[{defined}]: {url}"), &[]);
+            problems.iter().any(|p| p == "embeds an image or video")
+        };
+        assert!(image("my ref", "my   ref"));
+        assert!(image("my \t ref", "my ref"));
+        assert!(image("my ref", " my ref "));
+        assert!(!image("my ref", "myref"));
     }
 
     #[test]
