@@ -680,6 +680,12 @@ impl Stream {
     /// falling back to a color copy when frame interpolation is unavailable.
     #[cfg(test)]
     pub(crate) fn metalfx_interpolate(&mut self, desc: &MetalfxInterpolate) {
+        self.metalfx_interpolate_with_status(desc, 0);
+    }
+
+    /// Writes 1 for interpolation, 0 for a copy, or 2 for an invalid fallback.
+    #[cfg(test)]
+    pub(crate) fn metalfx_interpolate_with_status(&mut self, desc: &MetalfxInterpolate, status: Handle) {
         let flags = u64::from(desc.reset_history)
             | (u64::from(desc.depth_reversed) << 1)
             | (u64::from(desc.ui_composited) << 2);
@@ -698,7 +704,7 @@ impl Stream {
                 pair(desc.delta_time, desc.near_plane),
                 pair(desc.far_plane, desc.fov_deg),
                 u64::from(desc.aspect_ratio.to_bits()),
-                0,
+                status,
             ],
         );
     }
