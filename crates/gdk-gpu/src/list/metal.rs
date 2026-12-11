@@ -2788,6 +2788,9 @@ fn smallest(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 /// The console's rectangle lists: three corners each, the fourth added by
 /// the pipeline's geometry program.
 const RECTANGLE_LIST: u32 = 17;
+/// The most expanded-vertex scratch one indirect rectangle-list call with
+/// several records may take (one record is bounded by its vertex buffers).
+const RECT_INDIRECT_SCRATCH: u64 = 64 << 20;
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as `MTLPrimitiveType`. The console's triangle
 /// fans, line loops, quads and quad strips are drawn as triangle lists, as
@@ -4713,9 +4716,9 @@ impl Recording {
         }
         self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
-        // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
+        // expand 3-corner rects into 6-vertex triangles on the GPU before the pass, each
+        // record into its own run of the scratch buffer.
         if (kind == 0 || kind == 1)
-            && max == 1
             && self.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(self.pipeline as This)
                 .is_some_and(|p| !p.compute && p.geometry.is_none() && !p.rect_inputs.is_empty())
@@ -4772,15 +4775,20 @@ impl Recording {
                 }
                 expands.push((slot, place.handle, place.offset, v.stride, src_verts, max_rects, v.address, u64::from(v.size), elems));
             }
-            if !expands.is_empty() {
-                for (slot, handle, offset, stride_v, src_verts, max_rects, va, vsize, elems) in expands {
+            // Every slot's records share one pitch, so one vertex start per record
+            // addresses all of them; too much scratch for many records falls through.
+            let pitch = expands.iter().map(|e| e.5).min().unwrap_or(0);
+            let scratch: u64 = expands.iter().map(|e| u64::from(max) * u64::from(pitch) * 6 * u64::from(e.3)).sum();
+            if !expands.is_empty() && (max == 1 || scratch <= RECT_INDIRECT_SCRATCH) {
+                for (slot, handle, offset, stride_v, src_verts, _, va, vsize, elems) in expands {
                     self.current.stream.expand_rects_indirect(
                         slot,
                         handle,
                         offset,
                         stride_v,
                         src_verts,
-                        max_rects,
+                        pitch,
+                        max,
                         rect_index.map(|(h, o, w, ..)| (h, o, w)),
                         &elems,
                     );

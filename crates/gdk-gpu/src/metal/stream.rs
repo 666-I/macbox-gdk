@@ -970,7 +970,8 @@ impl Stream {
 
     /// Schedules GPU-side rectangle-list vertex expansion before the open pass
     /// for the immediately following indirect draw (indexed or non-indexed), and
-    /// binds the expanded vertex buffer at `slot` during the pass.
+    /// binds the expanded vertex buffer at `slot` during the pass. Each of its
+    /// `records` expands into its own run of `max_rects` rectangles.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn expand_rects_indirect(
         &mut self,
@@ -980,6 +981,7 @@ impl Stream {
         stride: u32,
         src_verts: u32,
         max_rects: u32,
+        records: u32,
         index: Option<(Handle, u64, bool)>,
         elems: &[u64],
     ) {
@@ -993,7 +995,7 @@ impl Stream {
         words[1] = src_buf;
         words[2] = src_off;
         words[3] = u64::from(stride) | (u64::from(src_verts) << 32);
-        words[4] = u64::from(max_rects);
+        words[4] = u64::from(max_rects) | (u64::from(records.max(1)) << 32);
         words[5] = n as u64;
         words[6] = idx_buf;
         words[7] = idx_off;
