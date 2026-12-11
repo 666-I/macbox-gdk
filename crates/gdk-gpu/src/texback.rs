@@ -899,7 +899,8 @@ pub(crate) fn land_all_metal(backs: &[Arc<MetalBack>]) {
 #[cfg(windows)]
 pub(crate) fn catch_up_metal(resource: This) -> bool {
     let Some(texture) = crate::metal::texture::texture(resource) else { return false };
-    if !texture.gpu_written() {
+    // What the CPU wrote after the GPU's last write is the newer.
+    if !texture.gpu_written() || texture.gpu_order() <= crate::resource::cpu_write_order(resource) {
         return false;
     }
     let Some(m) = crate::metal::metal() else { return false };
