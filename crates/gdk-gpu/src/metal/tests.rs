@@ -5646,6 +5646,10 @@ fn fg_down_filters_to_the_box_average() {
         assert_eq!(got, want, "world {world:?} for drawable {target:?}");
         // A single unfiltered tap would differ from the average by about 70 levels on noise.
         assert!(err <= 2.0, "world {world:?} for drawable {target:?}: {err} levels from the box average");
+    }
+}
+
+#[test]
 fn fg_flow_keeps_a_still_background_around_a_moving_square() {
     let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
     for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
