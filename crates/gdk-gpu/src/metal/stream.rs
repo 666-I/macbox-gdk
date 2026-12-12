@@ -278,6 +278,8 @@ pub(crate) struct Fixup {
 #[derive(Default)]
 pub(crate) struct Stream {
     words: Vec<u64>,
+    /// Command spans gated independently each time the closed stream is submitted.
+    dispatch_cadence: Vec<(std::ops::Range<usize>, crate::pipeline::cadence::Cadence)>,
     /// Root-argument bytes, 16-byte aligned per dispatch.
     bytes: Vec<u128>,
     /// (word index of an argument address, its offset in `bytes` in units of 16 bytes).
@@ -1178,6 +1180,25 @@ impl Stream {
         Some((words, bytes))
     }
 
+    /// Annotates the dispatch just recorded, without changing its command or fixups.
+    pub(crate) fn set_dispatch_cadence(&mut self, cadence: Option<crate::pipeline::cadence::Cadence>) {
+        if let Some(cadence) = cadence {
+            let start = self.last_op - 1;
+            debug_assert!(matches!(self.words[start] & 0xffff, 1 | 21));
+            self.dispatch_cadence.push((start..self.words.len(), cadence));
+        }
+    }
+
+    pub(crate) fn has_dispatch_cadence(&self) -> bool {
+        !self.dispatch_cadence.is_empty()
+    }
+
+    /// Appends sealed (or re-resolved) words for this submission, preserving every
+    /// non-dispatch command. The original stream and argument/fixup offsets are unchanged.
+    pub(crate) fn append_for_frame(&self, words: &[u64], out: &mut Vec<u64>, frame: impl FnOnce() -> u64) {
+        crate::pipeline::cadence::append_for_frame(words, &self.dispatch_cadence, out, frame);
+    }
+
     /// The words as they are: sealed once [`Stream::sealed`] ran and nothing
     /// was recorded since.
     pub(crate) fn words(&self) -> &[u64] {
@@ -1198,6 +1219,26 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_filters_encoded_dispatches_without_rewriting_closed_stream() {
+        let mut stream = Stream::default();
+        stream.dispatch(1, [8, 1, 1], (2, 3), &[1], [4, 1, 1]);
+        stream.set_dispatch_cadence(Some(crate::pipeline::cadence::Cadence::for_test(2, 0)));
+        let before_barrier = stream.words().len();
+        stream.barrier();
+        stream.dispatch(7, [8, 1, 1], (2, 3), &[2], [4, 1, 1]);
+        let original = stream.sealed().to_vec();
+
+        let mut batch = Vec::new();
+        stream.append_for_frame(&original, &mut batch, || 3);
+        assert_eq!(batch, original[before_barrier..]);
+        assert_eq!(batch.first().copied(), Some(Stream::BARRIER_WORD));
+        batch.clear();
+        stream.append_for_frame(&original, &mut batch, || 4);
+        assert_eq!(batch, original);
+        assert_eq!(stream.words(), original);
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {

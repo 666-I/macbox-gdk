@@ -872,25 +872,29 @@ fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
 /// RAII guard for a `Segment` handed to the Metal submission queue: keeps
 /// `Segment::in_flight > 0` until the GPU completes the submission so
 /// [`release_buried_segment_pins`] never unpins handles in use by the GPU.
-pub(crate) struct SubmittedSegment(Arc<Segment>);
+pub(crate) struct SubmittedSegment {
+    segment: Arc<Segment>,
+    /// Guest frame of this ExecuteCommandLists call, even if waits delay encoding.
+    pub(crate) cadence_frame: u64,
+}
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self(segment)
+        Self { segment, cadence_frame: 0 }
     }
 }
 
 impl Deref for SubmittedSegment {
     type Target = Segment;
     fn deref(&self) -> &Segment {
-        &self.0
+        &self.segment
     }
 }
 
 impl Drop for SubmittedSegment {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::Release);
+        self.segment.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -3645,6 +3649,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             r.arg_fixes = arg_fixes;
             return;
         }
+        // Do not elide work with depth-twin state or untracked title writes.
+        let cadence = if !p.writes_title_memory && r.pending_twin_uses.is_empty() {
+            crate::pipeline::compute_cadence(r.pipeline as This)
+        } else {
+            None
+        };
         r.apply_pending_twin_uses();
         if p.reads_typed_buffer {
             r.current.reads_typed_buffer = true;
@@ -3652,6 +3662,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         let hflags = r.prepare_compute_dispatch(p, &[]);
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
+        r.current.stream.set_dispatch_cadence(cadence);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.writes_tex_uavs {
             r.discarded.clear();
@@ -4699,6 +4710,12 @@ impl Recording {
                 self.arg_fixes = arg_fixes;
                 return true;
             }
+            // Do not elide work with depth-twin state or untracked title writes.
+            let cadence = if !p.writes_title_memory && self.pending_twin_uses.is_empty() {
+                crate::pipeline::compute_cadence(self.pipeline as This)
+            } else {
+                None
+            };
             self.apply_pending_twin_uses();
             if p.reads_typed_buffer {
                 self.current.reads_typed_buffer = true;
@@ -4722,6 +4739,7 @@ impl Recording {
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
+            self.current.stream.set_dispatch_cadence(cadence);
             self.current.stream.fix_bytes(&arg_fixes);
             if p.writes_tex_uavs {
                 self.discarded.clear();

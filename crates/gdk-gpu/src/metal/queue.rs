@@ -516,10 +516,10 @@ fn pump(s: &mut State) -> u32 {
                 };
                 segment.expand_rects();
                 if let Some((w, b)) = resolved {
-                    batch_words.extend_from_slice(&w);
+                    segment.stream.append_for_frame(&w, &mut batch_words, || segment.cadence_frame);
                     keep_bytes.push(b);
                 } else {
-                    batch_words.extend_from_slice(segment.stream.words());
+                    segment.stream.append_for_frame(segment.stream.words(), &mut batch_words, || segment.cadence_frame);
                 }
                 if segment.shadow_dirty_all {
                     crate::descriptor::metal::mark_shadows_dirty_all_except(&segment.shadows_synced_clean);
@@ -667,8 +667,12 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     upload_viewed();
     let mut s = state();
+    let mut cadence_frame = None;
     for &list in lists {
-        for segment in crate::list::metal::segments(list) {
+        for mut segment in crate::list::metal::segments(list) {
+            if segment.stream.has_dispatch_cadence() {
+                segment.cadence_frame = *cadence_frame.get_or_insert_with(crate::frame::current);
+            }
             let waits = segment.waits.clone();
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
