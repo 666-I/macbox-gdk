@@ -85,7 +85,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2708,20 +2708,44 @@ struct mfx_fg_entry {
     __strong id interp; // id<MTLFXFrameInterpolator> on macOS 26+
 };
 #define MFX_FG_CACHE_CAP 8
-static struct mfx_fg_entry mfx_fg_cache[MFX_FG_CACHE_CAP];
-static u64 mfx_fg_use_clock;
+static struct mfx_fg_entry mfx_fg_cache[2][MFX_FG_CACHE_CAP];
+static u64 mfx_fg_use_clock[2];
+static __weak id fg_history_interpolator;
+
+static int fg_interpolator_changed(id previous, id next)
+{
+    return previous != next;
+}
 #endif
 
-// Guarded by `submit_lock`; `fg_snap_valid` and `fg_prev_ready` are atomic for
-// lock-free pre-checks before `[layer nextDrawable]`.
-static _Atomic int fg_snap_valid;
+// A presentation frame spans the submissions between bridge presents, through
+// the point where present takes the snapshot under submit_lock. A submit that
+// acquires the lock after that point publishes for the next frame.
+enum fg_snap_producer { FG_SNAP_NONE, FG_SNAP_TITLE };
+struct fg_snap_owner {
+    enum fg_snap_producer producer;
+    u64 frame;
+};
+static struct fg_snap_owner fg_snap_owner;
+static u64 fg_present_frame;
+static enum fg_snap_producer fg_history_producer;
+@interface FGSnapshotCompletion : NSObject {
+@public
+    dispatch_group_t finished;
+    _Atomic int succeeded;
+}
+@end
+
+@implementation FGSnapshotCompletion
+@end
+
+static FGSnapshotCompletion *fg_snap_completion;
+static u64 fg_routed_queue_seq;
 // Set by the first depth/motion snapshot `K_TEMPORAL_UPSCALE` takes; until then
 // frame interpolation has no inputs (see `fg_idle_note`).
 static _Atomic int fg_snap_ever;
 static _Atomic int fg_prev_ready;
 static _Atomic int fg_inflight_drawables;
-static _Atomic u64 fg_present_prev_ns;
-static _Atomic u64 fg_present_ema_us;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -2730,18 +2754,19 @@ static id<MTLTexture> fg_cmd_depth;
 static u64 fg_cmd_depth_w, fg_cmd_depth_h, fg_cmd_depth_fmt, fg_cmd_depth_usage;
 static id<MTLTexture> fg_cmd_motion;
 static u64 fg_cmd_mv_w, fg_cmd_mv_h, fg_cmd_mv_fmt, fg_cmd_mv_usage;
-static id<MTLTexture> fg_prev_color;
-static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;
-static id<MTLTexture> fg_curr_color;
-static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage;
-static id<MTLTexture> fg_spare_color;
-static u64 fg_spare_w, fg_spare_h, fg_spare_fmt, fg_spare_usage;
-static id<MTLTexture> fg_interp_out;
-static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
-static id<MTLTexture> fg_interp_out2;
-static u64 fg_out2_w, fg_out2_h, fg_out2_fmt, fg_out2_usage;
-static id<MTLTexture> fg_ov_ring[2];
-static u64 fg_ov_w[2], fg_ov_h[2], fg_ov_fmt[2], fg_ov_usage[2];
+// Keep the worker's read dependency with the allocation as color slots rotate.
+struct fg_present_tex {
+    id<MTLTexture> tex;
+    u64 w, h, fmt, usage;
+    u64 done_val;
+};
+static struct fg_present_tex fg_prev_color, fg_curr_color, fg_spare_color;
+static struct fg_present_tex fg_interp_ring[2], fg_ov_ring[2];
+static int fg_present_tex_matches(const struct fg_present_tex *t, NSUInteger w, NSUInteger h,
+                                  MTLPixelFormat fmt, MTLTextureUsage usage)
+{
+    return t->tex && t->w == w && t->h == h && t->fmt == (u64)fmt && (t->usage & usage) == usage;
+}
 static u64 fg_async_seq;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
@@ -2754,6 +2779,54 @@ static int fg_need_reset = 1;
 static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
 static int fg_snap_pso_failed;
+
+static enum fg_snap_producer fg_snap_producer_for(struct fg_snap_owner owner, u64 frame)
+{
+    return owner.frame == frame ? owner.producer : FG_SNAP_NONE;
+}
+
+static int fg_snap_title_preferred(struct fg_snap_owner owner, u64 frame, u64 area, u64 active_area)
+{
+    return fg_snap_producer_for(owner, frame) != FG_SNAP_TITLE || area >= active_area;
+}
+
+static int fg_snap_switches_producer(enum fg_snap_producer previous, enum fg_snap_producer next)
+{
+    return previous != FG_SNAP_NONE && previous != next;
+}
+
+static int fg_snap_set_owner(struct fg_snap_owner *owner, enum fg_snap_producer producer, u64 frame)
+{
+    int reset = fg_snap_switches_producer(fg_snap_producer_for(*owner, frame), producer);
+    *owner = (struct fg_snap_owner){ producer, frame };
+    return reset;
+}
+
+static void fg_snap_publish(enum fg_snap_producer producer, u64 frame)
+{
+    fg_snap_set_owner(&fg_snap_owner, producer, frame);
+}
+
+static void fg_snap_discard(void)
+{
+    fg_snap_owner.producer = FG_SNAP_NONE;
+    fg_snap_completion = nil;
+}
+
+static void fg_snap_take(void)
+{
+    fg_present_frame++;
+    fg_snap_discard();
+}
+
+// Frame generation may consume inputs from a compute batch that was not
+// originally submitted on the direct queue.
+static void fg_wait_for_compute(id<MTLCommandBuffer> cb)
+{
+    if (!async_compute_on) return;
+    u64 serial = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
+    if (serial > 0) [cb encodeWaitForEvent:compute_event value:serial];
+}
 
 // opt/ab-perf: on-glass FG pacing telemetry (`macbox_metal: fg pacing`) and
 // closed-loop compositor offset estimation, fed by `addPresentedHandler:` on
@@ -2826,8 +2899,9 @@ static void fg_idle_note(double report_s, u64 interp_shown)
     fprintf(stderr,
             "macbox_metal: MetalFX frame interpolation is on (MACBOX_METALFX_FG=1) but idle: in %.0f s of "
             "presented frames the title ran no FidelityFX temporal upscale, which is where interpolation takes "
-            "its depth and motion vectors, so no frame was interpolated; MACBOX_METALFX_FG=0 (--no-fg) skips "
-            "the idle FG bookkeeping\n",
+            "its depth and motion vectors, so no frame was interpolated; MACBOX_METALFX_FG_FLOW=1 estimates "
+            "motion from the presented frames instead, and MACBOX_METALFX_FG=0 (--no-fg) skips the idle FG "
+            "bookkeeping\n",
             idle_s);
 }
 
@@ -3415,6 +3489,18 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     return fg_snap_pso[idx];
 }
 
+static id<MTLTexture> mfx_private_tex(NSUInteger w, NSUInteger h, MTLPixelFormat fmt, MTLTextureUsage usage)
+{
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    td.usage = usage;
+    return [device newTextureWithDescriptor:td];
+}
+
 static id<MTLTexture> mfx_ensure_private_tex(
     __strong id<MTLTexture> *slot, u64 *sw, u64 *sh, u64 *sfmt, u64 *susage,
     NSUInteger w, NSUInteger h, MTLPixelFormat fmt, MTLTextureUsage usage,
@@ -3429,14 +3515,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
         unmake_resident(*slot);
         *slot = nil;
     }
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:w
-                                                                                 height:h
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-    td.usage = usage;
-    id<MTLTexture> t = [device newTextureWithDescriptor:td];
+    id<MTLTexture> t = mfx_private_tex(w, h, fmt, usage);
     if (!t) return nil;
     make_resident(t);
     *slot = t;
@@ -3452,19 +3531,19 @@ API_AVAILABLE(macos(26.0))
 static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt, MTLPixelFormat motion_fmt,
     MTLPixelFormat ui_fmt, MTLPixelFormat output_fmt,
-    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h)
+    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h, int live)
 {
     if (!mfx_fg_ok || !in_w || !in_h || !out_w || !out_h) return nil;
     int victim = 0;
     u64 oldest = ~0ull;
     for (int i = 0; i < MFX_FG_CACHE_CAP; i++) {
-        struct mfx_fg_entry *e = &mfx_fg_cache[i];
+        struct mfx_fg_entry *e = &mfx_fg_cache[live][i];
         if (e->used && e->color_fmt == (u64)color_fmt && e->depth_fmt == (u64)depth_fmt
             && e->motion_fmt == (u64)motion_fmt && e->ui_fmt == (u64)ui_fmt
             && e->output_fmt == (u64)output_fmt
             && e->in_w == (u64)in_w && e->in_h == (u64)in_h
             && e->out_w == (u64)out_w && e->out_h == (u64)out_h) {
-            e->last_use = ++mfx_fg_use_clock;
+            e->last_use = ++mfx_fg_use_clock[live];
             return e->failed ? nil : (id<MTLFXFrameInterpolator>)e->interp;
         }
         if (!e->used) { victim = i; oldest = 0; }
@@ -3481,7 +3560,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     d.outputWidth = out_w;
     d.outputHeight = out_h;
     id<MTLFXFrameInterpolator> fg = [d newFrameInterpolatorWithDevice:device];
-    struct mfx_fg_entry *slot = &mfx_fg_cache[victim];
+    struct mfx_fg_entry *slot = &mfx_fg_cache[live][victim];
     slot->used = 1;
     slot->failed = (fg == nil) ? 1 : 0;
     slot->color_fmt = (u64)color_fmt;
@@ -3493,7 +3572,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     slot->in_h = (u64)in_h;
     slot->out_w = (u64)out_w;
     slot->out_h = (u64)out_h;
-    slot->last_use = ++mfx_fg_use_clock;
+    slot->last_use = ++mfx_fg_use_clock[live];
     slot->interp = fg;
     if (!fg) {
         static _Atomic u64 fg_fail;
@@ -3540,21 +3619,16 @@ static void present_fit_rect(
     }
 }
 
-// 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
-// clear to a colour that moves with the frame number when it is 0. The
-// present is committed behind everything submitted before it. `cpu_ns` is
-// the time in this call, `waited_ns` the part of it spent waiting for a
-// drawable. Every `refit` frames the drawable size follows the window.
-// Tracks in-flight GPU present command buffers so `want_fg` backs off only when
+// Tracks drawables in in-flight GPU present command buffers so `want_fg` backs off only when
 // GPU execution itself falls behind, without letting late asynchronous post-scanout
 // `addPresentedHandler:` callbacks disable MetalFX 2x Frame Generation.
-static void track_drawable_gpu(id<MTLCommandBuffer> cb)
+static void track_drawable_gpu(id<MTLCommandBuffer> cb, int count)
 {
     if (!cb) return;
-    atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&fg_inflight_drawables, count, memory_order_relaxed);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> _done) {
         (void)_done;
-        atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
+        atomic_fetch_sub_explicit(&fg_inflight_drawables, count, memory_order_release);
     }];
 }
 
@@ -3576,175 +3650,238 @@ struct ap_job {
     id<MTLTexture> cur_c;
     id<MTLTexture> ov_c;
     id<MTLRenderPipelineState> pipe;
-    u64 ready_val;
+    id<CAMetalDrawable> generated;
+    id<CAMetalDrawable> real;
     u64 done_val;
-    u64 wait_val;
+    u64 release_val;
+    u64 compute_serial;
     double pace_dt;
+    int replaceable;
 };
 
 static id<MTLCommandQueue> ap_queue;
-static id<MTLSharedEvent> ap_ready_ev;
 static id<MTLSharedEvent> ap_done_ev;
-static u64 ap_ready_seq;
 static u64 ap_done_seq;
-static u64 ap_slot_done_val[2];
+static id<MTLSharedEvent> fg_release_ev;
+static u64 fg_release_seq;
+
+// Keep the input read protected even if a later direct command buffer faults
+// before its queue-order wait and has to retire its own sequence from the CPU.
+static void fg_wait_for_input_reads(id<MTLCommandBuffer> cb)
+{
+    if (fg_release_seq && fg_release_ev.signaledValue < fg_release_seq)
+        [cb encodeWaitForEvent:fg_release_ev value:fg_release_seq];
+}
+
+static id<MTLCommandQueue> fg_new_queue(void)
+{
+    id<MTLCommandQueue> q = [device newCommandQueue];
+    if (!per_cb_residency && !residency_detach) {
+        [q addResidencySet:residency];
+        [q addResidencySet:residency_wraps];
+        [q addResidencySet:residency_recent];
+    }
+    return q;
+}
 static pthread_mutex_t ap_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ap_cv = PTHREAD_COND_INITIALIZER;
 static int ap_started;
 static int ap_has_job;
 static int ap_working;
 static struct ap_job ap_pending;
-// The largest `done_val` of a job the worker has taken. A taken job always
-// signals its `done_val` (or the nop path does), so every wait up to this
-// value is satisfied without depending on later work. Under `ap_lock`.
+// The largest `done_val` of a job the worker has taken. Taken jobs retire
+// in order, including on the discard path. Under `ap_lock`.
 static u64 ap_taken_done;
+static MTLSharedEventListener *ap_retire_listener;
+
+// Replacing a title snapshot can happen on the CPU before the previous
+// frame's read finishes on the frame-generation queue.
+static void fg_retire_input(id<MTLTexture> texture)
+{
+    if (fg_release_ev.signaledValue < fg_release_seq) {
+        [fg_release_ev notifyListener:ap_retire_listener atValue:fg_release_seq
+                                block:^(id<MTLSharedEvent> ev, u64 value) {
+            (void)ev;
+            (void)value;
+            unmake_resident(texture);
+        }];
+    } else {
+        unmake_resident(texture);
+    }
+}
+
+#if MACBOX_HAVE_MFX_FG
+
+static id<MTLTexture> fg_ensure_present_tex(struct fg_present_tex *slot,
+                                           NSUInteger w, NSUInteger h, MTLPixelFormat fmt, MTLTextureUsage usage)
+{
+    if (fg_present_tex_matches(slot, w, h, fmt, usage)) return slot->tex;
+    id<MTLTexture> tex = mfx_private_tex(w, h, fmt, usage);
+    if (!tex) return nil;
+    make_resident(tex);
+    id<MTLTexture> old = slot->tex;
+    if (old) {
+        // The listener also retains the allocation until the worker's last
+        // read completes, even when replacing this slot needs no GPU wait.
+        if (slot->done_val > 0 && ap_done_ev.signaledValue < slot->done_val) {
+            [ap_done_ev notifyListener:ap_retire_listener atValue:slot->done_val
+                                block:^(id<MTLSharedEvent> _ev, u64 _value) {
+                unmake_resident(old);
+            }];
+        } else {
+            unmake_resident(old);
+        }
+    }
+    *slot = (struct fg_present_tex){ tex, w, h, fmt, usage, 0 };
+    return tex;
+}
+#endif
+
+static u64 fg_wait_for_present_reads(id<MTLCommandBuffer> cb, id<MTLSharedEvent> done,
+                                     const struct fg_present_tex *color, const struct fg_present_tex *output,
+                                     const struct fg_present_tex *overlay)
+{
+    u64 wait_val = color->done_val;
+    if (output) wait_val = MAX(wait_val, output->done_val);
+    if (overlay) wait_val = MAX(wait_val, overlay->done_val);
+    if (wait_val > 0) [cb encodeWaitForEvent:done value:wait_val];
+    return wait_val;
+}
+
+// Even an error before a GPU wait must leave earlier readers protected.
+static void ap_retire(id<MTLSharedEvent> event, MTLSharedEventListener *listener, u64 previous, u64 done)
+{
+    if (event.signaledValue >= previous) {
+        bump_shared_event(event, done);
+    } else {
+        [event notifyListener:listener atValue:previous block:^(id<MTLSharedEvent> ev, u64 value) {
+            (void)value;
+            bump_shared_event(ev, done);
+        }];
+    }
+}
+
+static int fg_draw_frame(id<MTLCommandBuffer> cb, id<MTLTexture> target,
+                         id<MTLRenderPipelineState> pipe, id<MTLTexture> color,
+                         id<MTLTexture> overlay, int generated, int paced, int decorate)
+{
+    MTLViewport vp;
+    MTLScissorRect sc;
+    int letterboxed = 0;
+    present_fit_rect(color, target, &vp, &sc, &letterboxed);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].loadAction = letterboxed ? MTLLoadActionClear : MTLLoadActionDontCare;
+    if (letterboxed) pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 0;
+    if (letterboxed) {
+        [enc setViewport:vp];
+        [enc setScissorRect:sc];
+    }
+    [enc setRenderPipelineState:pipe];
+    [enc setFragmentTexture:color atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (overlay && overlay_pipeline) {
+        [enc setRenderPipelineState:overlay_pipeline];
+        [enc setFragmentTexture:overlay atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    if (decorate && fps_overlay_enabled() && fps_hud_pipeline) {
+        struct fps_hud_uniform hud;
+        fill_fps_hud(&hud, (float)vp.width, (float)vp.height, generated ? 2 : !paced, generated || paced);
+        [enc setRenderPipelineState:fps_hud_pipeline];
+        [enc setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+        [enc setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
+    [enc endEncoding];
+    return 1;
+}
+
+static void ap_signal_reads(id<MTLCommandBuffer> cb, id<MTLSharedEvent> event,
+                            MTLSharedEventListener *listener, u64 previous, u64 done_val)
+{
+    if (!cb) {
+        ap_retire(event, listener, previous, done_val);
+        return;
+    }
+    [cb encodeSignalEvent:event value:done_val];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusError) {
+            gpu_error(done.error);
+            ap_retire(event, listener, previous, done_val);
+        }
+    }];
+}
+
+static int ap_submit_job(struct ap_job job, id<CAMetalDrawable> generated, id<CAMetalDrawable> real, u64 previous)
+{
+    if (!real) return 0;
+    id<MTLCommandBuffer> cb = new_command_buffer(ap_queue, 1, @"fg-present");
+    if (!cb) return 0;
+    if (job.compute_serial) [cb encodeWaitForEvent:compute_event value:job.compute_serial];
+    if (previous) [cb encodeWaitForEvent:ap_done_ev value:previous];
+    if (generated && !fg_draw_frame(cb, generated.texture, job.pipe, job.out_c, job.ov_c, 1, 0, 1))
+        generated = nil;
+    if (!fg_draw_frame(cb, real.texture, job.pipe, job.cur_c, job.ov_c, 0, generated != nil, 1)) return 0;
+
+    // Both render passes precede the release, including their overlay reads.
+    ap_signal_reads(cb, ap_done_ev, ap_retire_listener, previous, job.done_val);
+    u64 release_val = job.release_val;
+    if (release_val) {
+        [cb encodeSignalEvent:fg_release_ev value:release_val];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError) bump_shared_event(fg_release_ev, release_val);
+        }];
+    }
+    track_drawable_gpu(cb, generated ? 2 : 1);
+    if (generated) {
+        fgp_watch(generated, 1, 0.0);
+        fgp_watch(real, 2, job.pace_dt);
+        [cb presentDrawable:generated];
+        [cb presentDrawable:real afterMinimumDuration:job.pace_dt];
+    } else {
+        fgp_watch(real, 0, 0.0);
+        [cb presentDrawable:real];
+    }
+    attach_residency(cb);
+    [cb commit];
+    return 1;
+}
 
 static void *ap_worker_main(void *unused)
 {
     (void)unused;
     pthread_setname_np("macbox metal present");
     for (;;) {
-        struct ap_job job;
-        pthread_mutex_lock(&ap_lock);
-        while (!ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
-        job = ap_pending;
-        ap_pending.out_c = nil;
-        ap_pending.cur_c = nil;
-        ap_pending.ov_c = nil;
-        ap_pending.pipe = nil;
-        ap_has_job = 0;
-        if (job.done_val > ap_taken_done) ap_taken_done = job.done_val;
-        ap_working = 1;
-        pthread_cond_broadcast(&ap_cv);
-        pthread_mutex_unlock(&ap_lock);
-
         @autoreleasepool {
-            if (gpu_dead()) {
-                if (job.done_val > 0) bump_shared_event(ap_done_ev, job.done_val);
-                job.out_c = nil;
-                job.cur_c = nil;
-                job.ov_c = nil;
-                job.pipe = nil;
-                pthread_mutex_lock(&ap_lock);
-                ap_working = 0;
-                pthread_cond_broadcast(&ap_cv);
-                pthread_mutex_unlock(&ap_lock);
-                continue;
-            }
-            id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
-            id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
-            if (d_interp && d_real && ap_queue) {
-                // 1) Interpolated frame
-                id<MTLTexture> itarget = d_interp.texture;
-                MTLViewport ivp;
-                MTLScissorRect isc;
-                int iletterboxed = 0;
-                present_fit_rect(job.out_c, itarget, &ivp, &isc, &iletterboxed);
-                MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
-                ipass.colorAttachments[0].texture = itarget;
-                ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                if (iletterboxed) {
-                    ipass.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    ipass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-                } else {
-                    ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                }
-                id<MTLCommandBuffer> cb1 = [ap_queue commandBuffer];
-                [cb1 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                id<MTLRenderCommandEncoder> ienc = [cb1 renderCommandEncoderWithDescriptor:ipass];
-                if (iletterboxed) {
-                    [ienc setViewport:ivp];
-                    [ienc setScissorRect:isc];
-                }
-                [ienc setRenderPipelineState:job.pipe];
-                [ienc setFragmentTexture:job.out_c atIndex:0];
-                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (job.ov_c && overlay_pipeline) {
-                    [ienc setRenderPipelineState:overlay_pipeline];
-                    [ienc setFragmentTexture:job.ov_c atIndex:0];
-                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                }
-                if (fps_overlay_enabled() && fps_hud_pipeline) {
-                    struct fps_hud_uniform ihud;
-                    fill_fps_hud(&ihud, (float)ivp.width, (float)ivp.height, 2, 1);
-                    [ienc setRenderPipelineState:fps_hud_pipeline];
-                    [ienc setVertexBytes:&ihud length:sizeof(ihud) atIndex:0];
-                    [ienc setFragmentBytes:&ihud length:sizeof(ihud) atIndex:0];
-                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                }
-                [ienc endEncoding];
-                track_drawable_gpu(cb1);
-                fgp_watch(d_interp, 1, 0.0);
-                [cb1 presentDrawable:d_interp];
-                [cb1 commit];
+            pthread_mutex_lock(&ap_lock);
+            while (!ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
+            struct ap_job job = ap_pending;
+            ap_pending = (struct ap_job){0};
+            ap_has_job = 0;
+            u64 previous = ap_taken_done;
+            ap_taken_done = job.done_val;
+            ap_working = 1;
+            pthread_cond_broadcast(&ap_cv);
+            pthread_mutex_unlock(&ap_lock);
 
-                // 2) Paced real frame
-                id<MTLTexture> rtarget = d_real.texture;
-                MTLViewport rvp;
-                MTLScissorRect rsc;
-                int rletterboxed = 0;
-                present_fit_rect(job.cur_c, rtarget, &rvp, &rsc, &rletterboxed);
-                MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpass.colorAttachments[0].texture = rtarget;
-                rpass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                if (rletterboxed) {
-                    rpass.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    rpass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-                } else {
-                    rpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            int submitted = 0;
+            if (!gpu_dead()) {
+                id<CAMetalDrawable> generated = job.out_c ? (job.generated ?: [layer nextDrawable]) : nil;
+                id<CAMetalDrawable> real = job.real ?: [layer nextDrawable];
+                if (generated && !real) {
+                    real = generated;
+                    generated = nil;
                 }
-                id<MTLCommandBuffer> cb2 = [ap_queue commandBuffer];
-                [cb2 encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpass];
-                if (rletterboxed) {
-                    [renc setViewport:rvp];
-                    [renc setScissorRect:rsc];
-                }
-                [renc setRenderPipelineState:job.pipe];
-                [renc setFragmentTexture:job.cur_c atIndex:0];
-                [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (job.ov_c && overlay_pipeline) {
-                    [renc setRenderPipelineState:overlay_pipeline];
-                    [renc setFragmentTexture:job.ov_c atIndex:0];
-                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                }
-                if (fps_overlay_enabled() && fps_hud_pipeline) {
-                    struct fps_hud_uniform rhud;
-                    fill_fps_hud(&rhud, (float)rvp.width, (float)rvp.height, 0, 1);
-                    [renc setRenderPipelineState:fps_hud_pipeline];
-                    [renc setVertexBytes:&rhud length:sizeof(rhud) atIndex:0];
-                    [renc setFragmentBytes:&rhud length:sizeof(rhud) atIndex:0];
-                    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                }
-                [renc endEncoding];
-                [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
-                u64 done_v = job.done_val;
-                [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
-                    }
-                }];
-                track_drawable_gpu(cb2);
-                fgp_watch(d_real, 2, job.pace_dt);
-                [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
-                [cb2 commit];
-            } else if (ap_queue) {
-                // Always advance ap_done_ev so ring-slot waits on `queue` never stall.
-                id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
-                [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
-                [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
-                u64 done_v = job.done_val;
-                [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
-                        bump_shared_event(ap_done_ev, done_v);
-                    }
-                }];
-                [cb_nop commit];
+                submitted = ap_submit_job(job, generated, real, previous);
             }
-            job.out_c = nil;
-            job.cur_c = nil;
-            job.ov_c = nil;
-            job.pipe = nil;
+            if (!submitted) {
+                ap_signal_reads(nil, ap_done_ev, ap_retire_listener, previous, job.done_val);
+                if (job.release_val) bump_shared_event(fg_release_ev, job.release_val);
+            }
         }
 
         pthread_mutex_lock(&ap_lock);
@@ -3758,10 +3895,11 @@ static void *ap_worker_main(void *unused)
 static int ap_ensure_started(void)
 {
     if (!device) return 0;
-    if (!ap_queue) ap_queue = [device newCommandQueue];
-    if (!ap_ready_ev) ap_ready_ev = [device newSharedEvent];
+    if (!ap_queue) ap_queue = fg_new_queue();
+    if (!fg_release_ev) fg_release_ev = [device newSharedEvent];
     if (!ap_done_ev) ap_done_ev = [device newSharedEvent];
-    if (!ap_queue || !ap_ready_ev || !ap_done_ev) return 0;
+    if (!ap_retire_listener) ap_retire_listener = [MTLSharedEventListener new];
+    if (!ap_queue || !fg_release_ev || !ap_done_ev || !ap_retire_listener) return 0;
     pthread_mutex_lock(&ap_lock);
     if (!ap_started) {
         pthread_t th;
@@ -3789,16 +3927,9 @@ static void ap_drain(void)
 // as `fg_skipped`) instead of parking the submit thread, which would stall the
 // GPU behind our own pacing.
 //
-// Replacing is only safe while this job's interpolation buffer (already
-// committed on `queue`) does not wait for the stale job's `done_val`. It
-// waits for `wait_val`, the `done_val` of the job two frames back. If that
-// job was itself replaced (two replacements in a row) and the worker has not
-// taken anything at or past it, the only job left that can signal
-// `wait_val` is this one, and this one's `ready_val` comes from the buffer
-// that waits: a cycle on the GPU that ends in a command buffer timeout. So
-// replace only when `wait_val <= ap_taken_done`; otherwise wait until the
-// worker takes the pending job (no GPU dependency, at most one
-// `nextDrawable` timeout). MACBOX_FG_ENQUEUE_BLOCK=1 restores waiting always.
+// Slot writes have already waited for their retired readers by the time
+// a produced frame is enqueued. Keep a pending original-world read until
+// the worker takes it, since it owns the direct queue's input protection.
 static void ap_enqueue(struct ap_job job)
 {
     static int block_cfg = -1;
@@ -3807,10 +3938,8 @@ static void ap_enqueue(struct ap_job job)
         block_cfg = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
     }
     pthread_mutex_lock(&ap_lock);
-    if (block_cfg) {
-        while (ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
-    } else {
-        while (ap_has_job && job.wait_val > ap_taken_done) pthread_cond_wait(&ap_cv, &ap_lock);
+    while (ap_has_job && (block_cfg || !job.replaceable || !ap_pending.replaceable)) {
+        pthread_cond_wait(&ap_cv, &ap_lock);
     }
     if (ap_has_job) {
         atomic_fetch_add(&fgp_fg_skipped, 1);
@@ -3820,6 +3949,288 @@ static void ap_enqueue(struct ap_job job)
     pthread_cond_broadcast(&ap_cv);
     pthread_mutex_unlock(&ap_lock);
 }
+
+// Frame production runs on a separate queue while the direct queue waits for
+// the frame's input reads to finish. Each stage starts from the preceding
+// stage's completion result, so an error can take the original-color path
+// without letting the next submission overwrite its inputs.
+#if MACBOX_HAVE_MFX_FG
+struct fg_frame {
+    id<MTLTexture> world, overlay, depth, motion;
+    id<MTLRenderPipelineState> pipe;
+    id<CAMetalDrawable> generated, real;
+    FGSnapshotCompletion *snapshot;
+    enum fg_snap_producer producer;
+    u64 frame, order, release, present_ns, done_val, compute_serial;
+    double committed, prev_committed;
+    float mv_sx, mv_sy, near_plane, far_plane, fov, dt;
+    int reset, depth_reversed, async, stats;
+};
+
+static id<MTLCommandQueue> fg_queue;
+static id<MTLFence> fg_fence;
+static dispatch_queue_t fg_encode_queue;
+static MTLSharedEventListener *fg_listener;
+static u64 fg_last_history_frame;
+
+static int fg_history_contiguous(u64 previous, u64 current)
+{
+    return previous && previous + 1 == current;
+}
+
+
+static void fg_frame_error(id<MTLCommandBuffer> cb)
+{
+    if (cb.status != MTLCommandBufferStatusError) return;
+    if (error_word) atomic_fetch_add(error_word, 1);
+    gpu_error(cb.error);
+    static _Atomic u64 said;
+    if (atomic_fetch_add(&said, 1) < 4) {
+        fprintf(stderr, "macbox_metal: %s command buffer failed: code %ld, %s\n",
+                cb.label.UTF8String ?: "frame generation", (long)cb.error.code,
+                cb.error.localizedDescription.UTF8String ?: "?");
+        log_encoder_infos(cb.error);
+    }
+}
+
+static void fg_frame_fallback(struct fg_frame frame)
+{
+    fg_need_reset = 1;
+    fg_last_history_frame = 0;
+    atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
+    if (frame.producer != FG_SNAP_NONE) atomic_fetch_add(&fgp_fg_skipped, 1);
+    ap_enqueue((struct ap_job){
+        .cur_c = frame.world, .ov_c = frame.overlay, .pipe = frame.pipe, .real = frame.real,
+        .done_val = frame.done_val, .release_val = frame.release, .compute_serial = frame.compute_serial,
+    });
+}
+
+static void fg_stage_result(MTLCommandBufferStatus status, dispatch_block_t success, dispatch_block_t fallback)
+{
+    if (status == MTLCommandBufferStatusCompleted) success();
+    else fallback();
+}
+
+static void fg_commit_stage(id<MTLCommandBuffer> cb, struct fg_frame frame, MTLCommandBufferHandler next)
+{
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        dispatch_async(fg_encode_queue, ^{
+            fg_stage_result(done.status, ^{ next(done); }, ^{
+                fg_frame_error(done);
+                fg_frame_fallback(frame);
+            });
+        });
+    }];
+    commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+    attach_residency(cb);
+    [cb commit];
+}
+
+static void fg_copy_color(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst)
+{
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(src.width, src.height, 1)
+                 toTexture:dst destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+}
+
+API_AVAILABLE(macos(26.0))
+static void fg_frame_interpolate(struct fg_frame frame, id<MTLTexture> src)
+{
+    if (gpu_dead()) {
+        fg_frame_fallback(frame);
+        return;
+    }
+    NSUInteger in_w = frame.depth.width, in_h = frame.depth.height;
+    id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
+        src.pixelFormat, MTLPixelFormatR32Float, frame.motion ? frame.motion.pixelFormat : MTLPixelFormatRG16Float,
+        MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, src.width, src.height, 1);
+    if (!fg || (frame.depth && ((frame.depth.usage & fg.depthTextureUsage) != fg.depthTextureUsage
+        || (frame.motion.usage & fg.motionTextureUsage) != fg.motionTextureUsage))) {
+        fg_frame_fallback(frame);
+        return;
+    }
+    MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
+    MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage;
+    int interpolate = frame.depth && (frame.async || frame.generated)
+        && fg_history_contiguous(fg_last_history_frame, frame.order)
+        && fg_present_tex_matches(&fg_prev_color, src.width, src.height, src.pixelFormat, col_u);
+    int slot = (int)(fg_async_seq & 1ull);
+    id<MTLTexture> cur = fg_ensure_present_tex(&fg_curr_color, src.width, src.height, src.pixelFormat, col_u);
+    id<MTLTexture> out = interpolate
+        ? fg_ensure_present_tex(&fg_interp_ring[slot], src.width, src.height, src.pixelFormat, out_u) : nil;
+    id<MTLTexture> ov = frame.overlay
+        ? fg_ensure_present_tex(&fg_ov_ring[slot], frame.overlay.width, frame.overlay.height,
+                                frame.overlay.pixelFormat, MTLTextureUsageShaderRead) : nil;
+    id<MTLCommandBuffer> cb = cur && (!interpolate || out) && (!frame.overlay || ov)
+        ? new_command_buffer(fg_queue, 1, @"fg-interpolate") : nil;
+    if (!cb) {
+        fg_frame_fallback(frame);
+        return;
+    }
+    if (frame.compute_serial) [cb encodeWaitForEvent:compute_event value:frame.compute_serial];
+    fg_wait_for_present_reads(cb, ap_done_ev, &fg_curr_color,
+                              out ? &fg_interp_ring[slot] : NULL, ov ? &fg_ov_ring[slot] : NULL);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) {
+        fg_frame_fallback(frame);
+        return;
+    }
+    fg_copy_color(blit, src, cur);
+    if (ov) fg_copy_color(blit, frame.overlay, ov);
+    if (interpolate) [blit updateFence:fg_fence];
+    [blit endEncoding];
+
+    double pace = 0.0;
+    u64 now = frame.present_ns;
+    if (interpolate) {
+        double elapsed = fg_prev_time_ns && now > fg_prev_time_ns ? (now - fg_prev_time_ns) * 1e-9 : 1.0 / 30.0;
+        fg_update_pace_base(elapsed);
+        float dt = frame.dt > 0.0f && isfinite(frame.dt) ? frame.dt : (float)elapsed;
+        pace = fg_pace_hold();
+        fg.colorTexture = cur;
+        fg.prevColorTexture = fg_prev_color.tex;
+        fg.depthTexture = frame.depth;
+        fg.motionTexture = frame.motion;
+        fg.outputTexture = out;
+        fg.motionVectorScaleX = frame.mv_sx;
+        fg.motionVectorScaleY = frame.mv_sy;
+        fg.jitterOffsetX = 0.0f;
+        fg.jitterOffsetY = 0.0f;
+        fg.deltaTime = fminf(fmaxf(dt, 0.004f), 0.25f);
+        fg.nearPlane = frame.near_plane;
+        fg.farPlane = frame.far_plane;
+        fg.fieldOfView = frame.fov;
+        fg.aspectRatio = (float)src.width / (float)src.height;
+        fg.shouldResetHistory = fg_need_reset || frame.reset || fg_history_producer != frame.producer
+            || fg_interpolator_changed(fg_history_interpolator, fg);
+        fg.depthReversed = frame.depth_reversed;
+        fg.fence = fg_fence;
+        [fg encodeToCommandBuffer:cb];
+        fg.colorTexture = nil;
+        fg.prevColorTexture = nil;
+        fg.depthTexture = nil;
+        fg.motionTexture = nil;
+        fg.outputTexture = nil;
+    }
+    fg_prev_time_ns = now;
+    double pace_dt = pace;
+    fg_commit_stage(cb, frame, ^(id<MTLCommandBuffer> done) {
+        fg_note_title_frame(done);
+        if (done.GPUEndTime > done.GPUStartTime && done.GPUEndTime - done.GPUStartTime < 60.0) {
+            if (frame.stats) note_gpu_gap(done, "the present of frame", frame.frame, frame.committed, frame.prev_committed);
+            if (gpu_word) atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+        }
+
+        fg_need_reset = !interpolate;
+        fg_history_producer = frame.producer;
+        fg_history_interpolator = interpolate ? fg : nil;
+        fg_last_history_frame = frame.order;
+        atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
+        if (interpolate && ++fg_interp_count == 1) {
+            fprintf(stderr,
+                    "macbox_metal: MetalFX Frame Generation active (world=%lux%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f)\n",
+                    (unsigned long)cur.width, (unsigned long)cur.height,
+                    (unsigned long)in_w, (unsigned long)in_h, frame.mv_sx, frame.mv_sy);
+        }
+        u64 done_val = frame.done_val;
+        fg_curr_color.done_val = done_val;
+        if (out) fg_interp_ring[slot].done_val = done_val;
+        if (ov) fg_ov_ring[slot].done_val = done_val;
+        struct fg_present_tex old_prev = fg_prev_color;
+        fg_prev_color = fg_curr_color;
+        fg_curr_color = fg_spare_color;
+        fg_spare_color = old_prev;
+        fg_async_seq++;
+        ap_enqueue((struct ap_job){
+            .out_c = out, .cur_c = cur, .ov_c = ov, .pipe = frame.pipe,
+            .generated = frame.generated, .real = frame.real, .done_val = done_val,
+            .pace_dt = pace_dt, .replaceable = frame.async,
+        });
+        bump_shared_event(fg_release_ev, frame.release);
+    });
+}
+
+API_AVAILABLE(macos(26.0))
+static void fg_frame_start(struct fg_frame frame)
+{
+    if (gpu_dead() || frame.producer == FG_SNAP_NONE
+        || (frame.producer == FG_SNAP_TITLE && (!frame.snapshot
+            || !atomic_load_explicit(&frame.snapshot->succeeded, memory_order_acquire)))) {
+        fg_frame_fallback(frame);
+        return;
+    }
+    fg_frame_interpolate(frame, frame.world);
+}
+
+API_AVAILABLE(macos(26.0))
+static int fg_schedule_frame(struct fg_frame frame)
+{
+    if (!fg_queue) fg_queue = fg_new_queue();
+    if (!fg_fence) fg_fence = [device newFence];
+    if (!fg_encode_queue) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
+            DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        fg_encode_queue = dispatch_queue_create("macbox.metal.fg", attr);
+    }
+    if (!fg_listener && fg_encode_queue) fg_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:fg_encode_queue];
+    if (!fg_queue || !fg_fence || !fg_listener || !ap_ensure_started()) return 0;
+    id<MTLCommandBuffer> gate = new_command_buffer(queue, 1, @"fg-frame-order");
+    if (!gate) return 0;
+    u64 prior = queue_order_seq;
+    u64 prior_release = fg_release_seq;
+    u64 release = ++fg_release_seq;
+    u64 qseq = ++queue_order_seq;
+    frame.release = release;
+    frame.done_val = ++ap_done_seq;
+    frame.stats = stats_enabled();
+    frame.committed = CACurrentMediaTime();
+    frame.prev_committed = last_commit_at;
+    last_commit_at = frame.committed;
+    [gate encodeWaitForEvent:fg_release_ev value:release];
+    [gate encodeSignalEvent:queue_order_event value:qseq];
+    [gate addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusError) {
+            fg_frame_error(done);
+            [fg_release_ev notifyListener:fg_listener atValue:release block:^(id<MTLSharedEvent> ev, u64 value) {
+                (void)ev;
+                (void)value;
+                bump_shared_event(queue_order_event, qseq);
+            }];
+        }
+    }];
+    [gate commit];
+    void (^start)(void) = ^{
+        if (frame.snapshot) {
+            dispatch_group_notify(frame.snapshot->finished, fg_encode_queue, ^{ fg_frame_start(frame); });
+        } else {
+            fg_frame_start(frame);
+        }
+    };
+    void (^after_inputs)(void) = ^{
+        if (fg_release_ev.signaledValue >= prior_release) {
+            start();
+        } else {
+            [fg_release_ev notifyListener:fg_listener atValue:prior_release block:^(id<MTLSharedEvent> ev, u64 value) {
+                (void)ev;
+                (void)value;
+                start();
+            }];
+        }
+    };
+    if (queue_order_event.signaledValue >= prior) {
+        dispatch_async(fg_encode_queue, after_inputs);
+    } else {
+        [queue_order_event notifyListener:fg_listener atValue:prior block:^(id<MTLSharedEvent> ev, u64 value) {
+            (void)ev;
+            (void)value;
+            after_inputs();
+        }];
+    }
+    return 1;
+}
+#endif
 
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
@@ -3836,246 +4247,96 @@ static NTSTATUS present(void *p)
             fit_layer();
         }
         u64 asked = now_ns();
-        u64 prev_p = atomic_exchange_explicit(&fg_present_prev_ns, asked, memory_order_relaxed);
-        u64 ema_us = atomic_load_explicit(&fg_present_ema_us, memory_order_relaxed);
-        if (prev_p > 0 && asked > prev_p) {
-            u64 dt_us = (asked - prev_p) / 1000;
-            if (dt_us > 500000) dt_us = 500000;
-            ema_us = (ema_us == 0) ? dt_us : (ema_us * 3 + dt_us) / 4;
-            atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
-        }
+        id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
+        id<MTLTexture> overlay = a->overlay ? OBJ(a->overlay) : nil;
+        id<MTLRenderPipelineState> pipeline = src ? make_present_pipeline() : nil;
+        if (!pipeline && fps_overlay_enabled()) make_present_pipeline();
+        id<CAMetalDrawable> drawable = nil;
+        int snapshot_taken = 0;
 #if MACBOX_HAVE_MFX_FG
         if (@available(macOS 26.0, *)) {
-            if (async_present_enabled() && mfx_fg_enabled && mfx_fg_ok && a->texture
-                && !(a->refit & 1ull)
-                && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                && ap_ensure_started()) {
-                id<MTLTexture> asrc = OBJ(a->texture);
-                id<MTLRenderPipelineState> apipe = asrc ? make_present_pipeline() : nil;
-                if (asrc && apipe) {
-                    pthread_mutex_lock(&submit_lock);
-                    if (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                        && fg_depth_r32f && fg_motion_snap) {
-                        NSUInteger in_w = fg_snap_w, in_h = fg_snap_h;
-                        NSUInteger out_w = asrc.width, out_h = asrc.height;
-                        id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
-                            asrc.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
-                            MTLPixelFormatInvalid, asrc.pixelFormat,
-                            in_w, in_h, out_w, out_h);
-                        MTLTextureUsage col_u = fg ? (MTLTextureUsageShaderRead | fg.colorTextureUsage) : 0;
-                        MTLTextureUsage out_u = fg ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage) : 0;
-                        int prev_matches = fg
-                            && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
-                            && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage
-                            && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                            && fg_prev_color != nil
-                            && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
-                            && fg_prev_fmt == (u64)asrc.pixelFormat
-                            && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                        if (prev_matches) {
-                            int slot = (int)(fg_async_seq & 1ull);
-                            NSMutableArray *fg_retain = [NSMutableArray new];
-                            id<MTLTexture> cur_c = mfx_ensure_private_tex(
-                                &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
-                                out_w, out_h, asrc.pixelFormat, col_u, fg_retain);
-                            id<MTLTexture> out_c = (slot == 0)
-                                ? mfx_ensure_private_tex(
-                                    &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
-                                    out_w, out_h, asrc.pixelFormat, out_u, fg_retain)
-                                : mfx_ensure_private_tex(
-                                    &fg_interp_out2, &fg_out2_w, &fg_out2_h, &fg_out2_fmt, &fg_out2_usage,
-                                    out_w, out_h, asrc.pixelFormat, out_u, fg_retain);
-                            id<MTLTexture> ov_src = (a->overlay && overlay_pipeline) ? OBJ(a->overlay) : nil;
-                            id<MTLTexture> ov_c = nil;
-                            if (ov_src) {
-                                ov_c = mfx_ensure_private_tex(
-                                    &fg_ov_ring[slot], &fg_ov_w[slot], &fg_ov_h[slot],
-                                    &fg_ov_fmt[slot], &fg_ov_usage[slot],
-                                    ov_src.width, ov_src.height, ov_src.pixelFormat,
-                                    MTLTextureUsageShaderRead, fg_retain);
-                            }
-                            if (cur_c && out_c && (!ov_src || ov_c)) {
-                                atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
-                                fg_snap_w = 0;
-                                fg_snap_h = 0;
-                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
-
-                                u64 now_fg = now_ns();
-                                double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
-                                    ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
-                                fg_prev_time_ns = now_fg;
-                                fg_update_pace_base(elapsed_s);
-                                float dt = (fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
-                                if (dt < 0.004f) dt = 0.004f;
-                                if (dt > 0.25f) dt = 0.25f;
-                                double pace_dt = fg_pace_hold();
-
-                                float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
-                                float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
-                                float near_p = (isfinite(fg_snap_near) && fg_snap_near > 0.0f) ? fg_snap_near : 0.1f;
-                                float far_p = (isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
-                                float fov_d = (isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
-
-                                id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-async");
-                                if (queue_order_event && queue_order_seq > 0) {
-                                    [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
-                                }
-                                u64 slot_wait_val = ap_slot_done_val[slot];
-                                if (ap_slot_done_val[slot] > 0) {
-                                    [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
-                                }
-                                id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
-                                if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
-                                rfence_armed = 0;
-                                render_barrier_pending = 0;
-                                [fg_blit copyFromTexture:asrc sourceSlice:0 sourceLevel:0
-                                            sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
-                                               toTexture:cur_c destinationSlice:0 destinationLevel:0
-                                       destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                if (ov_src && ov_c) {
-                                    [fg_blit copyFromTexture:ov_src sourceSlice:0 sourceLevel:0
-                                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                                  sourceSize:MTLSizeMake(ov_src.width, ov_src.height, 1)
-                                                   toTexture:ov_c destinationSlice:0 destinationLevel:0
-                                           destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                }
-                                [fg_blit updateFence:fence];
-                                [fg_blit endEncoding];
-
-                                fg.colorTexture = cur_c;
-                                fg.prevColorTexture = fg_prev_color;
-                                fg.depthTexture = fg_depth_r32f;
-                                fg.motionTexture = fg_motion_snap;
-                                fg.uiTexture = nil;
-                                fg.uiTextureComposited = NO;
-                                fg.outputTexture = out_c;
-                                fg.motionVectorScaleX = mv_sx;
-                                fg.motionVectorScaleY = mv_sy;
-                                fg.jitterOffsetX = 0.0f;
-                                fg.jitterOffsetY = 0.0f;
-                                fg.deltaTime = dt;
-                                fg.nearPlane = near_p;
-                                fg.farPlane = far_p;
-                                fg.fieldOfView = fov_d;
-                                fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
-                                fg.depthReversed = fg_snap_depth_rev ? YES : NO;
-                                fg.fence = fence;
-                                [fg encodeToCommandBuffer:cb_interp];
-                                fg.colorTexture = nil;
-                                fg.prevColorTexture = nil;
-                                fg.depthTexture = nil;
-                                fg.motionTexture = nil;
-                                fg.uiTexture = nil;
-                                fg.outputTexture = nil;
-                                fg_need_reset = 0;
-
-                                u64 fg_seq = ++fg_interp_count;
-                                if (fg_seq == 1) {
-                                    fprintf(stderr,
-                                            "macbox_metal: MetalFX Frame Generation active (async present, world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f)\n",
-                                            (unsigned long)out_w, (unsigned long)out_h, (unsigned long)asrc.pixelFormat,
-                                            (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy);
-                                }
-
-                                u64 ready_val = ++ap_ready_seq;
-                                u64 done_val = ++ap_done_seq;
-                                ap_slot_done_val[slot] = done_val;
-                                [cb_interp encodeSignalEvent:ap_ready_ev value:ready_val];
-                                u64 fg_qseq = queue_order_event ? ++queue_order_seq : 0;
-                                if (fg_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_qseq];
-
-                                [fg_retain addObject:fg];
-                                int st_on = stats_enabled();
-                                u64 shown = a->frame;
-                                double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
-                                last_commit_at = committed;
-                                [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                    (void)fg_retain;
-                                    if (done.status == MTLCommandBufferStatusError) {
-                                        if (error_word) atomic_fetch_add(error_word, 1);
-                                        gpu_error(done.error);
-                                        if (fg_qseq > 0) bump_shared_event(queue_order_event, fg_qseq);
-                                        bump_shared_event(ap_ready_ev, ready_val);
-                                        static _Atomic u64 fgsaid;
-                                        if (atomic_fetch_add(&fgsaid, 1) < 4) {
-                                            fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
-                                                    (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
-                                            log_encoder_infos(done.error);
-                                        }
-                                    } else if (done.status == MTLCommandBufferStatusCompleted
-                                               && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-                                        fg_note_title_frame(done);
-                                        if (st_on) note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
-                                        if (gpu_word) {
-                                            u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
-                                            atomic_fetch_add(gpu_word, cb_ns);
-                                        }
-                                    }
-                                }];
-                                attach_residency(cb_interp);
-                                [cb_interp commit];
-
-                                // 3-slot color ring rotation: prev <- curr <- spare <- old prev.
-                                id<MTLTexture> old_prev = fg_prev_color;
-                                u64 op_w = fg_prev_w, op_h = fg_prev_h, op_f = fg_prev_fmt, op_u = fg_prev_usage;
-                                fg_prev_color = fg_curr_color; fg_prev_w = fg_curr_w; fg_prev_h = fg_curr_h; fg_prev_fmt = fg_curr_fmt; fg_prev_usage = fg_curr_usage;
-                                fg_curr_color = fg_spare_color; fg_curr_w = fg_spare_w; fg_curr_h = fg_spare_h; fg_curr_fmt = fg_spare_fmt; fg_curr_usage = fg_spare_usage;
-                                fg_spare_color = old_prev; fg_spare_w = op_w; fg_spare_h = op_h; fg_spare_fmt = op_f; fg_spare_usage = op_u;
-                                fg_async_seq++;
-
-                                maintain_residency_on_present(a->frame);
-                                stats_maybe_report_locked();
-                                pthread_mutex_unlock(&submit_lock);
-
-                                struct ap_job job;
-                                job.out_c = out_c;
-                                job.cur_c = cur_c;
-                                job.ov_c = ov_c;
-                                job.pipe = apipe;
-                                job.ready_val = ready_val;
-                                job.done_val = done_val;
-                                job.wait_val = slot_wait_val;
-                                job.pace_dt = pace_dt;
-                                ap_enqueue(job);
-
-                                a->waited_ns = 0;
-                                a->width = (u64)layer.drawableSize.width;
-                                a->height = (u64)layer.drawableSize.height;
-                                a->cpu_ns = now_ns() - start;
-                                a->ok = 1;
-                                return 0;
-                            }
-                        }
+            if (mfx_fg_enabled && mfx_fg_ok && pipeline) {
+                int async = async_present_enabled() && !(a->refit & 1ull);
+                id<CAMetalDrawable> generated = nil;
+                if (!async) {
+                    if (atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                        && atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire) <= 2)
+                        generated = [layer nextDrawable];
+                    drawable = [layer nextDrawable];
+                    if (!drawable) {
+                        drawable = generated;
+                        generated = nil;
                     }
-                    pthread_mutex_unlock(&submit_lock);
                 }
+                pthread_mutex_lock(&submit_lock);
+                enum fg_snap_producer producer = fg_snap_producer_for(fg_snap_owner, fg_present_frame);
+                if (!gpu_dead() && (async || drawable)
+                    && (producer != FG_SNAP_NONE || fg_release_ev.signaledValue < fg_release_seq)) {
+                    CGSize size = layer.drawableSize;
+                    struct fg_frame frame = {
+                        .world = src, .overlay = overlay_pipeline ? overlay : nil, .pipe = pipeline,
+                        .generated = generated, .real = drawable, .producer = producer,
+                        .frame = a->frame, .order = fg_present_frame + 1, .present_ns = asked,
+                        .compute_serial = producer != FG_SNAP_NONE
+                            ? atomic_load_explicit(&last_compute_serial, memory_order_relaxed) : 0,
+                        .mv_sx = fg_mv_sx, .mv_sy = fg_mv_sy, .near_plane = 0.1f, .far_plane = 1000.0f,
+                        .fov = 60.0f, .depth_reversed = 1, .async = async,
+                    };
+                    if (producer == FG_SNAP_TITLE) {
+                        frame.snapshot = fg_snap_completion;
+                        frame.depth = fg_depth_r32f;
+                        frame.motion = fg_motion_snap;
+                        frame.mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
+                        frame.mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
+                        frame.near_plane = isfinite(fg_snap_near) && fg_snap_near > 0.0f ? fg_snap_near : 0.1f;
+                        frame.far_plane = isfinite(fg_snap_far) && fg_snap_far > frame.near_plane ? fg_snap_far : 1000.0f;
+                        frame.fov = isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f ? fg_snap_fov : 60.0f;
+                        frame.dt = fg_snap_dt;
+                        frame.reset = fg_snap_reset;
+                        frame.depth_reversed = fg_snap_depth_rev;
+                    }
+                    if (fg_schedule_frame(frame)) {
+                        fg_snap_take();
+                        maintain_residency_on_present(a->frame);
+                        stats_maybe_report_locked();
+                        pthread_mutex_unlock(&submit_lock);
+                        a->width = size.width;
+                        a->height = size.height;
+                        a->waited_ns = async ? 0 : now_ns() - asked;
+                        a->cpu_ns = now_ns() - start;
+                        a->ok = 1;
+                        return 0;
+                    }
+                }
+                fg_snap_take();
+                snapshot_taken = 1;
+                pthread_mutex_unlock(&submit_lock);
             }
         }
 #endif
         ap_drain();
-        int inflight = atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire);
-        // Steady-state 2x FG commits 2 drawables per frame (interp + paced real), so
-        // `inflight == 2` is normal while the previous frame executes on GPU. Allow
-        // `inflight == 2` up to 115 ms (~8.7 base FPS) so heavy 85-105 ms scenes keep
-        // continuous 2x FG without 1-on/1-off oscillation, while still backing off above
-        // 115 ms before `[layer nextDrawable]` blocks the single submit thread long enough
-        // to starve the GPU (`gpu_gap`) and trigger AGX downclocking.
-        int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
-                       && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                       && (inflight <= 1 || (inflight == 2 && ema_us < 115000)));
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
+        pthread_mutex_lock(&submit_lock);
+        if (mfx_fg_enabled && mfx_fg_ok && !snapshot_taken) fg_snap_take();
         if (!drawable) {
-            drawable_interp = nil;
+            pthread_mutex_unlock(&submit_lock);
             a->cpu_ns = now_ns() - start;
             return 0;
         }
         id<MTLTexture> target = drawable.texture;
-        id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
+        if (gpu_dead()) {
+            pthread_mutex_unlock(&submit_lock);
+            a->ok = 0;
+            return 0;
+        }
+        id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
+        if (!commands) {
+            pthread_mutex_unlock(&submit_lock);
+            a->cpu_ns = now_ns() - start;
+            a->ok = 0;
+            return 0;
+        }
         MTLViewport vp;
         MTLScissorRect sc;
         int letterboxed = 0;
@@ -4083,8 +4344,6 @@ static NTSTATUS present(void *p)
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderPipelineState> pipeline = src ? make_present_pipeline() : nil;
-        if (!pipeline && fps_overlay_enabled()) make_present_pipeline();
         if (pipeline) {
             if (letterboxed) {
                 pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -4097,273 +4356,25 @@ static NTSTATUS present(void *p)
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1 + 0.5 * f, 0.25, 0.6 - 0.5 * f, 1.0);
         }
-        // Encoded and committed under the submit lock: Metal orders a fence's
-        // waits and updates as they are encoded, so a command buffer must
-        // be committed in the order its fence waits were encoded, or one
-        // waits for an update committed after it and the queue stalls.
-        pthread_mutex_lock(&submit_lock);
-        if (gpu_dead()) {
+        if (queue_order_seq > 0) [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+        fg_wait_for_input_reads(commands);
+        if (ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq)
+            [commands encodeWaitForEvent:ap_done_ev value:ap_done_seq];
+        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) {
             pthread_mutex_unlock(&submit_lock);
+            a->cpu_ns = now_ns() - start;
             a->ok = 0;
             return 0;
         }
-        id<MTLTexture> present_src = src;
-        int fg_seeded_this_frame = 0;
-        int fg_paced_real = 0;
-        double fg_pace_dt = 0.0;
-        id<MTLTexture> fg_seed_dst = nil;
-        if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
-            int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
-            NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
-            fg_snap_w = 0;
-            fg_snap_h = 0;
-            if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
-#if MACBOX_HAVE_MFX_FG
-                if (@available(macOS 26.0, *)) {
-                    NSUInteger in_w = snap_w, in_h = snap_h;
-                    NSUInteger out_w = src.width, out_h = src.height;
-                    id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
-                        src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
-                        MTLPixelFormatInvalid, src.pixelFormat,
-                        in_w, in_h, out_w, out_h);
-                    if (fg
-                        && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
-                        && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage) {
-                        MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
-                        MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage;
-                        int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                            && fg_prev_color != nil
-                            && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
-                            && fg_prev_fmt == (u64)src.pixelFormat
-                            && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                        if (!prev_matches || !drawable_interp) {
-                            id<MTLTexture> seed = mfx_ensure_private_tex(
-                                &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
-                                out_w, out_h, src.pixelFormat, col_u, nil);
-                            if (seed) {
-                                fg_seed_dst = seed;
-                                fg_seeded_this_frame = 1;
-                                atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
-                                fg_need_reset = 1;
-                                fg_prev_time_ns = now_ns();
-                            } else {
-                                atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
-                                fg_need_reset = 1;
-                            }
-                            drawable_interp = nil;
-                        } else {
-                            NSMutableArray *fg_retain = [NSMutableArray new];
-                            id<MTLTexture> cur_c = mfx_ensure_private_tex(
-                                &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
-                                out_w, out_h, src.pixelFormat, col_u, fg_retain);
-                            id<MTLTexture> out_c = mfx_ensure_private_tex(
-                                &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
-                                out_w, out_h, src.pixelFormat, out_u, fg_retain);
-                            if (cur_c && out_c) {
-                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
-
-                                u64 now_fg = now_ns();
-                                double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
-                                    ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
-                                fg_prev_time_ns = now_fg;
-                                fg_update_pace_base(elapsed_s);
-                                float dt = (fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
-                                if (dt < 0.004f) dt = 0.004f;
-                                if (dt > 0.25f) dt = 0.25f;
-                                double pace_dt = fg_pace_hold();
-
-                                // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
-                                // pixel units and internally scales to outputWidth x outputHeight.
-                                float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
-                                float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
-                                float near_p = (isfinite(fg_snap_near) && fg_snap_near > 0.0f) ? fg_snap_near : 0.1f;
-                                float far_p = (isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
-                                float fov_d = (isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
-
-                                id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-sync");
-                                if (queue_order_event && queue_order_seq > 0) {
-                                    [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
-                                }
-                                id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
-                                if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
-                                rfence_armed = 0;
-                                render_barrier_pending = 0;
-                                [fg_blit copyFromTexture:src sourceSlice:0 sourceLevel:0
-                                            sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
-                                               toTexture:cur_c destinationSlice:0 destinationLevel:0
-                                       destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                [fg_blit updateFence:fence];
-                                [fg_blit endEncoding];
-
-                                fg.colorTexture = cur_c;
-                                fg.prevColorTexture = fg_prev_color;
-                                fg.depthTexture = fg_depth_r32f;
-                                fg.motionTexture = fg_motion_snap;
-                                fg.uiTexture = nil;
-                                fg.uiTextureComposited = NO;
-                                fg.outputTexture = out_c;
-                                fg.motionVectorScaleX = mv_sx;
-                                fg.motionVectorScaleY = mv_sy;
-                                // `src` at present() has already been de-jittered by K_TEMPORAL_UPSCALE
-                                // (MTLFXTemporalScaler), so pass 0 jitter to MTLFXFrameInterpolator.
-                                fg.jitterOffsetX = 0.0f;
-                                fg.jitterOffsetY = 0.0f;
-                                fg.deltaTime = dt;
-                                fg.nearPlane = near_p;
-                                fg.farPlane = far_p;
-                                fg.fieldOfView = fov_d;
-                                fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
-                                fg.depthReversed = fg_snap_depth_rev ? YES : NO;
-                                fg.fence = fence;
-                                [fg encodeToCommandBuffer:cb_interp];
-                                fg.colorTexture = nil;
-                                fg.prevColorTexture = nil;
-                                fg.depthTexture = nil;
-                                fg.motionTexture = nil;
-                                fg.uiTexture = nil;
-                                fg.outputTexture = nil;
-                                fg_need_reset = 0;
-
-                                u64 fg_seq = ++fg_interp_count;
-                                if (fg_seq == 1) {
-                                    fprintf(stderr,
-                                            "macbox_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, drawable=%lux%lu)\n",
-                                            (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
-                                            (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
-                                            (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
-                                }
-
-                                id<MTLTexture> itarget = drawable_interp.texture;
-                                MTLViewport ivp;
-                                MTLScissorRect isc;
-                                int iletterboxed = 0;
-                                present_fit_rect(out_c, itarget, &ivp, &isc, &iletterboxed);
-                                MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
-                                ipass.colorAttachments[0].texture = itarget;
-                                ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                                if (iletterboxed) {
-                                    ipass.colorAttachments[0].loadAction = MTLLoadActionClear;
-                                    ipass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-                                } else {
-                                    ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                                }
-                                id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
-                                if (error_info_level() > 0) ienc.label = @"fg-present";
-                                [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                                if (iletterboxed) {
-                                    [ienc setViewport:ivp];
-                                    [ienc setScissorRect:isc];
-                                }
-                                [ienc setRenderPipelineState:pipeline];
-                                [ienc setFragmentTexture:out_c atIndex:0];
-                                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                if (a->overlay && overlay_pipeline) {
-                                    [ienc setRenderPipelineState:overlay_pipeline];
-                                    [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                }
-                                if (fps_overlay_enabled() && fps_hud_pipeline) {
-                                    struct fps_hud_uniform ihud;
-                                    fill_fps_hud(&ihud, (float)ivp.width, (float)ivp.height, 2, 1);
-                                    [ienc setRenderPipelineState:fps_hud_pipeline];
-                                    [ienc setVertexBytes:&ihud length:sizeof(ihud) atIndex:0];
-                                    [ienc setFragmentBytes:&ihud length:sizeof(ihud) atIndex:0];
-                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                                }
-                                [ienc endEncoding];
-
-                                u64 fg_sync_qseq = queue_order_event ? ++queue_order_seq : 0;
-                                if (fg_sync_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_sync_qseq];
-                                [fg_retain addObject:fg];
-                                [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                    (void)fg_retain;
-                                    if (done.status == MTLCommandBufferStatusError) {
-                                        if (error_word) atomic_fetch_add(error_word, 1);
-                                        gpu_error(done.error);
-                                        if (fg_sync_qseq > 0) bump_shared_event(queue_order_event, fg_sync_qseq);
-                                        static _Atomic u64 fgsaid;
-                                        if (atomic_fetch_add(&fgsaid, 1) < 4) {
-                                            fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
-                                                    (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
-                                            log_encoder_infos(done.error);
-                                        }
-                                    } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                                               && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-                                        u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
-                                        atomic_fetch_add(gpu_word, cb_ns);
-                                    }
-                                }];
-                                track_drawable_gpu(cb_interp);
-                                fgp_watch(drawable_interp, 1, 0.0);
-                                [cb_interp presentDrawable:drawable_interp];
-                                attach_residency(cb_interp);
-                                [cb_interp commit];
-
-                                // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
-                                // and present the already-copied `cur_c` as the paced real frame.
-                                present_src = cur_c;
-                                id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
-                                u64 tmp_u;
-                                tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
-                                tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
-                                tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
-                                tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
-
-                                fg_paced_real = 1;
-                                fg_pace_dt = pace_dt;
-                                drawable_interp = nil;
-                            } else {
-                                drawable_interp = nil;
-                            }
-                        }
-                    } else {
-                        drawable_interp = nil;
-                    }
-                } else {
-                    drawable_interp = nil;
-                }
-#else
-                (void)snap_w; (void)snap_h;
-                drawable_interp = nil;
-#endif
-            } else {
-                // Frames without a temporal depth/MV snapshot (e.g. menus): reset history.
-                atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
-                fg_need_reset = 1;
-                drawable_interp = nil;
-            }
-        }
-        id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
-        if (queue_order_event && queue_order_seq > 0) {
-            [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
-        }
-        int pres_fence_armed = 0;
-        if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
-            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
-            id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
-            if (error_info_level() > 0) sblit.label = @"present-seed-blit";
-            [sblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
-                      sourceOrigin:MTLOriginMake(0, 0, 0)
-                        sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
-                         toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
-                 destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [sblit updateFence:fence];
-            [sblit endEncoding];
-            pres_fence_armed = 1;
-        }
-        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (error_info_level() > 0) encoder.label = @"present-render";
-        // Cross-CB ordering is handled by `queue_order_event`; only wait on the
-        // intra-CB `fence` when `present-seed-blit` ran in this command buffer.
-        if (pres_fence_armed) [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (letterboxed) {
             [encoder setViewport:vp];
             [encoder setScissorRect:sc];
         }
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:present_src atIndex:0];
+            [encoder setFragmentTexture:src atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
@@ -4373,7 +4384,7 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)vp.width, (float)vp.height, fg_paced_real ? 0 : 1, fg_paced_real);
+            fill_fps_hud(&hud, (float)vp.width, (float)vp.height, 1, 0);
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
@@ -4403,15 +4414,9 @@ static NTSTATUS present(void *p)
                 }
             }
         }];
-        track_drawable_gpu(commands);
-        fgp_watch(drawable, fg_paced_real ? 2 : 0, fg_paced_real ? fg_pace_dt : 0.0);
-        if (mfx_fg_enabled && !fg_paced_real && src && atomic_load_explicit(&fg_prev_ready, memory_order_acquire))
-            atomic_fetch_add(&fgp_fg_skipped, 1);
-        if (fg_paced_real) {
-            [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
-        } else {
-            [commands presentDrawable:drawable];
-        }
+        track_drawable_gpu(commands, 1);
+        fgp_watch(drawable, 0, 0.0);
+        [commands presentDrawable:drawable];
         attach_residency(commands);
         [commands commit];
         maintain_residency_on_present(a->frame);
