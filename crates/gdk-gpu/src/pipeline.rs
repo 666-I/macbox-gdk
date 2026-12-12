@@ -69,7 +69,7 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     cadence: Option<cadence::Cadence>,
     /// Optional embedded shader name extracted only when `MACBOX_SNAP_DIR` is active.
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) debug_name: Option<String>,
     #[cfg(windows)]
     full_hash: [u8; 32],
@@ -194,20 +194,11 @@ impl Shader {
             #[cfg(windows)]
             cadence: cadence::for_shader(stage, &hash, bytes),
             hash,
-            #[cfg(any(windows, test))]
-            debug_name: {
-                #[cfg(windows)]
-                {
-                    if crate::snap::enabled() {
-                        crate::snap::extract_shader_name(bytes)
-                    } else {
-                        None
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
+            #[cfg(windows)]
+            debug_name: if crate::snap::enabled() {
+                crate::snap::extract_shader_name(bytes)
+            } else {
+                None
             },
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
