@@ -3475,14 +3475,21 @@ static id<MTLTexture> mfx_ensure_private_tex(
 // a title has handed over vectors of its own.
 #define FG_FLOW_BLOCK 8u
 #define FG_FLOW_MAX_W 960u
-static id<MTLComputePipelineState> fg_flow_pso[2];
+static id<MTLComputePipelineState> fg_flow_pso[6];
 static int fg_flow_pso_failed;
 static id<MTLTexture> fg_flow_blocks;
 static u64 fg_flow_bw, fg_flow_bh, fg_flow_bfmt, fg_flow_busage;
+static id<MTLTexture> fg_flow_coarse;
+static u64 fg_flow_cw, fg_flow_ch, fg_flow_cfmt, fg_flow_cusage;
+static id<MTLTexture> fg_flow_lum[4]; // grid-size cur, prev; half-size cur, prev
+static u64 fg_flow_lw[4], fg_flow_lh[4], fg_flow_lfmt[4], fg_flow_lusage[4];
 static u64 fg_flow_frames;
 
 struct fg_flow_args {
     uint32_t in_w, in_h, bw, bh;
+    uint32_t w2, h2, cbw, cbh;
+    float div;
+    uint32_t _pad[3];
 };
 
 static int fg_flow_enabled(void)
@@ -3503,81 +3510,154 @@ static void fg_flow_dims(NSUInteger w, NSUInteger h, NSUInteger *in_w, NSUIntege
     *in_h = h / div ? h / div : 1;
 }
 
+// Motion estimate in five passes, all on small luma copies so the cost stays
+// a few milliseconds whatever the presented size:
+//   fg_luma_down   current and previous frame to tone-mapped luma at the
+//                  grid size (box filtered)
+//   fg_luma_half   both again at half the grid size
+//   fg_flow_coarse one threadgroup per 8x8 block of the half-size luma:
+//                  every whole-pixel displacement within +-FG_COARSE_R, the
+//                  block and search window held in threadgroup memory
+//   fg_flow_refine one thread per 8x8 block of the grid-size luma: the best
+//                  of the 3x3 neighbouring coarse vectors, a +-2 pixel
+//                  search around it and a parabolic sub-pixel fit
+//   fg_flow_expand bilinear per-pixel vectors and the constant depth plane
 static int fg_flow_pipelines(void)
 {
-    if (fg_flow_pso[0] && fg_flow_pso[1]) return 1;
+    if (fg_flow_pso[0] && fg_flow_pso[5]) return 1;
     if (fg_flow_pso_failed || !device) return 0;
     static NSString *const src =
         @"#include <metal_stdlib>\n"
         @"using namespace metal;\n"
-        @"struct FgFlowArgs { uint in_w; uint in_h; uint bw; uint bh; };\n"
+        @"struct FgFlowArgs { uint in_w; uint in_h; uint bw; uint bh; uint w2; uint h2; uint cbw; uint cbh; float div; uint p0; uint p1; uint p2; };\n"
         @"constexpr sampler ls(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-        @"static inline float luma(texture2d<float> t, float2 p, float2 inv) {\n"
-        @"    float3 c = max(t.sample(ls, p * inv, level(0.0f)).rgb, 0.0f);\n"
+        @"#define FG_COARSE_R 12\n"
+        @"#define FG_COARSE_W (8 + 2 * FG_COARSE_R)\n"
+        @"#define FG_COARSE_N ((2 * FG_COARSE_R + 1) * (2 * FG_COARSE_R + 1))\n"
+        @"static inline float tl(float3 c) {\n"
+        @"    c = max(c, 0.0f);\n"
         @"    c = c / (1.0f + c);\n"
         @"    return dot(c, float3(0.299f, 0.587f, 0.114f));\n"
         @"}\n"
-        @"// 4x4 box around a pixel centre: four bilinear taps on pixel corners,\n"
-        @"// each the mean of four pixels.\n"
-        @"static inline float luma_box(texture2d<float> t, float2 p, float2 inv) {\n"
-        @"    return 0.25f * (luma(t, p + float2(-0.5f, -0.5f), inv) + luma(t, p + float2(1.5f, -0.5f), inv)\n"
-        @"                  + luma(t, p + float2(-0.5f, 1.5f), inv) + luma(t, p + float2(1.5f, 1.5f), inv));\n"
+        @"kernel void fg_luma_down(\n"
+        @"    texture2d<float> src [[texture(0)]],\n"
+        @"    texture2d<float, access::write> dst [[texture(1)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.in_w || gid.y >= a.in_h) return;\n"
+        @"    float2 inv = 1.0f / float2(float(src.get_width()), float(src.get_height()));\n"
+        @"    float2 c = (float2(gid) + 0.5f) * a.div;\n"
+        @"    float o = 0.25f * a.div;\n"
+        @"    float l = tl(src.sample(ls, (c + float2(-o, -o)) * inv, level(0.0f)).rgb)\n"
+        @"            + tl(src.sample(ls, (c + float2( o, -o)) * inv, level(0.0f)).rgb)\n"
+        @"            + tl(src.sample(ls, (c + float2(-o,  o)) * inv, level(0.0f)).rgb)\n"
+        @"            + tl(src.sample(ls, (c + float2( o,  o)) * inv, level(0.0f)).rgb);\n"
+        @"    dst.write(float4(0.25f * l), gid);\n"
         @"}\n"
-        @"static inline float sad(texture2d<float> cur, texture2d<float> prev, float2 base, float2 d, float2 inv) {\n"
+        @"kernel void fg_luma_half(\n"
+        @"    texture2d<float> src [[texture(0)]],\n"
+        @"    texture2d<float, access::write> dst [[texture(1)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.w2 || gid.y >= a.h2) return;\n"
+        @"    float2 inv = 1.0f / float2(float(a.in_w), float(a.in_h));\n"
+        @"    dst.write(src.sample(ls, (float2(gid) * 2.0f + 1.0f) * inv, level(0.0f)), gid);\n"
+        @"}\n"
+        @"kernel void fg_flow_coarse(\n"
+        @"    texture2d<float, access::read> cur [[texture(0)]],\n"
+        @"    texture2d<float, access::read> prev [[texture(1)]],\n"
+        @"    texture2d<float, access::write> out [[texture(2)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 tg [[threadgroup_position_in_grid]],\n"
+        @"    uint li [[thread_index_in_threadgroup]])\n"
+        @"{\n"
+        @"    threadgroup float cb[64];\n"
+        @"    threadgroup float pw[FG_COARSE_W * FG_COARSE_W];\n"
+        @"    threadgroup atomic_uint best;\n"
+        @"    int2 base = int2(tg) * 8;\n"
+        @"    int2 mx = int2(int(a.w2) - 1, int(a.h2) - 1);\n"
+        @"    if (li < 64u) cb[li] = cur.read(uint2(clamp(base + int2(int(li % 8u), int(li / 8u)), int2(0), mx))).r;\n"
+        @"    for (uint k = li; k < uint(FG_COARSE_W * FG_COARSE_W); k += 256u) {\n"
+        @"        int2 p = base - FG_COARSE_R + int2(int(k % uint(FG_COARSE_W)), int(k / uint(FG_COARSE_W)));\n"
+        @"        pw[k] = prev.read(uint2(clamp(p, int2(0), mx))).r;\n"
+        @"    }\n"
+        @"    if (li == 0u) atomic_store_explicit(&best, 0xffffffffu, memory_order_relaxed);\n"
+        @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        @"    const uint centre = uint(FG_COARSE_R * (2 * FG_COARSE_R + 1) + FG_COARSE_R);\n"
+        @"    for (uint c = li; c < uint(FG_COARSE_N); c += 256u) {\n"
+        @"        uint dx = c % uint(2 * FG_COARSE_R + 1), dy = c / uint(2 * FG_COARSE_R + 1);\n"
+        @"        float s = 0.0f;\n"
+        @"        for (uint j = 0u; j < 8u; j++) {\n"
+        @"            for (uint i = 0u; i < 8u; i++) s += fabs(cb[j * 8u + i] - pw[(j + dy) * uint(FG_COARSE_W) + i + dx]);\n"
+        @"        }\n"
+        @"        // Zero motion is biased and ranked first, so flat or still\n"
+        @"        // blocks stay still on ties.\n"
+        @"        uint rank = c == centre ? 0u : c + 1u;\n"
+        @"        if (c == centre) s *= 0.95f;\n"
+        @"        uint q = min(uint(s * 32768.0f), 0x3fffffu);\n"
+        @"        atomic_fetch_min_explicit(&best, (q << 10) | rank, memory_order_relaxed);\n"
+        @"    }\n"
+        @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        @"    if (li == 0u && tg.x < a.cbw && tg.y < a.cbh) {\n"
+        @"        uint rank = atomic_load_explicit(&best, memory_order_relaxed) & 0x3ffu;\n"
+        @"        uint c = rank == 0u ? centre : rank - 1u;\n"
+        @"        float2 d = float2(float(int(c % uint(2 * FG_COARSE_R + 1)) - FG_COARSE_R),\n"
+        @"                          float(int(c / uint(2 * FG_COARSE_R + 1)) - FG_COARSE_R));\n"
+        @"        out.write(float4(d, 0.0f, 0.0f), tg);\n"
+        @"    }\n"
+        @"}\n"
+        @"static inline float sad8(texture2d<float, access::read> cur, texture2d<float, access::read> prev, int2 base, int2 d, int2 mx) {\n"
         @"    float s = 0.0f;\n"
         @"    for (int j = 0; j < 8; j++) {\n"
         @"        for (int i = 0; i < 8; i++) {\n"
-        @"            float2 p = base + float2(float(i), float(j)) + 0.5f;\n"
-        @"            s += fabs(luma(cur, p, inv) - luma(prev, p + d, inv));\n"
+        @"            int2 p = base + int2(i, j);\n"
+        @"            s += fabs(cur.read(uint2(clamp(p, int2(0), mx))).r - prev.read(uint2(clamp(p + d, int2(0), mx))).r);\n"
         @"        }\n"
         @"    }\n"
         @"    return s;\n"
         @"}\n"
-        @"// Coarse cost: 4x4 box-filtered samples on a 4-pixel lattice over the\n"
-        @"// 16x16 window centred on the block, so the cost surface is smooth\n"
-        @"// enough for a 4-pixel search lattice and the window wide enough that\n"
-        @"// chance matches do not win.\n"
-        @"static inline float sad_coarse(texture2d<float> cur, texture2d<float> prev, float2 base, float2 d, float2 inv) {\n"
-        @"    float s = 0.0f;\n"
-        @"    for (int j = -4; j < 12; j += 4) {\n"
-        @"        for (int i = -4; i < 12; i += 4) {\n"
-        @"            float2 p = base + float2(float(i), float(j)) + 0.5f;\n"
-        @"            s += fabs(luma_box(cur, p, inv) - luma_box(prev, p + d, inv));\n"
-        @"        }\n"
-        @"    }\n"
-        @"    return s;\n"
+        @"static inline float subpx(float m, float c, float p) {\n"
+        @"    float den = m - 2.0f * c + p;\n"
+        @"    return den > 1e-6f ? clamp(0.5f * (m - p) / den, -0.5f, 0.5f) : 0.0f;\n"
         @"}\n"
-        @"kernel void fg_flow_block(\n"
-        @"    texture2d<float> cur [[texture(0)]],\n"
-        @"    texture2d<float> prev [[texture(1)]],\n"
-        @"    texture2d<float, access::write> blocks [[texture(2)]],\n"
+        @"kernel void fg_flow_refine(\n"
+        @"    texture2d<float, access::read> cur [[texture(0)]],\n"
+        @"    texture2d<float, access::read> prev [[texture(1)]],\n"
+        @"    texture2d<float, access::read> coarse [[texture(2)]],\n"
+        @"    texture2d<float, access::write> blocks [[texture(3)]],\n"
         @"    constant FgFlowArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
         @"    if (gid.x >= a.bw || gid.y >= a.bh) return;\n"
-        @"    float2 inv = 1.0f / float2(float(a.in_w), float(a.in_h));\n"
-        @"    float2 base = float2(gid) * 8.0f;\n"
-        @"    // Coarse search on a 4-pixel lattice, biased toward zero so flat or\n"
-        @"    // static regions stay still.\n"
-        @"    float best = sad_coarse(cur, prev, base, float2(0.0f), inv) * 0.95f;\n"
-        @"    float2 bd = float2(0.0f);\n"
-        @"    for (int y = -32; y <= 32; y += 4) {\n"
-        @"        for (int x = -32; x <= 32; x += 4) {\n"
-        @"            float s = sad_coarse(cur, prev, base, float2(float(x), float(y)), inv);\n"
-        @"            if (s < best) { best = s; bd = float2(float(x), float(y)); }\n"
-        @"        }\n"
-        @"    }\n"
-        @"    // Refine to whole pixels around the coarse match with the full block.\n"
-        @"    float2 c = bd;\n"
-        @"    best = sad(cur, prev, base, c, inv) * (all(c == 0.0f) ? 0.95f : 1.0f);\n"
-        @"    for (int y = -3; y <= 3; y++) {\n"
-        @"        for (int x = -3; x <= 3; x++) {\n"
-        @"            float2 d = c + float2(float(x), float(y));\n"
-        @"            float s = sad(cur, prev, base, d, inv);\n"
+        @"    int2 base = int2(gid) * 8;\n"
+        @"    int2 mx = int2(int(a.in_w) - 1, int(a.in_h) - 1);\n"
+        @"    int2 cmx = int2(int(a.cbw) - 1, int(a.cbh) - 1);\n"
+        @"    int2 cg = int2(gid) / 2;\n"
+        @"    float best = sad8(cur, prev, base, int2(0), mx) * 0.95f;\n"
+        @"    int2 bd = int2(0);\n"
+        @"    for (int j = -1; j <= 1; j++) {\n"
+        @"        for (int i = -1; i <= 1; i++) {\n"
+        @"            int2 d = int2(2.0f * coarse.read(uint2(clamp(cg + int2(i, j), int2(0), cmx))).xy);\n"
+        @"            if (all(d == bd)) continue;\n"
+        @"            float s = sad8(cur, prev, base, d, mx);\n"
         @"            if (s < best) { best = s; bd = d; }\n"
         @"        }\n"
         @"    }\n"
-        @"    blocks.write(float4(bd, 0.0f, 0.0f), gid);\n"
+        @"    int2 c = bd;\n"
+        @"    for (int j = -2; j <= 2; j++) {\n"
+        @"        for (int i = -2; i <= 2; i++) {\n"
+        @"            int2 d = c + int2(i, j);\n"
+        @"            if (all(d == c)) continue;\n"
+        @"            float s = sad8(cur, prev, base, d, mx);\n"
+        @"            if (s < best) { best = s; bd = d; }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    float s0 = sad8(cur, prev, base, bd, mx);\n"
+        @"    float fx = subpx(sad8(cur, prev, base, bd - int2(1, 0), mx), s0, sad8(cur, prev, base, bd + int2(1, 0), mx));\n"
+        @"    float fy = subpx(sad8(cur, prev, base, bd - int2(0, 1), mx), s0, sad8(cur, prev, base, bd + int2(0, 1), mx));\n"
+        @"    blocks.write(float4(float2(bd) + float2(fx, fy), 0.0f, 0.0f), gid);\n"
         @"}\n"
         @"kernel void fg_flow_expand(\n"
         @"    texture2d<float> blocks [[texture(0)]],\n"
@@ -3594,18 +3674,29 @@ static int fg_flow_pipelines(void)
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-    NSString *names[2] = { @"fg_flow_block", @"fg_flow_expand" };
-    for (int i = 0; i < 2; i++) {
+    NSString *names[6] = { @"fg_luma_down", @"fg_luma_half", @"fg_flow_coarse",
+                           @"fg_flow_refine", @"fg_flow_expand", @"fg_luma_down" };
+    for (int i = 0; i < 6; i++) {
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
         fg_flow_pso[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
     }
-    if (!fg_flow_pso[0] || !fg_flow_pso[1]) {
+    if (!fg_flow_pso[0] || !fg_flow_pso[1] || !fg_flow_pso[2] || !fg_flow_pso[3] || !fg_flow_pso[4]
+        || fg_flow_pso[2].maxTotalThreadsPerThreadgroup < 256) {
         fg_flow_pso_failed = 1;
         fprintf(stderr, "macbox_metal: fg_flow pipeline failed: %s\n",
                 err.localizedDescription.UTF8String ?: "?");
         return 0;
     }
     return 1;
+}
+
+static void fg_flow_dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
+                             NSUInteger w, NSUInteger h)
+{
+    [enc setComputePipelineState:pso];
+    [enc dispatchThreadgroups:MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
 }
 
 // Encodes the motion estimate of `cur` against `prev` into `dst_d` (R32Float)
@@ -3615,30 +3706,64 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
                           id<MTLTexture> dst_d, id<MTLTexture> dst_m,
                           NSUInteger in_w, NSUInteger in_h, NSMutableArray *retain, int use_fence)
 {
-    if (!fg_flow_pipelines()) return 0;
-    NSUInteger bw = (in_w + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
-    NSUInteger bh = (in_h + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
-    id<MTLTexture> blocks = mfx_ensure_private_tex(
-        &fg_flow_blocks, &fg_flow_bw, &fg_flow_bh, &fg_flow_bfmt, &fg_flow_busage,
-        bw, bh, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, retain);
-    if (!blocks) return 0;
-    struct fg_flow_args fa = { (uint32_t)in_w, (uint32_t)in_h, (uint32_t)bw, (uint32_t)bh };
+    if (!fg_flow_pipelines() || in_w < 16 || in_h < 16) return 0;
+    NSUInteger w2 = in_w / 2, h2 = in_h / 2;
+    NSUInteger bw = (in_w + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK, bh = (in_h + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
+    NSUInteger cbw = (w2 + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK, cbh = (h2 + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
+    MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> lum[4];
+    for (int i = 0; i < 4; i++) {
+        lum[i] = mfx_ensure_private_tex(&fg_flow_lum[i], &fg_flow_lw[i], &fg_flow_lh[i], &fg_flow_lfmt[i],
+                                        &fg_flow_lusage[i], i < 2 ? in_w : w2, i < 2 ? in_h : h2,
+                                        MTLPixelFormatR16Float, rw, retain);
+        if (!lum[i]) return 0;
+    }
+    id<MTLTexture> coarse = mfx_ensure_private_tex(&fg_flow_coarse, &fg_flow_cw, &fg_flow_ch, &fg_flow_cfmt,
+                                                   &fg_flow_cusage, cbw, cbh, MTLPixelFormatRG16Float, rw, retain);
+    id<MTLTexture> blocks = mfx_ensure_private_tex(&fg_flow_blocks, &fg_flow_bw, &fg_flow_bh, &fg_flow_bfmt,
+                                                   &fg_flow_busage, bw, bh, MTLPixelFormatRG16Float, rw, retain);
+    if (!coarse || !blocks) return 0;
+    struct fg_flow_args fa;
+    memset(&fa, 0, sizeof(fa));
+    fa.in_w = (uint32_t)in_w;
+    fa.in_h = (uint32_t)in_h;
+    fa.bw = (uint32_t)bw;
+    fa.bh = (uint32_t)bh;
+    fa.w2 = (uint32_t)w2;
+    fa.h2 = (uint32_t)h2;
+    fa.cbw = (uint32_t)cbw;
+    fa.cbh = (uint32_t)cbh;
+    fa.div = (float)cur.width / (float)in_w;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (error_info_level() > 0) enc.label = @"fg-flow";
     if (use_fence) [enc waitForFence:fence];
-    [enc setComputePipelineState:fg_flow_pso[0]];
-    [enc setTexture:cur atIndex:0];
-    [enc setTexture:prev atIndex:1];
-    [enc setTexture:blocks atIndex:2];
     [enc setBytes:&fa length:sizeof(fa) atIndex:0];
+    for (int f = 0; f < 2; f++) {
+        [enc setTexture:f == 0 ? cur : prev atIndex:0];
+        [enc setTexture:lum[f] atIndex:1];
+        fg_flow_dispatch(enc, fg_flow_pso[0], in_w, in_h);
+        [enc setTexture:lum[f] atIndex:0];
+        [enc setTexture:lum[2 + f] atIndex:1];
+        fg_flow_dispatch(enc, fg_flow_pso[1], w2, h2);
+    }
+    [enc setComputePipelineState:fg_flow_pso[2]];
+    [enc setTexture:lum[2] atIndex:0];
+    [enc setTexture:lum[3] atIndex:1];
+    [enc setTexture:coarse atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(cbw, cbh, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [enc setTexture:lum[0] atIndex:0];
+    [enc setTexture:lum[1] atIndex:1];
+    [enc setTexture:coarse atIndex:2];
+    [enc setTexture:blocks atIndex:3];
+    [enc setComputePipelineState:fg_flow_pso[3]];
     [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
-    [enc setComputePipelineState:fg_flow_pso[1]];
     [enc setTexture:blocks atIndex:0];
     [enc setTexture:dst_d atIndex:1];
     [enc setTexture:dst_m atIndex:2];
-    [enc setBytes:&fa length:sizeof(fa) atIndex:0];
+    [enc setComputePipelineState:fg_flow_pso[4]];
     [enc dispatchThreadgroups:MTLSizeMake((in_w + 15) / 16, (in_h + 15) / 16, 1)
         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     if (use_fence) [enc updateFence:fence];
@@ -3646,9 +3771,29 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     if (retain) {
         [retain addObject:cur];
         [retain addObject:prev];
+        for (int i = 0; i < 4; i++) [retain addObject:lum[i]];
+        [retain addObject:coarse];
         [retain addObject:blocks];
     }
     return 1;
+}
+
+// GPU time of the motion pass, reported every 120 passes.
+static void fg_flow_note_gpu(double s)
+{
+    static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+    static double sum, max;
+    static u64 n;
+    os_unfair_lock_lock(&lk);
+    sum += s;
+    if (s > max) max = s;
+    if (++n >= 120) {
+        fprintf(stderr, "macbox_metal: fg flow pass: gpu mean %.2f ms, max %.2f ms over %llu passes\n",
+                sum * 1e3 / (double)n, max * 1e3, (unsigned long long)n);
+        sum = max = 0.0;
+        n = 0;
+    }
+    os_unfair_lock_unlock(&lk);
 }
 
 // Called at the top of present(): when flow mode is on and the title gave no
@@ -3703,7 +3848,9 @@ static void fg_flow_prepare(id<MTLTexture> src)
             if (done.status == MTLCommandBufferStatusError) {
                 if (error_word) atomic_fetch_add(error_word, 1);
                 gpu_error(done.error);
+                return;
             }
+            fg_flow_note_gpu(done.GPUEndTime - done.GPUStartTime);
         }];
         [cb commit];
         if (++fg_flow_frames == 1) {
