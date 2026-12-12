@@ -8,20 +8,16 @@
 #   tools/macos/profile-harness.sh [--duration <sec>] [--out <dir>] [--stats <2|3>] -- <macbox.sh args...>
 set -eu
 
-analyze_profile() {
-python3 - "$1" <<'PYEOF'
-#!/usr/bin/env python3
-"""Analyze a MacBox profiling harness directory and write report.md."""
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
+. "$ROOT/tools/macos/run-log.sh"
+
+analyze_profile() {
+run_log_python "$1" <<'PYEOF'
 import os
-import re
 import statistics
 import sys
 from collections import defaultdict
-
-
-def parse_kv_floats(line):
-    return {m.group(1): float(m.group(2)) for m in re.finditer(r"(\w+)=([0-9]+(?:\.[0-9]+)?)", line)}
 
 
 def mean(xs):
@@ -50,12 +46,10 @@ def parse_run_log(path):
     if not os.path.exists(path):
         return data
 
-    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
     with open(path, "r", errors="replace") as f:
-        for raw in f:
-            line = ansi_re.sub("", raw).strip()
+        for line in log_lines(f):
             if "metal frame summary" in line:
-                kv = parse_kv_floats(line)
+                kv = number_fields(line)
                 if "fps" in kv:
                     data["frame_summaries"].append((kv, line))
                 # gpu_errors= is only ever on the frame summary line.
@@ -371,7 +365,6 @@ if [ "${1:-}" = "--analyze" ] && [ -n "${2:-}" ]; then
     exit 0
 fi
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DURATION=0
 OUT=""
 STATS_LEVEL=3
