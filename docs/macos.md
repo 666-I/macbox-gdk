@@ -149,6 +149,8 @@ The scenario starts after the menu phase and continues through warm-up and
 measurement. Scenario entries use `seconds:key[:hold]`, one per line or
 comma-separated. The sample `menu-confirm.txt` sends two confirmation presses.
 `roam-forward.txt` uses the left stick to move and the right stick to turn.
+`camera-pan.txt` alternates horizontal and vertical right-stick pans with idle
+intervals, keeping the left stick centered for frame interpolation checks.
 `--loop` repeats the sequence after the last key is released. For exploratory
 runs, `--seed N` adds repeatable left- and right-stick holds after the scripted
 pass, or between passes when looping. Retries replay the same schedule. Use
