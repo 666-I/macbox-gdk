@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 38;
+pub(crate) const ABI: u64 = 39;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +60,8 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     RumbleGamepad = 30,
+    #[cfg(test)]
+    FgPresentProbe = 31,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit

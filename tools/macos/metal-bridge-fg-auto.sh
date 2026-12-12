@@ -115,7 +115,8 @@ static int fg_ui_bars_on(void)
 }
 
 // The current snapshot came from `K_FG_SNAPSHOT`, and is a calibration one.
-static int fg_snap_auto;
+// The fence ordering frame generation's encoders within its command buffer.
+static id<MTLFence> fg_fence;
 static _Atomic int fg_snap_cal;
 // The frame's pre-UI copies (`K_FG_PREUI`), under `submit_lock`: [0] after
 // the presented texture's first render pass, [1] before it; the texture they
@@ -131,11 +132,9 @@ static int fg_prev_kind;
 // Which pre-UI copy the mask uses: 0 after, 1 before (`fg_pre_update`).
 static _Atomic int fg_pre_use = 1;
 static const char *const fg_pre_names[2] = { "after", "before" };
-// Interpolated-and-masked output and the real frame's final image, per async slot.
-static id<MTLTexture> fg_comp_ring[2];
-static u64 fg_comp_w[2], fg_comp_h[2], fg_comp_fmt[2], fg_comp_usage[2];
-static id<MTLTexture> fg_fin_ring[2];
-static u64 fg_fin_w[2], fg_fin_h[2], fg_fin_fmt[2], fg_fin_usage[2];
+// The interpolated-and-masked output (`fg_comp_ring`) and the real frame's
+// final image (`fg_fin_ring`), per slot, are `struct fg_present_tex` arrays
+// declared with the other presented textures.
 static id<MTLTexture> fg_motion_zm;
 static u64 fg_zm_w, fg_zm_h, fg_zm_fmt, fg_zm_usage;
 
@@ -524,9 +523,8 @@ static void fg_cal_result(const float *v, NSUInteger mw, NSUInteger mh)
     os_unfair_lock_unlock(&fg_cal_lock);
 }
 
-// Encodes one calibration frame: `cur` against `prev` warped by `mv`. It
-// starts `cb` (cross-buffer order is `queue_order_event`'s) and updates
-// `fence`; returns whether it did.
+// Encodes one calibration frame: `cur` against `prev` warped by `mv`, after
+// the copy that updated `fg_fence` in `cb`; returns whether it did.
 static int fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> mv)
 {
     if (!cur || !prev || !mv || !fg_auto_lib()) return 0;
@@ -536,6 +534,7 @@ static int fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLText
     uint32_t args[8] = { FG_CAL_GW, FG_CAL_GH, (uint32_t)mv.width, (uint32_t)mv.height,
                          (uint32_t)cur.width, (uint32_t)cur.height, base, 0 };
     id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c waitForFence:fg_fence];
     [c setComputePipelineState:fg_cal_pso];
     [c setTexture:cur atIndex:0];
     [c setTexture:prev atIndex:1];
@@ -544,7 +543,7 @@ static int fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLText
     [c setBuffer:fg_cal_buf offset:0 atIndex:1];
     [c dispatchThreadgroups:MTLSizeMake((FG_CAL_GW + 7) / 8, (FG_CAL_GH + 7) / 8, 1)
       threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    [c updateFence:fence];
+    [c updateFence:fg_fence];
     [c endEncoding];
     id<MTLBuffer> buf = fg_cal_buf;
     NSUInteger mw = mv.width, mh = mv.height;
@@ -564,7 +563,7 @@ static int fg_zm_encode(id<MTLCommandBuffer> cb, id<MTLTexture> prev, id<MTLText
         (uint32_t)mv.width, (uint32_t)mv.height, (uint32_t)cur.width, (uint32_t)cur.height, 1.0f / 512.0f, { 0, 0, 0 }
     };
     id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
-    [c waitForFence:fence];
+    [c waitForFence:fg_fence];
     [c setComputePipelineState:fg_zm_pso];
     [c setTexture:prev atIndex:0];
     [c setTexture:cur atIndex:1];
@@ -573,7 +572,7 @@ static int fg_zm_encode(id<MTLCommandBuffer> cb, id<MTLTexture> prev, id<MTLText
     [c setBytes:&args length:sizeof(args) atIndex:0];
     [c dispatchThreadgroups:MTLSizeMake((mv.width + 15) / 16, (mv.height + 15) / 16, 1)
       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [c updateFence:fence];
+    [c updateFence:fg_fence];
     [c endEncoding];
     return 1;
 }
@@ -703,7 +702,7 @@ static int fg_ui_prepare(id<MTLCommandBuffer> cb, id<MTLTexture> fin, id<MTLText
     NSUInteger bar_off = sizeof(uint32_t) * 4 * slot;
     MTLSize tg = MTLSizeMake(16, 16, 1), grid = MTLSizeMake((bw + 15) / 16, (bh + 15) / 16, 1);
     id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
-    [c waitForFence:fence];
+    [c waitForFence:fg_fence];
     [c setBytes:&args length:sizeof(args) atIndex:0];
     [c setBuffer:fg_mask_cnt offset:cnt_off atIndex:1];
     [c setBuffer:fg_ui_lit offset:lit_off atIndex:2];
@@ -734,7 +733,7 @@ static int fg_ui_prepare(id<MTLCommandBuffer> cb, id<MTLTexture> fin, id<MTLText
         [c dispatchThreadgroups:MTLSizeMake((mv.width + 15) / 16, (mv.height + 15) / 16, 1) threadsPerThreadgroup:tg];
         *motion = zm;
     }
-    [c updateFence:fence];
+    [c updateFence:fg_fence];
     [c endEncoding];
     fg_ui_armed = 1;
 
@@ -795,14 +794,14 @@ static int fg_ui_composite(id<MTLCommandBuffer> cb, id<MTLTexture> interp, id<MT
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
-    [r waitForFence:fence beforeStages:MTLRenderStageFragment];
+    [r waitForFence:fg_fence beforeStages:MTLRenderStageFragment];
     [r setRenderPipelineState:pipe];
     [r setFragmentTexture:interp atIndex:0];
     [r setFragmentTexture:fin atIndex:1];
     [r setFragmentTexture:fg_ui_mask atIndex:2];
     [r setFragmentBytes:&args length:sizeof(args) atIndex:0];
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [r updateFence:fence afterStages:MTLRenderStageFragment];
+    [r updateFence:fg_fence afterStages:MTLRenderStageFragment];
     [r endEncoding];
     return 1;
 }
