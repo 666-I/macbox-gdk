@@ -144,6 +144,55 @@ frames. Skipping initialization, per-frame outputs, or required producers
 can cause incorrect rendering or GPU faults. This is not a general-purpose
 performance preset.
 
+## Unattended Benchmarks
+
+Script menu navigation and movement with `MACBOX_KEYS`. Each comma-separated entry uses
+`seconds:key:hold`, measured in seconds from the first input poll. Omit `hold` for a
+0.2 second press. Keys can be letters, digits, `Enter`, `Esc`, `Tab`, `Back`, or the arrow
+names `Up`, `Down`, `Left` and `Right`. Scripted input works without window focus.
+
+```sh
+MACBOX_KEYS='25:Enter:0.6,40:Enter:0.6,55:W:2.0' \
+  sh tools/macos/profile-harness.sh --stats 2 --duration 180 \
+  --out /tmp/macbox-bench -- /path/to/title.exe
+```
+
+For a longer sequence, set `MACBOX_KEYS_FILE=/tmp/macbox-keys.txt` on the same command.
+Put one entry per line or use commas. The file schedule is added to any inline schedule.
+MacBox checks the file every 100 ms while polling input and restarts its schedule when it
+detects a change. Replace the file to send another sequence during a run.
+
+The harness enables info logging and writes combined output to `run.log`. Adjust the
+input timing for the scene and reuse the saved starting state and sequence across runs.
+Summarise a finished log with:
+
+```sh
+tools/macos/bench-summary.sh /tmp/macbox-bench/run.log
+tools/macos/bench-summary.sh /tmp/macbox-bench/run.log --since 1800 --json
+tools/macos/bench-summary.sh /tmp/macbox-bench/run.log --since 2026-01-01T00:01:30Z
+```
+
+`--since` starts at a 1-based line number or the first log timestamp at or after the
+given UTC time. The first frame summary, FG pacing report and FG flow batch at or after
+the cutoff are skipped because their samples can span warm-up. Use `--since 1` to
+include the entire file. Shader cache misses count logged translation misses from the
+cutoff. The GPU error count is cumulative, so the filtered summary subtracts the count
+from the skipped frame summary.
+
+Run length covers the reported frame windows. The tool estimates their durations from
+frame count and mean frame time, falling back to timestamps and then the nominal
+five-second period for older logs. FPS mean and median use the reported window rates.
+The estimated 1% low is 1000 divided by the mean of the windows' p99 frame times in ms.
+The estimated 0.1% low uses the same conversion after estimating each window's p99.9
+90% of the way from p99 to its worst frame. These estimates depend on the distribution
+within each window. Frame and GPU means average the window values. The frame maximum
+uses the worst individual frame reported and the GPU maximum uses the highest window
+average. The stall count sums the reported `over_100ms` counts.
+
+FG pacing totals preserve the bridge's real, interpolated and paced-real buckets.
+Glass mean and 1% low average the reported FG windows. FG flow GPU time is weighted by
+the number of passes per batch, and its maximum is the highest pass time reported.
+
 ## Controllers & Keyboard/Mouse
 
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
