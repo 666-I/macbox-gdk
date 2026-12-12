@@ -5696,8 +5696,13 @@ fn fg_present_orders_fallback_writes_and_prefers_the_title_snapshot() {
     let mut results = [0u64; 4];
     unsafe { m.bridge.call(bridge::Call::FgPresentProbe, &mut results) };
     let [snapshot_ok, seed_ok, interpolation_ok, mark_ok] = results;
-    assert_eq!(snapshot_ok, 1, "frame snapshot priority or history reset failed");
+    assert_ne!(snapshot_ok & 1, 0, "frame snapshot priority or producer reset failed");
+    assert_ne!(snapshot_ok & 2, 0, "an A/B/A interpolator sequence reused history");
+    assert_ne!(snapshot_ok & 4, 0, "a failed stage did not show the original world and reseed");
+    assert_ne!(snapshot_ok & 8, 0, "an unsupported downscale format poisoned a supported one");
     assert_eq!(seed_ok, 1, "seed blit did not wait for the worker read");
-    assert_eq!(interpolation_ok, 1, "interpolation output write did not wait for the worker read");
+    assert_ne!(interpolation_ok & 1, 0, "interpolation output write did not wait for the worker read");
+    assert_ne!(interpolation_ok & 2, 0, "a dropped job released an earlier generated frame read");
+    assert_ne!(interpolation_ok & 4, 0, "a partial routed batch lost the auxiliary read dependency");
     assert_eq!(mark_ok, 1, "generated-frame marker was not exactly the top-left square");
 }
