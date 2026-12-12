@@ -3475,11 +3475,12 @@ static id<MTLTexture> mfx_ensure_private_tex(
 // a title has handed over vectors of its own.
 #define FG_FLOW_BLOCK 8u
 #define FG_FLOW_MAX_W 960u
-#define FG_FLOW_NPSO 6
+#define FG_FLOW_NPSO 9
 static id<MTLComputePipelineState> fg_flow_pso[FG_FLOW_NPSO];
 static int fg_flow_pso_failed;
-static id<MTLTexture> fg_flow_blocks[2]; // block vectors: refined, regularised
-static u64 fg_flow_bw[2], fg_flow_bh[2], fg_flow_bfmt[2], fg_flow_busage[2];
+#define FG_FLOW_NBLK 3
+static id<MTLTexture> fg_flow_blocks[FG_FLOW_NBLK]; // block vectors, see fg_flow_encode
+static u64 fg_flow_bw[FG_FLOW_NBLK], fg_flow_bh[FG_FLOW_NBLK], fg_flow_bfmt[FG_FLOW_NBLK], fg_flow_busage[FG_FLOW_NBLK];
 static id<MTLTexture> fg_flow_coarse;
 static u64 fg_flow_cw, fg_flow_ch, fg_flow_cfmt, fg_flow_cusage;
 static id<MTLTexture> fg_flow_lum[4]; // grid-size cur, prev; half-size cur, prev
@@ -3526,6 +3527,14 @@ static void fg_flow_dims(NSUInteger w, NSUInteger h, NSUInteger *in_w, NSUIntege
 //   fg_flow_median replaces a block vector that disagrees with the vector
 //                  median of its 3x3 neighbourhood unless its own match is
 //                  clearly better than the median vector's
+//   fg_flow_back   the same search from the previous frame to the current one,
+//                  seeded by the negated vectors that land on each block
+//   fg_flow_check  forward/backward consistency: a vector whose target block
+//                  does not point back, or whose match cost is high, gets a
+//                  low confidence (disocclusions, scene cuts)
+//   fg_flow_fill   a low confidence vector is pulled towards the slowest
+//                  confident vector within two blocks (the background that
+//                  is uncovered), or towards zero when there is none
 //   fg_flow_expand bilinear per-pixel vectors and the constant depth plane
 static int fg_flow_pipelines(void)
 {
@@ -3702,6 +3711,92 @@ static int fg_flow_pipelines(void)
         @"    }\n"
         @"    dst.write(o, gid);\n"
         @"}\n"
+        @"kernel void fg_flow_back(\n"
+        @"    texture2d<float, access::read> cur [[texture(0)]],\n"
+        @"    texture2d<float, access::read> prev [[texture(1)]],\n"
+        @"    texture2d<float, access::read> fwd [[texture(2)]],\n"
+        @"    texture2d<float, access::write> dst [[texture(3)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.bw || gid.y >= a.bh) return;\n"
+        @"    int2 base = int2(gid) * 8;\n"
+        @"    int2 mx = int2(int(a.in_w) - 1, int(a.in_h) - 1);\n"
+        @"    int2 bmx = int2(int(a.bw) - 1, int(a.bh) - 1);\n"
+        @"    // Seed: the negated vector of the block whose displaced position lands\n"
+        @"    // nearest this block, searched over the vector range of the coarse pass.\n"
+        @"    float nearest = 1e30f;\n"
+        @"    int2 seed = int2(0);\n"
+        @"    for (int j = -4; j <= 4; j++) {\n"
+        @"        for (int i = -4; i <= 4; i++) {\n"
+        @"            int2 n = clamp(int2(gid) + int2(i, j), int2(0), bmx);\n"
+        @"            float2 v = fwd.read(uint2(n)).xy;\n"
+        @"            float2 off = fabs(float2(n - int2(gid)) * 8.0f + v);\n"
+        @"            float d = max(off.x, off.y);\n"
+        @"            if (d < nearest) { nearest = d; seed = int2(rint(-v)); }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    float best = sad8(cur, prev, base, int2(0), mx) * 0.95f;\n"
+        @"    int2 bd = int2(0);\n"
+        @"    float s = sad8(cur, prev, base, seed, mx);\n"
+        @"    if (s < best) { best = s; bd = seed; }\n"
+        @"    int2 c = bd;\n"
+        @"    for (int j = -1; j <= 1; j++) {\n"
+        @"        for (int i = -1; i <= 1; i++) {\n"
+        @"            int2 d = c + int2(i, j);\n"
+        @"            if (all(d == c)) continue;\n"
+        @"            s = sad8(cur, prev, base, d, mx);\n"
+        @"            if (s < best) { best = s; bd = d; }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    dst.write(float4(float2(bd), best * (1.0f / 64.0f), 0.0f), gid);\n"
+        @"}\n"
+        @"kernel void fg_flow_check(\n"
+        @"    texture2d<float, access::read> fwd [[texture(0)]],\n"
+        @"    texture2d<float, access::read> back [[texture(1)]],\n"
+        @"    texture2d<float, access::write> dst [[texture(2)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.bw || gid.y >= a.bh) return;\n"
+        @"    int2 bmx = int2(int(a.bw) - 1, int(a.bh) - 1);\n"
+        @"    float4 f = fwd.read(gid);\n"
+        @"    // The previous-frame blocks the displaced block overlaps; the vector is\n"
+        @"    // consistent when one of them points back to this block.\n"
+        @"    float2 pos = float2(gid) + f.xy * 0.125f;\n"
+        @"    int2 i0 = int2(floor(pos));\n"
+        @"    float err = 1e30f;\n"
+        @"    for (int k = 0; k < 4; k++) {\n"
+        @"        float2 w = back.read(uint2(clamp(i0 + int2(k & 1, k >> 1), int2(0), bmx))).xy;\n"
+        @"        err = min(err, length(f.xy + w));\n"
+        @"    }\n"
+        @"    float conf = min(1.0f - smoothstep(1.5f, 4.0f, err), 1.0f - smoothstep(0.10f, 0.25f, f.z));\n"
+        @"    dst.write(float4(f.xy, f.z, conf), gid);\n"
+        @"}\n"
+        @"kernel void fg_flow_fill(\n"
+        @"    texture2d<float, access::read> src [[texture(0)]],\n"
+        @"    texture2d<float, access::write> dst [[texture(1)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.bw || gid.y >= a.bh) return;\n"
+        @"    int2 bmx = int2(int(a.bw) - 1, int(a.bh) - 1);\n"
+        @"    float4 own = src.read(gid);\n"
+        @"    float2 v = own.xy;\n"
+        @"    if (own.w < 1.0f) {\n"
+        @"        float2 fill = float2(0.0f);\n"
+        @"        float slow = 1e30f;\n"
+        @"        for (int j = -2; j <= 2; j++) {\n"
+        @"            for (int i = -2; i <= 2; i++) {\n"
+        @"                float4 n = src.read(uint2(clamp(int2(gid) + int2(i, j), int2(0), bmx)));\n"
+        @"                float m = dot(n.xy, n.xy);\n"
+        @"                if (n.w >= 0.75f && m < slow) { slow = m; fill = n.xy; }\n"
+        @"            }\n"
+        @"        }\n"
+        @"        v = mix(fill, v, own.w);\n"
+        @"    }\n"
+        @"    dst.write(float4(v, own.z, own.w), gid);\n"
+        @"}\n"
         @"kernel void fg_flow_expand(\n"
         @"    texture2d<float> blocks [[texture(0)]],\n"
         @"    texture2d<float, access::write> dst_d [[texture(1)]],\n"
@@ -3718,7 +3813,8 @@ static int fg_flow_pipelines(void)
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
     NSString *names[FG_FLOW_NPSO] = { @"fg_luma_down", @"fg_luma_half", @"fg_flow_coarse",
-                                      @"fg_flow_refine", @"fg_flow_expand", @"fg_flow_median" };
+                                      @"fg_flow_refine", @"fg_flow_expand", @"fg_flow_median",
+                                      @"fg_flow_back", @"fg_flow_check", @"fg_flow_fill" };
     for (int i = 0; i < FG_FLOW_NPSO; i++) {
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
         fg_flow_pso[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
@@ -3764,8 +3860,8 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     }
     id<MTLTexture> coarse = mfx_ensure_private_tex(&fg_flow_coarse, &fg_flow_cw, &fg_flow_ch, &fg_flow_cfmt,
                                                    &fg_flow_cusage, cbw, cbh, MTLPixelFormatRG16Float, rw, retain);
-    id<MTLTexture> blocks[2];
-    for (int i = 0; i < 2; i++) {
+    id<MTLTexture> blocks[FG_FLOW_NBLK];
+    for (int i = 0; i < FG_FLOW_NBLK; i++) {
         blocks[i] = mfx_ensure_private_tex(&fg_flow_blocks[i], &fg_flow_bw[i], &fg_flow_bh[i], &fg_flow_bfmt[i],
                                            &fg_flow_busage[i], bw, bh, MTLPixelFormatRGBA16Float, rw, retain);
         if (!blocks[i]) return 0;
@@ -3814,7 +3910,31 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    // Backward estimate, then the consistency check and fill. blocks[0]
+    // holds the refined vectors, blocks[1] the median filtered ones,
+    // blocks[2] the backward vectors, then the final vectors.
+    [enc setTexture:lum[1] atIndex:0];
+    [enc setTexture:lum[0] atIndex:1];
+    [enc setTexture:blocks[1] atIndex:2];
+    [enc setTexture:blocks[2] atIndex:3];
+    [enc setComputePipelineState:fg_flow_pso[6]];
+    [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
     [enc setTexture:blocks[1] atIndex:0];
+    [enc setTexture:blocks[2] atIndex:1];
+    [enc setTexture:blocks[0] atIndex:2];
+    [enc setComputePipelineState:fg_flow_pso[7]];
+    [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [enc setTexture:blocks[0] atIndex:0];
+    [enc setTexture:blocks[2] atIndex:1];
+    [enc setComputePipelineState:fg_flow_pso[8]];
+    [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [enc setTexture:blocks[2] atIndex:0];
     [enc setTexture:dst_d atIndex:1];
     [enc setTexture:dst_m atIndex:2];
     [enc setComputePipelineState:fg_flow_pso[4]];
@@ -3827,7 +3947,7 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
         [retain addObject:prev];
         for (int i = 0; i < 4; i++) [retain addObject:lum[i]];
         [retain addObject:coarse];
-        for (int i = 0; i < 2; i++) [retain addObject:blocks[i]];
+        for (int i = 0; i < FG_FLOW_NBLK; i++) [retain addObject:blocks[i]];
     }
     return 1;
 }
