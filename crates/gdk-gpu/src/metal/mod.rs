@@ -473,6 +473,25 @@ impl Metal {
         (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
     }
 
+    /// The size a `world` is filtered to for a `target` drawable by
+    /// `MACBOX_METALFX_FG_DOWNSCALE` (`None` when it is left alone) and, unless
+    /// `dims_only`, the largest 8-bit difference of the filter from the exact
+    /// box average on a noise world (whole ratios only).
+    #[cfg(test)]
+    pub(crate) fn fg_down_probe(&self, world: (u64, u64), target: (u64, u64), dims_only: bool) -> Option<(Option<(u64, u64)>, f32)> {
+        let mut a = bridge::FgDownProbeArgs {
+            world_w: world.0,
+            world_h: world.1,
+            target_w: target.0,
+            target_h: target.1,
+            dims_only: u64::from(dims_only),
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FgDownProbe, &mut a) };
+        (a.ok != 0).then_some(((a.out_w != 0).then_some((a.out_w, a.out_h)), a.max_err))
+    }
+
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
     /// latched button state (`LMB=bit0, RMB=bit1`), returning `None` until the
     /// Metal window's mouse monitor is installed.
