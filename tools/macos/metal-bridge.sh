@@ -2483,6 +2483,29 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
     });
 }
 
+// MACBOX_FPS_HUD_CORNER picks the overlay's corner: tl (default), tr, bl
+// or br. Bit 0 set puts it on the right, bit 1 at the bottom.
+static int fps_hud_corner(void)
+{
+    static _Atomic int corner = -1;
+    int c = atomic_load_explicit(&corner, memory_order_relaxed);
+    if (c < 0) {
+        const char *e = getenv("MACBOX_FPS_HUD_CORNER");
+        c = 0;
+        if (e && (e[0] == 'b' || e[0] == 'B')) c |= 2;
+        if (e && e[0] && (e[1] == 'r' || e[1] == 'R')) c |= 1;
+        atomic_store_explicit(&corner, c, memory_order_relaxed);
+    }
+    return c;
+}
+
+static void fps_hud_origin(float *rect, float target_w, float target_h, float box_w, float box_h, float margin)
+{
+    int corner = fps_hud_corner();
+    rect[0] = (corner & 1) && target_w > box_w + 2.0f * margin ? target_w - box_w - margin : margin;
+    rect[1] = (corner & 2) && target_h > box_h + 2.0f * margin ? target_h - box_h - margin : margin;
+}
+
 static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int presented_frames, int fg_active)
 {
     static os_unfair_lock hud_lock = OS_UNFAIR_LOCK_INIT;
@@ -2639,8 +2662,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
     float box_h = ((len2 > 0 ? 27.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
-    hud->rect[0] = margin;
-    hud->rect[1] = margin;
+    fps_hud_origin(hud->rect, target_w, target_h, box_w, box_h, margin);
     hud->rect[2] = box_w;
     hud->rect[3] = box_h;
     hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
