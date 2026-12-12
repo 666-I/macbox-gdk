@@ -5629,6 +5629,7 @@ static NTSTATUS host_memory(void *p)
 // patch (two by two blocks) with fresh noise in each frame, so the patch has no
 // true match: `mv_*` and `good` describe the patch, whose vectors should follow
 // the surrounding motion (-shift) rather than the random best match.
+// Mode 3 adds thin strands to the square and scores the strands and gaps.
 struct fg_flow_probe_args {
     int64_t shift_x, shift_y;
     u64 mode, ok;
@@ -5648,6 +5649,12 @@ static float half_to_float(uint16_t h)
     float out;
     memcpy(&out, &f, sizeof(out));
     return out;
+}
+
+static int fg_flow_probe_strand(int64_t x, int64_t y, int64_t edge, int64_t top, int64_t height)
+{
+    return x >= edge && x < edge + 5 && y >= top + 16 && y < top + height - 16
+        && (y - top) % 6 == 2;
 }
 
 static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scratch *sc)
@@ -5688,9 +5695,10 @@ static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scrat
                         // Fresh per-pixel noise at the same place in both frames.
                         ox = (int64_t)(x * 4u), oy = (int64_t)(y * 4u);
                         seed = 1u + (uint32_t)pass;
-                    } else if (a->mode == 1) {
+                    } else if (a->mode == 1 || a->mode == 3) {
                         // Only the square moves; the background stays put.
                         seed = ox >= sq_x && ox < sq_x + sq_w && oy >= sq_y && oy < sq_y + sq_h;
+                        if (a->mode == 3 && fg_flow_probe_strand(ox, oy, sq_x + sq_w, sq_y, sq_h)) seed = 1;
                         if (!seed) ox = (int64_t)x, oy = (int64_t)y;
                     }
                     uint32_t k = ((uint32_t)(ox >> 2) * 73856093u) ^ ((uint32_t)(oy >> 2) * 19349663u) ^ (seed * 0x9e3779b9u);
@@ -5721,6 +5729,20 @@ static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scrat
                 float vx = half_to_float(mv[(y * in_w + x) * 2]);
                 float vy = half_to_float(mv[(y * in_w + x) * 2 + 1]);
                 int64_t ix = (int64_t)x, iy = (int64_t)y;
+                if (a->mode == 3) {
+                    int64_t edge = cx0 + sq_w;
+                    if (ix < edge || ix >= edge + 5 || iy < cy0 + 16 || iy >= cy0 + sq_h - 16) continue;
+                    if (fg_flow_probe_strand(ix, iy, edge, cy0, sq_h)) {
+                        sum_x += vx;
+                        sum_y += vy;
+                        n++;
+                        if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+                    } else if (ix >= px0 + sq_w && !fg_flow_probe_strand(ix, iy, px0 + sq_w, py0, sq_h)) {
+                        bg_n++;
+                        if (fabsf(vx) <= 1.0f && fabsf(vy) <= 1.0f) bg_good++;
+                    }
+                    continue;
+                }
                 if (a->mode == 2) {
                     if (x < patch_x || x >= patch_x + 16 || y < patch_y || y >= patch_y + 16) continue;
                     sum_x += vx;
@@ -5764,7 +5786,7 @@ static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scrat
             }
         }
         free(mv);
-        if (!n || (a->mode == 1 && (!bg_n || !wake_n))) return;
+        if (!n || ((a->mode == 1 || a->mode == 3) && !bg_n) || (a->mode == 1 && !wake_n)) return;
         a->mv_x = (float)(sum_x / (double)n);
         a->mv_y = (float)(sum_y / (double)n);
         a->good = (float)good / (float)n;

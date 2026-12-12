@@ -516,10 +516,15 @@ impl Metal {
     }
 
     /// Estimates motion for a textured square moved by `(dx, dy)` over a still
-    /// textured background.
+    /// textured background, optionally scoring thin strands at its edge.
     #[cfg(test)]
-    pub(crate) fn fg_flow_probe_square(&self, dx: i64, dy: i64) -> Option<FgFlowSquare> {
-        let mut a = bridge::FgFlowProbeArgs { shift_x: dx, shift_y: dy, mode: 1, ..Default::default() };
+    pub(crate) fn fg_flow_probe_square(&self, dx: i64, dy: i64, strands: bool) -> Option<FgFlowSquare> {
+        let mut a = bridge::FgFlowProbeArgs {
+            shift_x: dx,
+            shift_y: dy,
+            mode: if strands { 3 } else { 1 },
+            ..Default::default()
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
         (a.ok != 0).then_some(FgFlowSquare {

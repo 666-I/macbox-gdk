@@ -5653,7 +5653,7 @@ fn fg_down_filters_to_the_box_average() {
 fn fg_flow_keeps_a_still_background_around_a_moving_square() {
     let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
     for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
-        let r = m.fg_flow_probe_square(dx, dy).expect("bridge fg_flow_probe");
+        let r = m.fg_flow_probe_square(dx, dy, false).expect("bridge fg_flow_probe");
         eprintln!("fg flow square shift ({dx}, {dy}): {r:?}, wake still {:.3}", r.wake_good);
         assert!(r.square_good > 0.9, "shift ({dx}, {dy}): only {} of square vectors match, mean {:?}", r.square_good, r.mean);
         assert!(
@@ -5666,6 +5666,15 @@ fn fg_flow_keeps_a_still_background_around_a_moving_square() {
         // must not smear the square's motion into it.
         assert!(r.wake_good > 0.45, "shift ({dx}, {dy}): wake smeared, only {} still", r.wake_good);
     }
+}
+
+#[test]
+fn fg_flow_keeps_thin_foreground_strands_distinct_from_the_background() {
+    let Some(m) = bridge("fg_flow_keeps_thin_foreground_strands_distinct_from_the_background") else { return };
+    let r = m.fg_flow_probe_square(5, 0, true).expect("bridge fg_flow_probe");
+    eprintln!("fg flow strand shift (5, 0): {r:?}");
+    assert!(r.square_good >= 0.32, "only {} of strand vectors track the foreground", r.square_good);
+    assert!(r.background_good >= 0.66, "only {} of gap vectors stay still", r.background_good);
 }
 
 #[test]

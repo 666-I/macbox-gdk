@@ -115,7 +115,8 @@ pub(crate) struct HostMemoryArgs {
 
 /// Runs the frame-interpolation motion estimate on a synthetic scene
 /// (`fg_flow_probe`): `mode` 0 moves a whole pattern by (`shift_x`, `shift_y`),
-/// `mode` 1 moves a square over a still background.
+/// `mode` 1 moves a square over a still background, `mode` 2 adds an unmatched
+/// patch, and `mode` 3 adds thin strands to the square.
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
