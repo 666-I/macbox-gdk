@@ -332,6 +332,18 @@ pub(crate) struct Object {
     pub(crate) resource_id: u64,
 }
 
+/// What `Metal::fg_flow_probe_square` measured: the mean vector and the share
+/// of correct vectors inside the moving square, the share of still background
+/// kept at zero, and the share of the uncovered wake kept at zero.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FgFlowSquare {
+    pub(crate) mean: (f32, f32),
+    pub(crate) square_good: f32,
+    pub(crate) background_good: f32,
+    pub(crate) wake_good: f32,
+}
+
 impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
@@ -471,6 +483,21 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
         (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
+    }
+
+    /// Estimates motion for a textured square moved by `(dx, dy)` over a still
+    /// textured background.
+    #[cfg(test)]
+    pub(crate) fn fg_flow_probe_square(&self, dx: i64, dy: i64) -> Option<FgFlowSquare> {
+        let mut a = bridge::FgFlowProbeArgs { shift_x: dx, shift_y: dy, mode: 1, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
+        (a.ok != 0).then_some(FgFlowSquare {
+            mean: (a.mv_x, a.mv_y),
+            square_good: a.good,
+            background_good: a.bg_good,
+            wake_good: a.wake_good,
+        })
     }
 
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and

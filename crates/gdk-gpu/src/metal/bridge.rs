@@ -109,19 +109,23 @@ pub(crate) struct HostMemoryArgs {
     pub(crate) swap: u64,
 }
 
-/// Runs the frame-interpolation motion estimate on a synthetic pattern moved
-/// by (`shift_x`, `shift_y`) (`fg_flow_probe`).
+/// Runs the frame-interpolation motion estimate on a synthetic scene
+/// (`fg_flow_probe`): `mode` 0 moves a whole pattern by (`shift_x`, `shift_y`),
+/// `mode` 1 moves a square over a still background.
 #[cfg(test)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct FgFlowProbeArgs {
     pub(crate) shift_x: i64,
     pub(crate) shift_y: i64,
+    pub(crate) mode: u64,
     pub(crate) ok: u64,
     pub(crate) mv_x: f32,
     pub(crate) mv_y: f32,
     pub(crate) good: f32,
-    pub(crate) pad: f32,
+    pub(crate) bg_good: f32,
+    pub(crate) wake_good: f32,
+    pub(crate) pad: [f32; 3],
 }
 
 /// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of

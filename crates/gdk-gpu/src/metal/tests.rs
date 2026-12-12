@@ -5615,3 +5615,19 @@ fn fg_flow_recovers_a_known_shift() {
         assert!((mx + dx as f32).abs() < 0.5 && (my + dy as f32).abs() < 0.5, "shift ({dx}, {dy}): mean vector ({mx}, {my})");
     }
 }
+
+#[test]
+fn fg_flow_keeps_a_still_background_around_a_moving_square() {
+    let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
+    for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
+        let r = m.fg_flow_probe_square(dx, dy).expect("bridge fg_flow_probe");
+        eprintln!("fg flow square shift ({dx}, {dy}): {r:?}, wake still {:.3}", r.wake_good);
+        assert!(r.square_good > 0.9, "shift ({dx}, {dy}): only {} of square vectors match, mean {:?}", r.square_good, r.mean);
+        assert!(
+            (r.mean.0 + dx as f32).abs() < 0.5 && (r.mean.1 + dy as f32).abs() < 0.5,
+            "shift ({dx}, {dy}): square mean vector {:?}",
+            r.mean
+        );
+        assert!(r.background_good > 0.95, "shift ({dx}, {dy}): background moved, {} still", r.background_good);
+    }
+}
