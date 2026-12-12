@@ -3938,15 +3938,16 @@ impl RuntimeRegions {
 /// Marks `[first, last)` and all its aliased pages changed under `map`/`prot`
 /// without executing `VirtualProtect`.
 fn mark_changed_with_aliases(map: &MapState, prot: &mut ProtState, first: usize, last: usize, save: bool) {
-    let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
-        let held = others.iter().filter(|p| map.holders.contains_key(p)).count();
+        let held = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter()).filter(|p| map.holders.contains_key(p)).count();
         crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
     }
     mark_changed(map, prot, first, last, save);
-    for page in others {
-        mark_changed(map, prot, page, page + 1, save);
+    for (_, aliases) in map.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_changed(map, prot, page, page + 1, save);
+        }
     }
 }
 
@@ -4425,10 +4426,11 @@ pub(crate) fn retake(at: usize, len: usize) {
     }
     // Marks only the trackers' own sets, under their own locks.
     let map = map_read();
-    let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     mark_copies(&map, first, last);
-    for page in others {
-        mark_copies(&map, page, page + 1);
+    for (_, aliases) in map.alias_of.range(first..last) {
+        for &page in aliases {
+            mark_copies(&map, page, page + 1);
+        }
     }
 }
 
@@ -6370,6 +6372,22 @@ pub(crate) mod tests {
         // SAFETY: a page of our pool, guarded: the handler opens it.
         unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(1) };
         assert!(copy.changed(p / PAGE + 1) && texture.changed(p / PAGE + 1), "a title write marks both");
+    }
+
+    #[test]
+    fn a_retake_marks_copies_through_an_alias() {
+        let (a, b) = twin_views(1);
+        let left = track_copy(a, PAGE, true).expect("first view is tracked");
+        let right = track_copy(b, PAGE, true).expect("alias view is tracked");
+        let texture = track(b, PAGE, true).expect("alias texture is tracked");
+        assert_eq!(left.take(a, a + PAGE), [(a, a + PAGE)]);
+        assert_eq!(right.take(b, b + PAGE), [(b, b + PAGE)]);
+        assert_eq!(texture.take(b, b + PAGE), [(b, b + PAGE)]);
+        assert!(left.clean() && right.clean() && texture.clean());
+        retake(a, 16);
+        assert!(left.changed(a / PAGE), "the source copy is marked");
+        assert!(right.changed(b / PAGE), "the alias copy is marked");
+        assert!(texture.clean(), "retake leaves texture trackers alone");
     }
 
     /// A write under way on another mapping of a page keeps the page open
