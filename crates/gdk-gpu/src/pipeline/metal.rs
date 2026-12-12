@@ -48,6 +48,9 @@ pub(crate) struct Raster {
 pub(crate) struct ComputeAccess {
     pub(crate) uav_write_mask: u8,
     pub(crate) read_mask: u8,
+    pub(crate) writes_title_memory: bool,
+    pub(crate) reads_typed_buf: bool,
+    pub(crate) writes_typed_buf: bool,
     pub(crate) unbounded_buf_read: bool,
     pub(crate) unbounded_buf_write: bool,
     pub(crate) unbounded_tex_read: bool,
@@ -58,6 +61,9 @@ impl ComputeAccess {
     const CONSERVATIVE: Self = Self {
         uav_write_mask: 3,
         read_mask: 3,
+        writes_title_memory: true,
+        reads_typed_buf: true,
+        writes_typed_buf: true,
         unbounded_buf_read: true,
         unbounded_buf_write: true,
         unbounded_tex_read: true,
@@ -79,6 +85,9 @@ impl ComputeAccess {
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
+            writes_title_memory: t.host.writes_title_memory,
+            reads_typed_buf: t.host.reads_typed_buffer(),
+            writes_typed_buf: t.host.writes_typed_buffer(),
             unbounded_buf_read: false,
             unbounded_buf_write: false,
             unbounded_tex_read: false,
@@ -184,6 +193,12 @@ impl ComputeAccess {
                 out.unbounded_buf_read = true;
             }
         }
+        if !t.host.typed_domains_known() && (out.uav_write_mask & 1) != 0 {
+            out.writes_typed_buf = true;
+        }
+        if out.writes_typed_buf {
+            out.uav_write_mask |= 1;
+        }
         out
     }
 }
@@ -192,8 +207,17 @@ impl ComputeAccess {
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
     pub(crate) mesh: bool,
+    /// True if any stage in this pipeline may write a texture UAV.
+    pub(crate) writes_tex_uavs: bool,
     /// Static compute-shader read/write domain & unbounded-access summary.
     pub(crate) compute_access: ComputeAccess,
+    /// True if any stage in this pipeline executes formatted/typed buffer loads
+    /// (`buffer_load_format_*` / `tbuffer_load_format_*`).
+    pub(crate) reads_typed_buffer: bool,
+    /// True if any stage in this pipeline writes to buffer UAVs.
+    pub(crate) writes_buf_uavs: bool,
+    /// True if any stage in this pipeline writes raw title memory.
+    pub(crate) writes_title_memory: bool,
     /// The compute or render pipeline.
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
@@ -228,9 +252,28 @@ struct RectGsSource {
     vs_container: Vec<u8>,
     ps_container: Option<Vec<u8>>,
     targets: RenderTargets,
+    /// When the last lazy build was attempted (compile failures are retried
+    /// at most once a second, never negative-cached: they can be transient
+    /// compiler-service interruptions, unlike translation failures).
+    last_try: Option<std::time::Instant>,
 }
 
 impl MetalPipeline {
+    /// Releases Metal handles immediately instead of deferring through `bury()`.
+    /// Only safe when the pipeline was never referenced by any command buffer
+    /// (e.g., offline prebuild).
+    pub(crate) fn release_now(mut self) {
+        if let Some(m) = crate::metal::metal_if_loaded() {
+            for h in [self.handle, self.depth] {
+                if h != 0 {
+                    m.release(h);
+                }
+            }
+        }
+        self.handle = 0;
+        self.depth = 0;
+    }
+
     /// Returns the Metal handle and geometry sizes for drawing this pipeline
     /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
     /// was created as a no-input-layout `TRIANGLE` PSO.
@@ -238,21 +281,51 @@ impl MetalPipeline {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
-        *self.rect_gs.get_or_init(|| {
-            let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-            let m = crate::metal::metal()?;
-            let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
-            let p = m
-                .render_pipeline(
-                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
-                    src.ps_container.as_deref(),
-                    &src.targets,
-                    &[],
-                )
-                .ok()?;
-            MADE[3].fetch_add(1, Ordering::Relaxed);
-            Some((p.handle, p.threads))
-        })
+        if let Some(cached) = self.rect_gs.get() {
+            return *cached;
+        }
+        // Lazily build the `rectangle_gs` variant. Successes and deterministic
+        // translation failures are cached in the OnceLock; a Metal compile
+        // failure is not — the compiler service can interrupt or refuse builds
+        // under pressure and recover moments later — so the source is kept and
+        // the next draw at least a second later retries.
+        let mut guard = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(src) = guard.as_mut() else {
+            let _ = self.rect_gs.set(None);
+            return None;
+        };
+        if src.last_try.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return None;
+        }
+        src.last_try = Some(std::time::Instant::now());
+        let gs = match gdk_shader::emit::rectangle_gs(&src.vs_dxil) {
+            Ok(gs) => gs,
+            Err(e) => {
+                // Translation is deterministic for a given vertex program:
+                // negative-cache it and drop the source.
+                tracing::warn!(error = %e, "metal: no lazy rectangle geometry shader");
+                *guard = None;
+                let _ = self.rect_gs.set(None);
+                return None;
+            }
+        };
+        let built = crate::metal::metal().and_then(|m| {
+            m.render_pipeline(
+                Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                src.ps_container.as_deref(),
+                &src.targets,
+                &[],
+            )
+            .ok()
+        });
+        let Some(p) = built else {
+            return None;
+        };
+        MADE[3].fetch_add(1, Ordering::Relaxed);
+        let done = Some((p.handle, p.threads));
+        let _ = self.rect_gs.set(done);
+        *guard = None;
+        self.rect_gs.get().copied().flatten()
     }
 }
 
@@ -353,6 +426,54 @@ fn shader_override_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
+/// Where translated compute shaders are written (`MACBOX_SHADER_DUMP_DIR`, a
+/// directory outside the repository), in the override directory's format: so
+/// one can be edited and placed in `MACBOX_SHADER_OVERRIDE_DIR` to measure a
+/// change to that shader alone.
+fn shader_dump_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("MACBOX_SHADER_DUMP_DIR").filter(|v| !v.is_empty())?);
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                tracing::info!(dir = %dir.display(), "metal: writing translated compute shaders (MACBOX_SHADER_DUMP_DIR)");
+                Some(dir)
+            }
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "metal: MACBOX_SHADER_DUMP_DIR cannot be created; nothing is written");
+                None
+            }
+        }
+    })
+    .as_deref()
+}
+
+/// The files `dump_compute` writes for a shader: `<hash>.dxil`, the container
+/// the pipeline is made from, and `<hash>.metal`, the translator's MSL (when
+/// it made one) after a `// threads: X,Y,Z` line the override loader reads.
+fn dump_files(hash: &str, container: &[u8], msl: Option<&(String, [u32; 3])>) -> Vec<(String, Vec<u8>)> {
+    let mut files = vec![(format!("{hash}.dxil"), container.to_vec())];
+    if let Some((src, [x, y, z])) = msl {
+        files.push((format!("{hash}.metal"), format!("// threads: {x},{y},{z}\n{src}").into_bytes()));
+    }
+    files
+}
+
+/// Writes a compute shader to `MACBOX_SHADER_DUMP_DIR` once: files already
+/// there (an earlier run's, or one being edited) are left as they are.
+fn dump_compute(hash: &str, container: &[u8], msl: Option<&(String, [u32; 3])>) {
+    let Some(dir) = shader_dump_dir() else { return };
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    for (name, bytes) in dump_files(hash, container, msl) {
+        let path = dir.join(name);
+        if !path.exists() && let Err(e) = std::fs::write(&path, bytes) {
+            tracing::warn!(path = %path.display(), error = %e, "metal: a translated shader could not be written");
+        }
+    }
+}
+
 fn parse_msl_threads_hint(src: &str, fallback: [u64; 3]) -> [u64; 3] {
     let Some(first) = src.lines().next() else {
         return fallback;
@@ -410,7 +531,28 @@ fn load_compute_override(
     None
 }
 
-fn direct_msl_on() -> bool {
+/// Whether compute pipelines log the id the bridge's GPU profiler gives
+/// them in `gpu_hot/frame` (`MACBOX_METAL_STATS=2` and up, where the bridge
+/// records it), so a hot pipeline can be traced to its shader.
+fn profile_ids_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_STATS").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|l| l >= 2)))
+}
+
+/// The bridge's per-pipeline profiler id of a container: FNV-1a over its
+/// first 4096 bytes, mixed with its length (`gprof_note_cpipe` in
+/// `tools/macos/metal-bridge.sh`), low 32 bits as `gpu_hot` prints it.
+fn profile_id(container: &[u8]) -> u32 {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    for &b in container.iter().take(4096) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h ^= (container.len() as u64).wrapping_mul(1_099_511_628_211);
+    h as u32
+}
+
+pub(crate) fn direct_msl_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MACBOX_METAL_DIRECT_MSL").is_ok_and(|v| v == "1"))
 }
@@ -642,6 +784,7 @@ impl MetalPipeline {
                 .msl
                 .as_ref()
                 .map_or([64, 1, 1], |(_, t)| t.map(u64::from));
+            dump_compute(&cs.hash, &c, host[0].0.msl.as_ref());
             let external = load_compute_override(m, &cs.hash, default_threads, checked);
             let direct = if external.is_none() && direct_msl_on() && !checked {
                 if let Some((msl, threads)) = host[0].0.msl.as_ref() {
@@ -669,13 +812,29 @@ impl MetalPipeline {
             };
             let built = match external.or(direct) {
                 Some(p) => Ok(p),
-                None => m.compute_pipeline(&c, checked),
+                None => {
+                    if profile_ids_on() {
+                        tracing::info!(
+                            profile_id = format_args!("{:08x}", profile_id(&c)),
+                            shader = %cs.hash,
+                            "metal: compute pipeline profile id (the id gpu_hot/frame lists)"
+                        );
+                    }
+                    m.compute_pipeline(&c, checked)
+                }
             };
+            let reads_typed_buffer = stages[0].0.translated().map_or(true, |t| t.reads_typed_buffer);
+            let writes_buf_uavs = (compute_access.uav_write_mask & 1) != 0;
+            let writes_title_memory = compute_access.writes_title_memory;
             return match built {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
+                    writes_tex_uavs: (compute_access.uav_write_mask & 2) != 0,
                     compute_access,
+                    reads_typed_buffer,
+                    writes_buf_uavs,
+                    writes_title_memory,
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
@@ -756,16 +915,39 @@ impl MetalPipeline {
                 vs_container: containers[0].clone(),
                 ps_container: containers.get(1).cloned(),
                 targets,
+                last_try: None,
             }))
         } else {
             None
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        let mut writes_tex_uavs = false;
+        let mut reads_typed_buffer = false;
+        let mut writes_buf_uavs = false;
+        let mut writes_title_memory = false;
+        for (s, _) in &stages {
+            if let Some(t) = s.translated() {
+                let acc = ComputeAccess::from_translated(t);
+                writes_tex_uavs |= (acc.uav_write_mask & 2) != 0;
+                reads_typed_buffer |= t.reads_typed_buffer;
+                writes_buf_uavs |= (acc.uav_write_mask & 1) != 0;
+                writes_title_memory |= acc.writes_title_memory;
+            } else {
+                writes_tex_uavs = true;
+                reads_typed_buffer = true;
+                writes_buf_uavs = true;
+                writes_title_memory = true;
+            }
+        }
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
+            writes_tex_uavs,
             compute_access: ComputeAccess::CONSERVATIVE,
+            reads_typed_buffer,
+            writes_buf_uavs,
+            writes_title_memory,
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,
@@ -791,6 +973,29 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The id must be the bridge's: FNV-1a over at most the first 4096
+    /// bytes, then the length mixed in.
+    #[test]
+    fn the_profile_id_is_the_bridges() {
+        assert_eq!(profile_id(b"DXBC"), 0x71e4_cd92);
+        let long: Vec<u8> = (0..20).flat_map(|_| 0..=255u8).collect();
+        assert_eq!(profile_id(&long), 0x89f2_af25, "past 4096 bytes only the length counts");
+    }
+
+    /// A dump is what the override loader reads back: the container as
+    /// `.dxil`, the MSL as `.metal` after the threads line it parses.
+    #[test]
+    fn dumped_files_are_the_override_format() {
+        let msl = ("kernel void k() {}".to_owned(), [8, 4, 1]);
+        let files = dump_files("0123456789abcdef", b"DXBC", Some(&msl));
+        assert_eq!(files[0], ("0123456789abcdef.dxil".to_owned(), b"DXBC".to_vec()));
+        assert_eq!(files[1].0, "0123456789abcdef.metal");
+        let src = String::from_utf8(files[1].1.clone()).unwrap();
+        assert_eq!(parse_msl_threads_hint(&src, [64, 1, 1]), [8, 4, 1]);
+        assert!(src.ends_with("kernel void k() {}"));
+        assert_eq!(dump_files("0123456789abcdef", b"DXBC", None).len(), 1, "no MSL: the container alone");
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {

@@ -147,6 +147,14 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     (tick, wait)
 }
 
+/// `MACBOX_FRAME_LOCK=1`: frame waits never time out early, so the title's
+/// frames are capped at the interval's rate. Off by default: a title that
+/// times out to start a frame early is then not held to its tick.
+fn frame_locked() -> bool {
+    static LOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOCKED.get_or_init(|| std::env::var("MACBOX_FRAME_LOCK").is_ok_and(|v| v == "1"))
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -161,10 +169,12 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // The tick is only logged (diagnostics); taking it is what counts.
+    let locked = frame_locked();
+    // A locked wait takes its tick even when it would time out, so no
+    // frame starts before its tick.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (tick, wait) = next_tick(kind, limit);
-    let hr = if wait > limit {
+    let (tick, wait) = next_tick(kind, if locked { Duration::MAX } else { limit });
+    let hr = if !locked && wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
     } else {

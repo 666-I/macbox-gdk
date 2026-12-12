@@ -74,6 +74,8 @@ impl Hasher for FxHasher {
 
 type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+mod agx;
+mod barriers;
 #[cfg(test)]
 pub(crate) mod check;
 
@@ -96,6 +98,47 @@ pub const LOADS: u32 = 16;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE;
+/// Mac: consecutive group barriers where only hand-overs across the halves
+/// and arithmetic stand between them meet at one ([`barriers`],
+/// `emit::Options::halves_coalesce`). Not one of [`ALL`]: asked for by its
+/// own switch, and kept apart from the clean-up's checks.
+pub const BARRIERS: u32 = 32;
+
+/// [`BARRIERS`]: modules it changed and barriers it left out, in this
+/// process.
+static COALESCED: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+thread_local! {
+    /// [`BARRIERS`] on this thread: barriers it saw and left out.
+    static COALESCED_HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a module of [`BARRIERS`] that had `seen` barriers and left out
+/// `removed` of them.
+pub(crate) fn note_coalesced((seen, removed): (usize, usize)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if removed > 0 {
+        COALESCED[0].fetch_add(1, Relaxed);
+        COALESCED[1].fetch_add(removed as u64, Relaxed);
+    }
+    COALESCED_HERE.with(|c| {
+        let (s, r) = c.get();
+        c.set((s + seen as u64, r + removed as u64));
+    });
+}
+
+/// [`BARRIERS`] so far in this process: modules changed, barriers left out.
+pub fn coalesced() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COALESCED[0].load(Relaxed), COALESCED[1].load(Relaxed))
+}
+
+/// [`BARRIERS`] so far on this thread: barriers seen, barriers left out.
+#[cfg(test)]
+pub(crate) fn coalesced_here() -> (u64, u64) {
+    COALESCED_HERE.with(std::cell::Cell::get)
+}
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -728,6 +771,41 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Push bitcast through select when both arms already exist in `ty`
+                        // (via an inverse bitcast or a 32-bit constant). Bit-exact for all
+                        // 32-bit bit patterns including NaNs and -0.0.
+                        if let V::Inst(y) = x
+                            && let Op::Select(c, a, b) = self.insts[y as usize].op
+                        {
+                            let cast_arm = |m: &mut Self, arm: V| -> Option<V> {
+                                match arm {
+                                    V::Inst(ai) => match m.insts[ai as usize].op {
+                                        Op::Cast(Cast::Bitcast, z) if m.type_of(z) == ty => Some(z),
+                                        _ => None,
+                                    },
+                                    V::Const(ci) => {
+                                        let to_float = matches!(m.types[ty.0 as usize], TypeDef::Float);
+                                        match m.consts[ci as usize].1 {
+                                            Const::Int(bits) if to_float && m.int_bits(from) == Some(32) => {
+                                                Some(m.f32(bits as u32))
+                                            }
+                                            Const::Float(bits) if m.int_bits(ty) == Some(32) => {
+                                                Some(m.int_const(ty, i64::from(bits as i32)))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(a2) = cast_arm(self, a)
+                                && let Some(b2) = cast_arm(self, b)
+                            {
+                                self.insts[i as usize].op = Op::Select(c, a2, b2);
+                                *changed = true;
+                                return None;
+                            }
+                        }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
                         match self.consts[c as usize].1 {
@@ -919,7 +997,18 @@ impl Module {
                         let safe_to_hoist = self.class(&effects, i) == Effect::Pure
                             && (b == h
                                 || match self.insts[i as usize].op {
-                                    Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..) | Op::Load(..) => false,
+                                    // Integer div/rem may trap on /0; IEEE-754 float fdiv never
+                                    // traps on GPU (1.0/0.0 = inf), so loop-invariant fdiv (such
+                                    // as BVH triangle shear `1.0 / d[2]`) is safe to hoist.
+                                    Op::Bin(Bin::UDiv | Bin::URem, ..) | Op::Load(..) => false,
+                                    Op::Bin(Bin::SDiv, ..)
+                                        if !matches!(
+                                            self.types[self.insts[i as usize].ty.0 as usize],
+                                            TypeDef::Float
+                                        ) =>
+                                    {
+                                        false
+                                    }
                                     // Speculatively hoisting resource-indexing / memory-reading
                                     // `Effect::Pure` calls (`cbufferLoadLegacy`, `getDimensions`,
                                     // `createHandle*`, `annotateHandle`, `loadInput`) out of
@@ -1289,7 +1378,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    pub(crate) fn drop_dead(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];

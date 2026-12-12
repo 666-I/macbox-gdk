@@ -39,6 +39,23 @@ struct CachedPage {
     write_marked: Option<Option<V>>,
 }
 
+impl CachedPage {
+    /// Record marks for this access, replacing guarded marks with an
+    /// unguarded mark when all active lanes are covered.
+    fn record_marks(&mut self, write: bool, active: Option<V>) -> bool {
+        let mut updated = false;
+        if write && (self.write_marked.is_none() || active.is_none()) {
+            self.write_marked = Some(active);
+            updated = true;
+        }
+        if self.miss_marked.is_none() || active.is_none() {
+            self.miss_marked = Some(active);
+            updated = true;
+        }
+        updated
+    }
+}
+
 /// Scope frame pushed by `begin_guarded` and popped by `end_guarded`.
 struct GuardFrame {
     entries: Vec<(PageKey, CachedPage)>,
@@ -270,12 +287,12 @@ impl Lower<'_> {
         m = self.s.m.bin(c, Bin::And, m, valid);
         let zero = self.s.m.i32(0);
         let cur = self.mem_cache.cur_miss.expect("coalesce active");
+        // Last-miss-wins saves 2 ALU ops per page walk while still recording a
+        // valid non-block-0 uncovered page-table entry on exit.
         let next = if cur == zero {
             self.s.m.select(c, m, entry, zero)
         } else {
-            let empty = self.s.m.cmp(c, pred::EQ, cur, zero);
-            let take = self.s.m.bin(c, Bin::And, m, empty);
-            self.s.m.select(c, take, entry, cur)
+            self.s.m.select(c, m, entry, cur)
         };
         self.mem_cache.cur_miss = Some(next);
         self.mem_cache.had_coalesced_read_miss = true;
@@ -334,6 +351,17 @@ impl Lower<'_> {
         // Pages written here are marked in the page table's bitmap.
         self.s.view_index.remove(&handle);
         handle
+    }
+
+    fn cached_memory_entry(&mut self, page: CachedPage, lo: V, handle: V) -> MemoryEntry {
+        MemoryEntry {
+            handle,
+            offset: self.s.m.bin(self.cur, Bin::Sub, lo, page.start),
+            entry: page.entry,
+            block: page.block,
+            l1: page.l1,
+            miss: page.miss,
+        }
     }
 
     /// Looks up `(hi:lo)` in the guard-scoped and dominating page-table caches,
@@ -397,14 +425,7 @@ impl Lower<'_> {
                     }
                 };
                 if !already_marked {
-                    if write && (e.write_marked.is_none() || active.is_none()) {
-                        e.write_marked = Some(active);
-                        updated = true;
-                    }
-                    if e.miss_marked.is_none() || active.is_none() {
-                        e.miss_marked = Some(active);
-                        updated = true;
-                    }
+                    updated |= e.record_marks(write, active);
                 }
                 if updated {
                     if fi + 1 == depth {
@@ -415,18 +436,7 @@ impl Lower<'_> {
                             .push((key, e));
                     }
                 }
-                let offset = self.s.m.bin(self.cur, Bin::Sub, lo, e.start);
-                return (
-                    MemoryEntry {
-                        handle,
-                        offset,
-                        entry: e.entry,
-                        block: e.block,
-                        l1: e.l1,
-                        miss: e.miss,
-                    },
-                    already_marked,
-                );
+                return (self.cached_memory_entry(e, lo, handle), already_marked);
             }
 
             // 2. Search dominating depth-0 spine entries (most-recent/deepest first
@@ -458,14 +468,7 @@ impl Lower<'_> {
                     }
                 };
                 if !already_marked {
-                    if write && (e.write_marked.is_none() || active.is_none()) {
-                        e.write_marked = Some(active);
-                        updated = true;
-                    }
-                    if e.miss_marked.is_none() || active.is_none() {
-                        e.miss_marked = Some(active);
-                        updated = true;
-                    }
+                    updated |= e.record_marks(write, active);
                 }
                 if updated {
                     if depth == 0 {
@@ -479,12 +482,7 @@ impl Lower<'_> {
                                 list[idx].handles[slot] = Some((cur_ir, handle));
                             }
                             if !already_marked {
-                                if write && (list[idx].write_marked.is_none() || active.is_none()) {
-                                    list[idx].write_marked = Some(active);
-                                }
-                                if list[idx].miss_marked.is_none() || active.is_none() {
-                                    list[idx].miss_marked = Some(active);
-                                }
+                                list[idx].record_marks(write, active);
                             }
                         } else {
                             // Keep `handles[slot]` only if it already dominates `cur_ir`
@@ -513,18 +511,7 @@ impl Lower<'_> {
                             .push((key, e));
                     }
                 }
-                let offset = self.s.m.bin(self.cur, Bin::Sub, lo, e.start);
-                return (
-                    MemoryEntry {
-                        handle,
-                        offset,
-                        entry: e.entry,
-                        block: e.block,
-                        l1: e.l1,
-                        miss: e.miss,
-                    },
-                    already_marked,
-                );
+                return (self.cached_memory_entry(e, lo, handle), already_marked);
             }
 
             // 3. Cache miss: walk the page table and record in the current scope.

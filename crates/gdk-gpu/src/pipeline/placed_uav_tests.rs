@@ -78,6 +78,8 @@ fn store_shader() -> Arc<Shader> {
     Arc::new(Shader {
         stage: "compute",
         hash: blake3::hash(&native.code).to_hex()[..16].to_owned(),
+        cadence: None,
+        debug_name: None,
         full_hash: *blake3::hash(&native.code).as_bytes(),
         size: container.len(),
         container: std::sync::Mutex::new(container),
@@ -85,6 +87,7 @@ fn store_shader() -> Arc<Shader> {
         translated: OnceLock::from(Some(Translated {
             host,
             used: native.used,
+            reads_typed_buffer: false,
         })),
         options: None,
         counted: OnceLock::new(),

@@ -116,8 +116,10 @@ pub(crate) struct Lowered {
     /// a table), and whether as unordered access views.
     pub heap: bool,
     pub heap_writes: bool,
-    /// Per-domain bindless `ResourceHeap` access mask:
-    /// bit 0 = buf read, bit 1 = tex read, bit 2 = buf write, bit 3 = tex write.
+    /// Per-domain bindless `ResourceHeap` access mask and typed-buffer flags:
+    /// bit 0 = heap buf read, bit 1 = heap tex read, bit 2 = heap buf write,
+    /// bit 3 = heap tex write, bit 4 = typed-buffer read, bit 5 = typed-buffer write,
+    /// bit 6 = typed-buffer flags known.
     pub heap_domains: u8,
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
@@ -160,6 +162,12 @@ pub(crate) struct Lowered {
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
+    /// Whether cross-threadgroup device synchronization was detected.
+    #[cfg(test)]
+    pub device_sync: bool,
+    /// Mode arguments of written `dx.op.barrier` calls.
+    #[cfg(test)]
+    pub barrier_modes: Vec<Option<i64>>,
     /// What the written module holds, for structural tests.
     #[cfg(test)]
     pub shape: Shape,
@@ -243,6 +251,35 @@ pub(crate) struct Parts<'a> {
     pub halves_local: HalvesLocal,
     /// The Mac line's settings (`mac`).
     pub mac: Mac,
+}
+
+#[cfg(test)]
+impl<'a> Parts<'a> {
+    /// Common defaults for synthetic tests; each test overrides what it needs.
+    pub(crate) fn for_test(
+        native: &'a NativeProgram,
+        p: &'a Program,
+        st: &'a Structured,
+        io: &'a Io,
+        res: &'a Resources,
+    ) -> Self {
+        Self {
+            native, p, st, io, res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            halves_local: Default::default(),
+            mac: Default::default(),
+        }
+    }
 }
 
 enum Stop {
@@ -460,6 +497,43 @@ type EntryAddress = (usize, u32);
 
 type HandleKey = (usize, Site, u8, bool, (u32, u32));
 
+fn collect_source_load_keys(src: &Source, out: &mut Set<(Site, u8)>) {
+    match src {
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            out.insert((*load, *first));
+        }
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            for a in args {
+                collect_source_load_keys(a, out);
+            }
+        }
+        Source::LanePhi { args, .. } => {
+            for a in args.iter().flatten() {
+                collect_source_load_keys(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_source_load_key(src: &Source, set: &Set<(Site, u8)>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    match src {
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            set.contains(&(*load, *first))
+        }
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            args.iter().any(|a| has_source_load_key(a, set))
+        }
+        Source::LanePhi { args, .. } => {
+            args.iter().flatten().any(|a| has_source_load_key(a, set))
+        }
+        _ => false,
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     /// A linked pair's plan (`mesh::plan_merge`), for the registers at the end.
@@ -510,6 +584,7 @@ struct Lower<'a> {
     root_srv_reads: BTreeMap<u8, Option<u32>>,
     samplers: Vec<[u32; 4]>,
     descriptors: Map<(Site, bool), &'a Source>,
+    uav_image_loads: Set<(Site, u8)>,
     scalar: Map<Site, Address>,
     exports: Map<Site, &'a Export>,
     interps: Map<Site, &'a Interp>,
@@ -600,6 +675,8 @@ struct Lower<'a> {
     root_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: deferred exact output count emission (`Options::mesh_exact`).
+    mesh_plan: Option<(super::meshexact::Plan, super::shader::Mesh)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -981,6 +1058,7 @@ impl<'a> Lower<'a> {
                         Fields::Buffer { cache, .. }
                         | Fields::Flat { cache, .. }
                         | Fields::Smem { cache, .. } => cache.glc,
+                        Fields::Image { cache, .. } => cache.glc && n.starts_with("image_store"),
                         _ => false,
                     }
             });
@@ -989,9 +1067,27 @@ impl<'a> Lower<'a> {
             let has_vscnt = insts().any(|i| i.name() == "s_waitcnt_vscnt");
             let has_mem_atomic = insts().any(|i| {
                 let n = i.name();
-                n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")
+                n.starts_with("buffer_atomic_")
+                    || n.starts_with("global_atomic_")
+                    || n.starts_with("image_atomic_")
             });
-            has_glc_mem || has_cache_inv || (has_vscnt && has_mem_atomic)
+            let has_returning_atomic = insts().any(|i| {
+                let n = i.name();
+                (n.starts_with("buffer_atomic_")
+                    || n.starts_with("global_atomic_")
+                    || n.starts_with("image_atomic_"))
+                    && match &i.fields {
+                        Fields::Buffer { cache, .. }
+                        | Fields::Flat { cache, .. }
+                        | Fields::Image { cache, .. } => cache.glc,
+                        _ => false,
+                    }
+            });
+            let has_barrier = insts().any(|i| i.name() == "s_barrier");
+            has_glc_mem
+                || has_cache_inv
+                || (has_vscnt && has_mem_atomic)
+                || (has_returning_atomic && writes_uavs && has_barrier)
         };
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"))
@@ -1246,6 +1342,22 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            uav_image_loads: {
+                let mut set = Set::default();
+                for d in &x.res.descriptors {
+                    if d.role != Role::Sampler
+                        && let Some(inst) = p
+                            .blocks
+                            .get(d.site.0)
+                            .and_then(|b| b.insts.get(d.site.1))
+                        && (inst.name().starts_with("image_store")
+                            || inst.name().starts_with("image_atomic_"))
+                    {
+                        collect_source_load_keys(&d.source, &mut set);
+                    }
+                }
+                set
+            },
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
@@ -1301,6 +1413,7 @@ impl<'a> Lower<'a> {
                 if db_shader_control & 1 << 16 != 0),
             root_memory,
             flat: None,
+            mesh_plan: None,
             no_barrier,
             split_barriers,
             half_outputs: half_outputs(&x.native.io),
@@ -1973,6 +2086,7 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        self.s.m.fast_fp = self.x.mac.fast_fp;
         let p = self.x.p;
         self.soft_clip();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -2149,6 +2263,8 @@ impl<'a> Lower<'a> {
             }
             self.lds_last = None;
             self.mask_ok = self.mask_data == MaskData::Console;
+            self.maybe_emit_mesh_counts(b)
+                .map_err(|w| unsupported(0, w))?;
             self.tail[b] = Some(self.cur);
             self.mem_cache_leave_block(b);
             self.level = self.cur;
@@ -2203,10 +2319,12 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        #[cfg(test)]
+        let barrier_modes = self.s.m.int_call_args("dx.op.barrier", 1);
         let heap_writes_buf =
-            (self.heap_domains & 4) != 0 || (self.heap[1] && self.heap_domains == 0);
+            (self.heap_domains & 4) != 0 || (self.heap[1] && (self.heap_domains & 0xf) == 0);
         let heap_writes_tex =
-            (self.heap_domains & 8) != 0 || (self.heap[1] && self.heap_domains == 0);
+            (self.heap_domains & 8) != 0 || (self.heap[1] && (self.heap_domains & 0xf) == 0);
         self.s.m.read_only_buffers =
             !self.writes_buf_uavs && !self.writes_title_memory && !heap_writes_buf;
         self.s.m.read_only_textures = !self.writes_tex_uavs && !heap_writes_tex;
@@ -2229,7 +2347,7 @@ impl<'a> Lower<'a> {
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
-            heap_domains: self.heap_domains,
+            heap_domains: self.heap_domains | 0x40,
             view_marks: self.s.view_writes.is_some(),
             host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
@@ -2242,6 +2360,10 @@ impl<'a> Lower<'a> {
             rovs: self.s.flags & flags::ROVS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            device_sync: self.device_sync,
+            #[cfg(test)]
+            barrier_modes,
             #[cfg(test)]
             lock_calls: [
                 "dx.op.isHelperLane.i1",
@@ -6389,24 +6511,36 @@ impl<'a> Lower<'a> {
         } else {
             props
         };
-        if !sampler && props.0 & 0x1000 != 0 {
-            self.uav_handle = true;
-        }
-        // A descriptor from the resource heap itself: the host cannot tell
-        // which slots the program reads, or writes through unordered access,
-        // but DXIL `ResourceProperties` tells us whether it is a buffer or texture.
-        if !sampler && self.is_heap_direct(src) {
+        if !sampler {
             let rk = props.0 & 0xff;
-            let dom = match rk {
-                1..=9 => 2u8,        // Texture1D..CubeArray
-                10..=13 | 16 => 1u8, // TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, RTAS
-                _ => 3u8,
-            };
-            self.heap[0] = true;
-            self.heap_domains |= dom;
             if props.0 & 0x1000 != 0 {
-                self.heap[1] = true;
-                self.heap_domains |= dom << 2;
+                self.uav_handle = true;
+            }
+            // DXIL TypedBuffer (`rk == 10`) lowers to Metal `texture_buffer`,
+            // which goes through Apple Silicon's texture cache rather than the
+            // plain buffer cache. Track typed-buffer accesses across both
+            // bindless heap handles and descriptor-table handles.
+            if rk == 10 {
+                self.heap_domains |= 0x10;
+                if props.0 & 0x1000 != 0 {
+                    self.heap_domains |= 0x20;
+                }
+            }
+            // A descriptor from the resource heap itself: the host cannot tell
+            // which slots the program reads, or writes through unordered access,
+            // but DXIL `ResourceProperties` tells us whether it is a buffer or texture.
+            if self.is_heap_direct(src) {
+                let dom = match rk {
+                    1..=9 => 2u8,        // Texture1D..CubeArray
+                    10..=13 | 16 => 1u8, // TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, RTAS
+                    _ => 3u8,
+                };
+                self.heap[0] = true;
+                self.heap_domains |= dom;
+                if props.0 & 0x1000 != 0 {
+                    self.heap[1] = true;
+                    self.heap_domains |= dom << 2;
+                }
             }
         }
         match src {
@@ -9055,74 +9189,7 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
-            "f32" | "f16" if op == "class" => {
-                // Bit k of src1 tests class k: signalling NaN, quiet NaN,
-                // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
-                let f16 = ty == "f16";
-                let x = if f16 {
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
-                    let mut h = self.half_src(inst, 0)?;
-                    if v.abs & 1 != 0 {
-                        let m = self.s.m.i32(0x7FFF);
-                        h = self.s.m.bin(c, Bin::And, h, m);
-                    }
-                    if v.neg & 1 != 0 {
-                        let s = self.s.m.i32(0x8000);
-                        h = self.s.m.bin(c, Bin::Xor, h, s);
-                    }
-                    h
-                } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
-                };
-                let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
-                } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
-                };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
-            }
+            "f32" | "f16" if op == "class" => self.lower_cmp_class(c, inst, ty == "f16")?,
             "f32" | "f16" => {
                 let (a, b) = if ty == "f16" {
                     (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
@@ -9731,6 +9798,7 @@ impl<'a> Lower<'a> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -9804,11 +9872,16 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
+        let is_atomic = name.starts_with("image_atomic_");
         let uav = store
+            || is_atomic
+            || (name != "image_load_mip" && has_source_load_key(src, &self.uav_image_loads))
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        let coherent = (!is_atomic && uav && cache.glc) || (self.device_sync && uav);
+        let coh_bit = if coherent { 0x4000 } else { 0 };
+        let props = (kind | if uav { 0x1000 } else { 0 } | coh_bit, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // DXIL's atomic operations on a 32-bit integer texture UAV; the
             // old value returns with glc. Sub is the add of the negation.
@@ -9824,9 +9897,6 @@ impl<'a> Lower<'a> {
                 "swap" => 8,
                 "cmpswap" => u32::MAX,
                 _ => return Err(name),
-            };
-            let Fields::Image { cache, .. } = &inst.fields else {
-                unreachable!()
             };
             // 16-bit coordinates (a16) are read as `addr_val` reads them.
             if *d16 {
@@ -9901,8 +9971,14 @@ impl<'a> Lower<'a> {
                     (value, self.s.m.bool(false))
                 };
                 let at = self.begin_guarded(guard);
+                if self.device_sync && cache.glc {
+                    self.barrier_with(self.cur, 2);
+                }
                 let (lo, hi) = self
                     .atomic64_of_writers(h, &cs, coords, op, value, compare, cache.glc, not_rep);
+                if self.device_sync && cache.glc {
+                    self.barrier_with(self.cur, 2);
+                }
                 let r = self.end_guarded(at, &[(lo, old[0]), (hi, old[1])]);
                 if cache.glc {
                     for (k, x) in (0..).zip(r) {
@@ -9916,8 +9992,11 @@ impl<'a> Lower<'a> {
                 // host device must support both (D3D12 options 9 and 11).
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
-            let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
+            let h = self.handle(site, src, false, (kind | 0x1000 | coh_bit, 0x105))?;
             let at = self.begin_guarded(guard);
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let (ty, suffix) = if wide {
                 (i64t, "i64")
             } else {
@@ -9950,6 +10029,9 @@ impl<'a> Lower<'a> {
                     &args,
                 )
             };
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let r = if wide {
                 let (lo, hi) = self.split64(r);
                 vec![lo, hi]

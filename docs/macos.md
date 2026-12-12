@@ -7,7 +7,7 @@ MacBox GDK runs Xbox Series X|S (GDK) executables on Apple Silicon Macs under Ro
 Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 1. Installs required build tools via Homebrew (`rustup`, `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf`).
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
-3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, and bounds-checking long DWARF symbol names in `dbghelp.dll`).
+3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, stopping a spatial audio stream's audio client when a title releases the stream before its objects, and bounds-checking long DWARF symbol names in `dbghelp.dll`).
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
 5. Signs Wine's loader (`bin/wine` and `lib/wine/x86_64-unix/wine`) ad hoc, because MetalFX temporal upscaling needs a process with a valid code signature.
 6. Builds `gdk-run.exe`.
@@ -16,6 +16,11 @@ To verify the CoreAudio timer patch, run `tools/macos/tests/coreaudio-event-time
 with MinGW-w64 installed and a default audio output device available. Set
 `WINE` to test a specific CrossOver executable. Pass `--expect-unpatched` to
 check the original timer counts on an unpatched CrossOver 26.3.0 runtime.
+
+To verify the spatial audio patch, run
+`tools/macos/tests/mmdevapi-spatial-stream-release.sh` the same way. On a
+Wine without the patch it reports one `audio_client_timer` thread left after
+the stream is released.
 
 ## Running a GDK Executable
 
@@ -28,6 +33,8 @@ tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 # Series X profile
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
 ```
+
+When MacBox exits, or `run.sh` gets Ctrl-C, SIGTERM or SIGHUP, the script stops its Wine prefix (`wineserver -k` of the same Wine and `WINEPREFIX`), so no `wineserver` or `winedevice.exe` is left behind. A prefix that another `run.sh` still uses stays up; other prefixes and Wine installs are not touched.
 
 To rebuild the native Metal bridge manually:
 
@@ -43,11 +50,14 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 |---|---|
 | `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
 | `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
-| `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
+| `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository). At start, MacBox deletes the shader translations of every other translator build in this directory, so give each build you switch between a directory of its own to keep its translations. |
 | `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
+| `MACBOX_RATE_PREFIXES=<name>:<period>[:<phase>],...` | Experimental Metal-only cadence for explicitly selected compute dispatches. See below. |
 | `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |
 | `MACBOX_FAULT_TRACKING=0\|1` | Write-watch page tracking (`tools/macos/run.sh` defaults to `1` on macOS 27+ and `0` on macOS 26.x, where Rosetta cannot resume cross-page 32-byte AVX stores) |
 | `MACBOX_NMT_PAGES=<rules>` | Fewer guarded pages via staged copy tracking: `count`, `copies`, `views`, `heaps` (picture risk), or `1` = `count,copies,views`. `tools/macos/run.sh` defaults to `1` with fault tracking on (macOS 27+) and the Metal backend; `0`/`off` guards everything as before |
+| `MACBOX_HEAP_DEFER_GUARD=0\|1` | Opt-in (default `0`): keeps descriptor-heap 64 KiB pages opened during a frame writable until frame rollover instead of re-guarding on every submission, cutting repeated write-fault and protection-call cycles while rescanning only frame-opened pages |
+| `MACBOX_HEAP_DEFER_MAX_SUBMITS=<n>` | Maximum consecutive deferred descriptor-heap syncs before re-guarding when `MACBOX_HEAP_DEFER_GUARD=1` (default `64`; caps rescan cost during non-presenting sequences) |
 | `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the native MetalFX stand-in and run the title's own FidelityFX binaries (`DeserializeComputePipelineStateX` currently returns `E_NOTIMPL`; use `MACBOX_FIDELITYFX_METALFX` to choose the upscaler mode) |
 | `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the MetalFX upscaler backend (`temporal` default: `MTLFXTemporalScaler` with Halton jitter; `spatial`: `MTLFXSpatialScaler`; `bilinear`: compute fallback). Temporal needs Wine's loader to have a valid code signature, which `setup.sh` gives it. Without one the bridge uses the spatial scaler and says why, but the title still jitters its frames for temporal, so the image shimmers until `./setup.sh` is run or `spatial` is set |
 | `MACBOX_METALFX_FG=1` | MetalFX frame generation (`MTLFXFrameInterpolator`, macOS 26+). It interpolates from the depth and motion vectors the title hands its FidelityFX temporal upscaler, so it only works once the title dispatches that upscaler (`MetalFX upscaling recorded` in the log). Many titles do so only in gameplay; some only under another console profile (`--console series-s`) or another upscaler setting in the title. The log says `MetalFX Frame Generation active` when the first frame is interpolated, and says once if none has been after 60 s of presented frames, and whether the upscaler ran at all. The FPS HUD shows `FG` only while interpolated frames are shown |
@@ -74,15 +84,18 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_TITLE_ARGV=1` | Give the title `argv` = its exe plus the arguments after `--`, in place of MacBox's own command line |
 | `MACBOX_PACKAGE_OVERLAY=<dir>` | Opt-in read-only overlay directory layered in front of virtual `G:` drive |
-| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing). At any level, a `metal frame times` line every 5 s lists each frame's present-to-present time in ms; the `metal frame summary` line always carries their p50/p95/p99, maximum and count over 100 ms |
+| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing). Profiling adds overhead, particularly at level `3`, and can affect benchmarks. At any level, a `metal frame times` line every 5 s lists each frame's present-to-present time in ms; the `metal frame summary` line always carries their p50/p95/p99, maximum and count over 100 ms |
+| `MACBOX_METAL_ERROR_INFO=1\|2` | GPU error diagnostics (`1`: encoder status and labels; `2`: also splits compute encoders to identify the failing pipeline). Level `2` can significantly reduce performance; disable it when benchmarking and use it only to investigate GPU errors. |
 | `MACBOX_METAL_FRAME_TRACE=1` | Log per-present CPU work, pending pipeline requests, and cumulative Metal archive counters |
 | `MACBOX_METAL_AMORTIZE_VIEW_PRUNE=1` | Sweep a large placed-texture descriptor cache shard again only after it grows. Frame summaries with Metal stats report the sweep count and combined CPU milliseconds spent sweeping per rendered frame. Off by default; `tools/macos/run.sh` turns it on. |
 | `MACBOX_METAL_CLEAN_VERIFY=1\|alternate` | Check previously zero texture pages against zero bytes before computing their hash, and skip upload planning after unchanged rechecks of fully initialized views. `alternate` repeats 30-second off/on/on/off blocks from the first presentation. A summary with `fast_verify_frames` between zero and `verify_frames` spans a transition. `tools/macos/run.sh` sets `1`. |
-| `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
-| `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
+| `MACBOX_METAL_FPS_OVERLAY=0` | Start with the Metal present FPS HUD overlay off (the key left of 1, `` ` `` / `§`, or `fn+F7` toggles it in game). While frame generation shows interpolated frames, the first row reads `60 FPS FG (30 real) | 33.3 ms`: frames shown, then the title's own frames per second and its frame time; otherwise `30 FPS | 33.3 ms`. The second row reads `CPU % | GPU % | RAM | SYS %` (sampled off the present thread every 500 ms): `GPU %` reads IOKit `IOAccelerator` `Device Utilization %`, `RAM` is this Wine process's `phys_footprint`, and `SYS %` is host non-reclaimable Memory Used (`(internal - purgeable) + wired + compressed` from `HOST_VM_INFO64` using hardware `host_page_size()`) divided by `vm.global_user_wire_limit` (amber `>= 85%`, red `>= 95%`) |
+| `MACBOX_METAL_RESIDENCY_DETACH=0\|1` | Attach residency sets to the queue (`0`) or request detached residency (`1`). Normally defaults to `1`; with `MTL_SHADER_VALIDATION=1` it defaults to `0` so validation can see indirect resources. An explicit setting wins; per-command-buffer residency remains separate. |
+| `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory. Each save writes the pipelines made since the last one as a new shard; shards are never rewritten. The log line `pipeline archive: N shards loaded` at start and `archive_hits`/`archive_misses` in each frame summary show whether the cache is used |
 | `MACBOX_METAL_ARCHIVE_WRITE=0\\|1` | Read existing pipeline archives without writing new ones (`0`), or allow writes (`1`). `tools/macos/run.sh` defaults to `0` with Wine from an installed CrossOver app bundle. Metal IR caching stays enabled. |
 | `MACBOX_METAL_NO_CACHE=1` | Disable the MacBox Metal disk cache |
 | `MACBOX_METAL_SERIAL_COMPUTE=0\|direct\|pipeline\|1` | Compute encoder sync mode (default `0`: concurrent, only the title's barriers order dispatches; `direct`: also a barrier on direct compute pipeline switches; `pipeline`: a barrier on every compute pipeline switch; `1`: strict serial) |
+| `MACBOX_METAL_INDIRECT_COMPUTE_CUT=0\|1` | mac: `1` commits earlier Metal work before each indirect compute dispatch (without waiting on the CPU), so the dispatch never reads stale GPU-written arguments, which shows as geometry flickering. `tools/macos/run.sh` defaults to `1`; the bridge's default when unset is `0` (work stays batched). The extra command buffers can cost some performance |
 | `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
 | `MACBOX_PHYSICAL_MAP_STATS=0\|1` | `1`: log a `physical section mapping` line per XMem physical-page section every 5 s while the title maps pages: MiB mapped now, peak and ever mapped, and how many 64 MiB and 256 MiB chunks hold a mapped page now and at peak (default `0`). |
 | `MACBOX_METAL_RT_COMPRESS=1` | Omit speculative `MTLTextureUsageShaderWrite` on pure render targets so Apple7–9 GPUs retain lossless TBDR render-target compression |
@@ -92,7 +105,10 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_REWRITE_TRAPS=0` | Keep emulating trapped AMD-only instructions instead of rewriting each site at its first trap (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`; default on) |
 | `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_FAST_FLUSH=0\|1` | Skip redundant 32-bit denormal flushes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_FAST_FP=0\|1` | Selective Apple-Silicon-safe fast-math in `gdk-shader`: emits non-strict `arcp`/`nsz`/`contract` flags, same-block `FMad` contraction, and BVH `ray.inv` reuse while protecting NaN/Inf/sign-sensitive bitcasts and comparisons (default `1` on native Metal; `0` restores strict IEEE rounding/contraction and invalidates shader cache key) |
+| `MACBOX_MESH_EXACT=0\|1` | Emit exact dynamic mesh vertex/primitive output counts from a dominating block instead of static shader max counts (default `1` on native Metal; `0` falls back to static max counts for debugging mesh output mismatches and invalidates shader cache key) |
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_SHADER_DUMP_DIR=<dir>` | Write each translated compute shader once as `<hash>.dxil` (and `<hash>.metal` when MSL was made) to a directory outside the repo, in the format `MACBOX_SHADER_OVERRIDE_DIR` reads back. Keep dumps local: they are derived from title code |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
 | `MACBOX_EFFICIENCY_MODE=1` | Keep Windows process power throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) instead of opting out of it at startup |
@@ -101,16 +117,38 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_DSP_ASYNC=0` | Compute `XDsp` mono convolutions on the calling thread instead of the default dedicated DSP worker |
 | `MACBOX_AUDIO_PRIORITY=0` | Don't raise audio threads to `THREAD_PRIORITY_HIGHEST` or promote them in macOS scheduling (QoS `USER_INTERACTIVE` for every audio thread, or `THREAD_PRECEDENCE_POLICY` where macOS refuses the QoS request, as it does for Wine threads; plus `THREAD_TIME_CONSTRAINT_POLICY` for the threads that drive `XApu`/`XDsp`) |
 | `MACBOX_AUDIO_RT=0` | Keep the audio priority boost but skip `THREAD_TIME_CONSTRAINT_POLICY` (real-time scheduling) for the threads that drive `XApu`/`XDsp` |
+| `MACBOX_MUTE=1` | Silence the title's audio output, for automated runs (`./macbox.sh --mute`). Every WASAPI render buffer the process hands back is played as silence (`AUDCLNT_BUFFERFLAGS_SILENT`); streams and their timing stay as without it. The session volume is not used, because Wine's Core Audio driver applies it to the output device's own volume. The log says `the title's audio output is silenced` when it is in place |
 | `MACBOX_AUDIO_DIAG=1` | Log, every 2.5 s, the audio mixer rate (`XApuGetResultCount` calls per second), Opus and DSP timings, and whether audio threads were promoted |
 | `MACBOX_WALK_PARTIAL=auto\|all\|<hashes>` | Opt-in partial wave64 walk opening for cross-lane reads when a full exact walk fails |
 | `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_TEXTURE_BACK_GRACE=<frames>` | Frames a texture the title mapped to read stays copied back after its last read map closes (default `120`); a later read map first catches it up |
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
+| `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
+`MACBOX_RATE_PREFIXES` is unset by default. Each entry matches an embedded
+shader debug-name prefix (case-sensitive), or a substring when prefixed with
+`*`. The first matching entry wins. Periods must be at least 2; phases are
+reduced modulo the period and default to a deterministic offset based on the
+shader digest. Invalid entries are ignored. Matching direct and indirect
+Metal compute dispatches run when the logical frame of the queue submission satisfies
+`frame % period == phase`. If no frame waits have been observed, they run as
+usual. Unmatched dispatches, graphics, builder work, untracked title-memory
+writes, depth-twin work, and non-dispatch commands are not removed.
+
+Use only with work whose outputs are known to remain valid across skipped
+frames. Skipping initialization, per-frame outputs, or required producers
+can cause incorrect rendering or GPU faults. This is not a general-purpose
+performance preset.
+
 ## Controllers & Keyboard/Mouse
+
+On the Metal backend, MacBox uses macOS Game Controller for native gamepad
+input and Core Haptics for rumble, including DualShock 4 controllers that
+expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
@@ -122,6 +160,67 @@ When no physical controller is connected, keyboard + mouse drive a virtual Xbox 
 - **Triggers:** `Right Click` / `Z` (LT), `Left Click` / `C` (RT)
 - **Shoulders:** `Scroll Up` / `Q` (LB), `Scroll Down` / `E` (RB)
 - **Buttons:** `Space` / `Enter` (A), `Esc` / `Backspace` (B), `X` (X), `Y` (Y), `F` / `H` (LS / RS), `Tab` (Menu), `V` (View), Arrow keys (D-pad)
+
+## Scripted Gameplay Benchmarks
+
+Use `tools/macos/play-bench.sh` to replay input and benchmark a title on the native
+Metal backend. Pass an explicit executable path and any `macbox.sh run` options
+after `--`.
+
+```sh
+tools/macos/play-bench.sh --out /tmp/macbox-play-example \
+  --scenario tools/macos/scenarios/roam-forward.txt --loop \
+  --menu-presses 5 --menu-gap 4 --warmup 10 --duration 30 \
+  -- --mute /path/to/title.exe
+```
+
+The runner starts `macbox.sh run` with info logging by default and waits up to
+180 seconds for the first `metal frame summary`. Set `--ready-line` to a literal
+substring of the desired startup log line, and use `--ready-timeout` to allow for
+a slow build or cold start. After readiness, the runner presses `--menu-key`
+(`Enter` by default) five times at four-second intervals. Adjust
+`--menu-presses` and `--menu-gap` for the starting menu, or use
+`--menu-presses 0` to skip the phase.
+
+The scenario starts after the menu phase and continues through warm-up and
+measurement. Scenario entries use `seconds:key[:hold]`, one per line or
+comma-separated. The sample `menu-confirm.txt` sends two confirmation presses.
+`roam-forward.txt` uses the left stick to move and the right stick to turn.
+`--loop` repeats the sequence after the last key is released. For exploratory
+runs, `--seed N` adds repeatable left- and right-stick holds after the scripted
+pass, or between passes when looping. Retries replay the same schedule. Use
+the same saved starting state when comparing runs.
+
+For unattended roaming or driving, add `--stuck-recover` to sample the largest visible window
+owned by the current launch whose owner name matches `--window-owner` (case-insensitive substring,
+default `wine`). During warm-up and measurement, the runner captures the window
+every `--stuck-interval` seconds (default 4) and compares the mean absolute
+luma difference between consecutive captures downscaled to 64×36. Two
+consecutive differences below `--stuck-threshold` (default 2.0 on a 0–255 scale)
+pause the scenario for a 1.5-second `S` hold and a one-second turn, alternating
+`A` and `D` on successive recoveries. The scenario then resumes where it paused.
+
+On macOS, grant the terminal app Screen Recording permission in System Settings
+under Privacy & Security. If capture is unavailable, the runner warns and
+continues. Each attempt writes the difference series to `attempt-N.stuck.csv`.
+The successful run's summary includes the recovery count and mean difference.
+The output directory's `tmp/` holds at most the two most recent captures.
+Keep the output directory outside the source tree when enabling recovery.
+
+An early launcher exit, an unhandled exception in the log, or 20 seconds
+without a `metal frame summary` after readiness fails the attempt.
+`--freeze-timeout` changes the frame watchdog, and `--retries` sets the number
+of additional attempts (one by default). The runner returns a nonzero status
+if all attempts fail. Use a duration long enough for at least two frame
+summaries, which normally arrive about every five seconds.
+
+Each attempt keeps its full combined output in `attempt-N.log` and, once
+measurement starts, saves the measurement window in `attempt-N.measure.log`.
+On success, the runner prints statistics when `bench-summary.sh` is available.
+It skips the first batch of each metric because it can include warm-up frames.
+Without the summary tool, it prints the measurement log path.
+`--out` takes a new directory. If omitted, the runner prints the temporary
+directory where it saved the logs.
 
 ## Running Tests Under Wine
 

@@ -12,6 +12,8 @@
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
 # are converted to Wine Z:\... paths automatically.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
+# Like every variable set here, MACBOX_MUTE=1 (silence the title's audio,
+# for automated runs) reaches gdk-run.exe through Wine's environment.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -27,41 +29,124 @@ winpath() {
 }
 
 if [ -z "${WINE:-}" ]; then
-    WINE="$ROOT/target/wine-cx/bin/wine"
-    [ -x "$WINE" ] || WINE="$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine"
+    if [ "${MACBOX_WINE_ARM64:-0}" = 1 ]; then
+        for cand in "$ROOT/target/wine-arm64/bin/wine" "$HOME/Library/Caches/macbox-macos-arm64/target/wine-arm64/bin/wine"; do
+            [ -x "$cand" ] && { WINE="$cand"; break; }
+        done
+    else
+        WINE="$ROOT/target/wine-cx/bin/wine"
+        [ -x "$WINE" ] || WINE="$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine"
+    fi
 fi
-[ -x "$WINE" ] || { echo "no Wine at $WINE: run ./setup.sh first" >&2; exit 1; }
+[ -x "${WINE:-}" ] || { echo "no Wine at ${WINE:-<unset>}: run ./setup.sh (or tools/macos/build-wine-arm64.sh for ARM64) first" >&2; exit 1; }
+WINE_IS_ARM64=0
+if file "$WINE" 2>/dev/null | grep -q 'arm64'; then
+    WINE_IS_ARM64=1
+fi
+SDK_DIR="${MACBOX_ARM64EC_SDK:-$HOME/Library/Caches/macbox-macos-arm64/arm64ec-sdk}"
+if [ -z "${MACBOX_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
+    && [ -f "$SDK_DIR/crt/lib/arm64ec/msvcrt.lib" ] \
+    && [ -d "$(rustc --print sysroot 2>/dev/null)/lib/rustlib/arm64ec-pc-windows-msvc" ]; then
+    MACBOX_ARM64EC=1
+fi
+if [ "${MACBOX_ARM64EC:-0}" = 1 ]; then
+    [ "$WINE_IS_ARM64" = 1 ] || {
+        echo "MACBOX_ARM64EC=1 requires native ARM64 Wine (set MACBOX_WINE_ARM64=1)" >&2
+        exit 1
+    }
+    [ -f "$SDK_DIR/crt/lib/arm64ec/msvcrt.lib" ] || {
+        echo "ARM64EC SDK not found at $SDK_DIR: run tools/macos/fetch-arm64ec-sdk.sh first" >&2
+        exit 1
+    }
+    TARGET=arm64ec-pc-windows-msvc
+fi
 WINE_LIB="$(dirname "$WINE")/../lib"
-[ -d "$WINE_LIB/external/D3DMetal.framework" ] || [ -f "${MACBOX_MSC_LIB:-}" ] || {
-    echo "D3DMetal is missing: run ./setup.sh (or set MACBOX_MSC_LIB to libmetalirconverter.dylib)" >&2
-    exit 1
-}
-
-# Build the D3DMetal DXC helper if available so build-time shader probes work.
-DXC_LIB="${DXC_LIB:-$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib}"
-if [ -z "${MACBOX_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
-    helper="$ROOT/target/dxc-d3dmetal"
-    mkdir -p "$ROOT/target"
-    if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
-        sh tools/macos/dxc-d3dmetal.sh "$helper" || helper=
-    fi
-    if [ -n "$helper" ]; then
-        export DXC_LIB MACBOX_HELPER_DXC="$helper"
-    fi
-fi
 
 # Default to the native Metal backend and auto-wire its Unix/PE bridge + MSC.
 d MACBOX_GPU metal
+if [ "$MACBOX_GPU" != metal ]; then
+    [ -d "$WINE_LIB/external/D3DMetal.framework" ] || {
+        echo "D3DMetal is missing: run ./setup.sh (or use MACBOX_GPU=metal)" >&2
+        exit 1
+    }
+else
+    [ -d "$WINE_LIB/external/D3DMetal.framework" ] || [ -f "${MACBOX_MSC_LIB:-}" ] || [ -f /usr/local/lib/libmetalirconverter.dylib ] || {
+        echo "Metal shader converter is missing: run ./setup.sh or install standalone Metal Shader Converter (/usr/local/lib/libmetalirconverter.dylib)" >&2
+        exit 1
+    }
+fi
+
+# Build the D3DMetal DXC helper (or use native dxc on PATH) so build-time shader probes work.
+if [ -z "${MACBOX_HELPER_DXC:-}" ]; then
+    native_dxc=$(command -v dxc 2>/dev/null || true)
+    if [ -n "$native_dxc" ] && [ -x "$native_dxc" ]; then
+        export MACBOX_HELPER_DXC="$native_dxc"
+    fi
+fi
+if [ -z "${MACBOX_HELPER_DXC:-}" ]; then
+    if [ -z "${DXC_LIB:-}" ]; then
+        for cand in \
+            "$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib" \
+            "$ROOT/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib" \
+            "$HOME/Library/Caches/macbox-gdk/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib"; do
+            [ -f "$cand" ] && { DXC_LIB="$cand"; break; }
+        done
+    fi
+    if [ -n "${DXC_LIB:-}" ] && [ -f "$DXC_LIB" ]; then
+        helper="$ROOT/target/dxc-d3dmetal"
+        mkdir -p "$ROOT/target"
+        if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
+            sh tools/macos/dxc-d3dmetal.sh "$helper" || helper=
+        fi
+        if [ -n "$helper" ]; then
+            export DXC_LIB MACBOX_HELPER_DXC="$helper"
+        fi
+    fi
+fi
+
 if [ "$MACBOX_GPU" = metal ]; then
     BRIDGE="$ROOT/target/metal"
-    STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
-    UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"
-    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-fg-auto.sh -nt "$UNIX_SO" ]; then
-        CC_WIN="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
-        sh tools/macos/metal-bridge.sh "$BRIDGE" "$CC_WIN"
+    BRIDGE_ARCH="${MACBOX_BRIDGE_ARCH:-}"
+    if [ -z "$BRIDGE_ARCH" ]; then
+        if [ "$WINE_IS_ARM64" = 1 ]; then
+            BRIDGE_ARCH=arm64
+        else
+            BRIDGE_ARCH=x86_64
+        fi
+    fi
+    if [ "$BRIDGE_ARCH" = arm64 ]; then
+        UNIX_SUB="aarch64-unix"; WIN_SUB="aarch64-windows"
+    else
+        UNIX_SUB="x86_64-unix"; WIN_SUB="x86_64-windows"
+    fi
+    STUB="$BRIDGE/$WIN_SUB/macbox_metal.dll"
+    UNIX_SO="$BRIDGE/$UNIX_SUB/macbox_metal.so"
+    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-barrier-batch.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-fg-auto.sh -nt "$UNIX_SO" ]; then
+        if [ "$BRIDGE_ARCH" = arm64 ]; then
+            if [ -n "${MACBOX_METAL_CC:-}" ]; then
+                CC_WIN="$MACBOX_METAL_CC"
+            elif [ -x "$ROOT/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+                CC_WIN="$ROOT/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+            elif [ -x "$HOME/Library/Caches/macbox-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+                CC_WIN="$HOME/Library/Caches/macbox-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+            else
+                CC_WIN="arm64ec-w64-mingw32-clang"
+            fi
+        else
+            CC_WIN="${MACBOX_METAL_CC:-${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}}"
+        fi
+        MACBOX_BRIDGE_ARCH="$BRIDGE_ARCH" sh tools/macos/metal-bridge.sh "$BRIDGE" "$CC_WIN"
     fi
     d MACBOX_METAL_DLL "$(winpath "$STUB")"
-    d MACBOX_MSC_LIB "$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+    if [ -z "${MACBOX_MSC_LIB:-}" ]; then
+        if [ "$BRIDGE_ARCH" = arm64 ] && [ -f /usr/local/lib/libmetalirconverter.dylib ]; then
+            export MACBOX_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
+        elif [ -f "$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" ]; then
+            export MACBOX_MSC_LIB="$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+        elif [ -f /usr/local/lib/libmetalirconverter.dylib ]; then
+            export MACBOX_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
+        fi
+    fi
     d MACBOX_METAL_CACHE "$HOME/Library/Caches/macbox-gdk/metal-cache"
     # The installed CrossOver loader shares Metal's archive scratch directory
     # with other titles. Keep reading warm shards without contributing writes.
@@ -72,7 +157,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     # leaving shaders with stale/black textures and repeating frames.
     d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
-    d MACBOX_METAL_RT_COMPRESS 1
+    d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
@@ -84,7 +169,6 @@ fi
 # RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
 # frame; 47 ms GPU with HW_RT_ALL=0 vs 40 ms off), where M4 measured a small gain.
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
-CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
     if [ "$HOST_RAM_BYTES" -le 19327352832 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
@@ -142,6 +226,7 @@ d MACBOX_HALVES_WALK 1
 d MACBOX_HALVES_LDS_ROUNDS 1
 d MACBOX_HALVES_WHOLE_WAVE 1
 d MACBOX_HALVES_GROUP_SKIP 1
+d MACBOX_HALVES_COALESCE 1
 d MACBOX_HALVES_FAST_FIRST 1
 d MACBOX_UAV_SIZE_LEVEL0 1
 d MACBOX_CODE_TABLE_LOADS 1
@@ -157,7 +242,13 @@ d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
 d MACBOX_METAL_FAST_IR nobounds
-d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 1
+# 3: fence-split direct indirect compute only after a buffer-affecting K_BARRIER
+# following a compute write (synchronizes GPU indirect argument buffer reads
+# without the per-pipeline-switch fence overhead of =2).
+d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
+# Commit earlier work before each indirect compute dispatch so it never reads
+# stale GPU-written arguments (geometry flickering in and out).
+d MACBOX_METAL_INDIRECT_COMPUTE_CUT 1
 d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
@@ -176,7 +267,7 @@ d MIMALLOC_ARENA_EAGER_COMMIT 0
 d MACBOX_MLOCK_XMEM 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS MACBOX_KEYS_FILE; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"
@@ -193,32 +284,27 @@ target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directo
 
 # Keep the default Wine prefix outside the repository so default %LOCALAPPDATA%
 # cache/data directories always satisfy MacBox's external-data policy.
-export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix}"
+if [ "$WINE_IS_ARM64" = 1 ]; then
+    export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix-arm64}"
+    d LMISXH_AKMOCL_EFLAGS 0
+    d WINEMSYNC 1
+    d FEX_MULTIBLOCK 1
+    d FEX_DISKCACHE 1
+    d FEX_DISABLEL2CACHE 1
+    d FEX_DISKCACHEMAXFILESIZE 4294967296
+else
+    export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix}"
+    d WINEMSYNC 1
+    export ROSETTA_ADVERTISE_AVX=1
+fi
 mkdir -p "$WINEPREFIX"
 export WINEDEBUG="${WINEDEBUG:--all}"
-d WINEMSYNC 1
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-export ROSETTA_ADVERTISE_AVX=1
 
-# Reclaim orphaned Apple Metal binary-archiver temp directories (macOS can leave
-# multi-gigabyte `gpuarchiver-*` folders behind after failed/interrupted
-# `MTLBinaryArchive` saves) and stale MacBox archive temp/old-variant files.
-if [ "${MACBOX_SKIP_CACHE_PRUNE:-0}" != 1 ]; then
-    _darwin_cache=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)
-    if [ -n "$_darwin_cache" ] && [ -d "$_darwin_cache" ]; then
-        for _ga_dir in \
-            "$_darwin_cache/com.codeweavers.CrossOver.wineloader/com.apple.gpuarchiver" \
-            "$_darwin_cache/com.apple.gpuarchiver"; do
-            [ -d "$_ga_dir" ] && find "$_ga_dir" -mindepth 1 -maxdepth 1 -name 'gpuarchiver-*' -mmin +1 -exec rm -rf {} + 2>/dev/null || true
-        done
-    fi
-    _mcache="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
-    if [ -d "$_mcache" ]; then
-        find "$_mcache" -maxdepth 2 -name '*.tmp.*' -mmin +10 -delete 2>/dev/null || true
-        # Keep the newest metal-cache-v2-* variant; prune older unused variants after 7 days.
-        find "$_mcache" -mindepth 1 -maxdepth 1 -type d -name 'metal-cache-v2-*' -mtime +7 -exec rm -rf {} + 2>/dev/null || true
-    fi
-fi
+# Old GPU-archiver scratch is reclaimed by default. Age-based pruning of
+# shared Metal cache variants is opt-in and should only be requested while
+# other users are stopped; the newest variant is always preserved.
+sh tools/macos/prune-cache.sh
 
 # Convert leading POSIX path arguments (before `--`) to Wine Z:\... paths.
 pass_raw=0
@@ -238,4 +324,45 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
-exec "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@"
+# Wine keeps its server and the prefix's service processes (winedevice.exe)
+# running after the title has ended. Shut this prefix down when gdk-run
+# exits, also on Ctrl-C, SIGTERM or SIGHUP, unless another run of this
+# script still uses the prefix. Only this Wine's server for this prefix is
+# asked to stop, so other prefixes and Wine installs keep running.
+WINESERVER="$(dirname "$WINE")/wineserver"
+SESSIONS="$WINEPREFIX/.macbox-sessions"
+mkdir -p "$SESSIONS"
+: > "$SESSIONS/$$"
+end_prefix() {
+    trap - EXIT INT TERM HUP
+    rm -f "$SESSIONS/$$"
+    for session in "$SESSIONS"/*; do
+        [ -e "$session" ] || continue
+        # A run that is still going keeps the prefix up; a crashed one's
+        # file is stale.
+        kill -0 "${session##*/}" 2> /dev/null && return 0
+        rm -f "$session"
+    done
+    [ -x "$WINESERVER" ] || return 0
+    "$WINESERVER" -k 2> /dev/null || true
+    # Wait up to 10 s for the server to be gone.
+    "$WINESERVER" -w 2> /dev/null &
+    waiter=$!
+    tries=0
+    while kill -0 "$waiter" 2> /dev/null && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    kill "$waiter" 2> /dev/null || true
+}
+trap end_prefix EXIT
+trap 'end_prefix; exit 129' HUP
+trap 'end_prefix; exit 130' INT
+trap 'end_prefix; exit 143' TERM
+
+# In the background so a signal reaches the traps while gdk-run runs; the
+# terminal stays its input.
+"$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
+status=0
+wait $! || status=$?
+exit "$status"

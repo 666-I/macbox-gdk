@@ -28,10 +28,17 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 fn prune_old_shader_caches(parent: PathBuf, keep: String) {
+    if std::env::var_os("MACBOX_SHADER_CACHE_PRUNE").is_some_and(|v| v == "0") {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("macbox-cache-prune".into())
         .spawn(move || {
+            const KEEP_OTHER: usize = 3;
+            const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+            let now = std::time::SystemTime::now();
             let Ok(entries) = std::fs::read_dir(&parent) else { return };
+            let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
                 if !path.is_dir() {
@@ -44,6 +51,20 @@ fn prune_old_shader_caches(parent: PathBuf, keep: String) {
                     && name.len() == 16
                     && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    others.push((mtime, path));
+                }
+            }
+            // Keep the newest KEEP_OTHER sibling caches and any touched within MAX_AGE
+            // so switching branches or A/B testing flags does not wipe warm caches (#174).
+            others.sort_by(|a, b| b.0.cmp(&a.0));
+            for (mtime, path) in others.into_iter().skip(KEEP_OTHER) {
+                let age = now.duration_since(mtime).unwrap_or(MAX_AGE);
+                if age >= MAX_AGE {
+                    tracing::info!(dir = %path.display(), "pruning stale shader cache");
                     let _ = std::fs::remove_dir_all(&path);
                 }
             }
@@ -657,24 +678,9 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    let key = {
-        let env_on = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        };
-        if env_on("MACBOX_METAL_HW_RT") && env_on("MACBOX_METAL_HW_RT_SHADERS") {
-            let mut h = blake3::Hasher::new();
-            h.update(&key);
-            h.update(b"hw rt shaders");
-            let mode = u8::from(env_on("MACBOX_METAL_HW_RT_ALL"))
-                | (u8::from(env_on("MACBOX_METAL_HW_RT_CANDIDATES")) << 1);
-            h.update(&[mode]);
-            *h.finalize().as_bytes()
-        } else {
-            key
-        }
-    };
+    // HW-RT mode is folded per-shader in `cached()` only for containers that
+    // match `sites::matches_container`, so toggling HW RT never invalidates
+    // the other ~4,000 cached non-RT shaders.
     // And pairing tried before half-local reads (`MACBOX_PAIRED_FIRST=1`).
     let key = if paired_first(options) {
         let mut h = blake3::Hasher::new();
@@ -708,10 +714,36 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    let key = if options.fast_fp {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fast fp");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.mesh_exact {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh exact");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.halves_group_skip {
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"halves group skip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And hand-overs across the halves at shared barriers
+    // (`MACBOX_HALVES_COALESCE=1`); off, nothing.
+    let key = if options.halves_coalesce {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves coalesce");
         *h.finalize().as_bytes()
     } else {
         key
@@ -808,6 +840,9 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
         paired_waves: crate::mac_switches::paired_waves(),
         coalesce_read_misses: crate::mac_switches::coalesce_read_misses(),
+        halves_coalesce: crate::mac_switches::halves_coalesce(),
+        fast_fp: crate::mac_switches::fast_fp(),
+        mesh_exact: crate::mac_switches::mesh_exact(),
     }
 }
 
@@ -1014,13 +1049,25 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+fn hw_rt_shader_build_key(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
+    let Some(tag) = gdk_shader::emit::hw_rt_cache_tag(container) else {
+        return *build;
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(build);
+    h.update(b"hw rt shaders v2");
+    h.update(&tag);
+    *h.finalize().as_bytes()
+}
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
-    let input = [&build[..], container].concat();
+    let eff_build = hw_rt_shader_build_key(build, container);
+    let input = [&eff_build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
@@ -1196,7 +1243,8 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5
             | u32::from(*heap_domains & 0xf) << 6
-            | u32::from(*writes_title_memory) << 10,
+            | u32::from(*writes_title_memory) << 10
+            | u32::from((*heap_domains >> 4) & 0x7) << 11,
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
@@ -1290,10 +1338,10 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
     }
     let heap = memory & 8 != 0;
-    let heap_domains = ((memory >> 6) & 0xf) as u8;
+    let heap_domains = (((memory >> 6) & 0xf) | (((memory >> 11) & 0x7) << 4)) as u8;
     // Backfill legacy VSH2 compute entries that predate per-domain bindless
     // ResourceHeap masks (re-translates to identical DXIL -> 100% Metal archive hit).
-    if stage == HwStage::Cs && heap && heap_domains == 0 {
+    if stage == HwStage::Cs && heap && (heap_domains & 0xf) == 0 {
         return None;
     }
     let msl = match r.word()? {
@@ -1467,6 +1515,29 @@ mod tests {
             translation_build(off),
             translation_build(gdk_shader::emit::Options { coalesce_read_misses: false, ..off })
         );
+    }
+
+    #[test]
+    fn the_cache_keys_on_halves_coalesce() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { halves_coalesce: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { halves_coalesce: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_fast_fp_and_mesh_exact() {
+        let off = gdk_shader::emit::Options::default();
+        let fp = gdk_shader::emit::Options { fast_fp: true, ..off };
+        let me = gdk_shader::emit::Options { mesh_exact: true, ..off };
+        let both = gdk_shader::emit::Options { fast_fp: true, mesh_exact: true, ..off };
+        assert_ne!(translation_build(off), translation_build(fp));
+        assert_ne!(translation_build(off), translation_build(me));
+        assert_ne!(translation_build(fp), translation_build(both));
+        assert_ne!(translation_build(me), translation_build(both));
     }
 
     #[test]

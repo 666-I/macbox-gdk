@@ -21,9 +21,9 @@ Usage:
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
-  balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
-  high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
-  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
+  balanced    19–36 GiB Mac: Series S, 1280x720, no retina, max tex 256, FG on
+  high        37–48 GiB Mac: Series S, 1600x900, no retina, full textures, FG on
+  quality     >48 GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
@@ -42,7 +42,7 @@ Display & Upscaling:
                                   the title's FidelityFX temporal upscaler (depth and motion
                                   vectors); some titles use it only with --console series-s or
                                   another upscaler setting. The HUD shows FG only when it works
-  --fps-hud | --no-fps-hud        Toggle in-window FPS/RAM HUD (MACBOX_FPS_HUD)
+  --fps-hud | --no-fps-hud        In-window FPS/RAM HUD at launch; ` toggles it (MACBOX_FPS_HUD)
 
 Memory & Textures:
   --max-tex-dim <px>              Cap streamed compressed texture dim: 0 (off), 128, 256, 512, 1024
@@ -81,6 +81,8 @@ Logging & Debugging:
   --stats <0|1|2|3>               Metal telemetry level (0=off, 2=GPU/CPU breakdown, 3=per-shader)
   --log <off|error|warn|info|debug|trace>  Log level (MACBOX_LOG)
   --quiet                         Shorthand for --stats 0 --log error
+  --mute                          Silence the title's audio output, e.g. for automated runs
+                                  (MACBOX_MUTE=1)
   --diagnostics                   Build with the diagnostics Cargo feature
   --dry-run                       Print resolved env vars and command without launching
 EOF
@@ -104,7 +106,6 @@ case "$1" in
         export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
         export MACBOX_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
         export MACBOX_METAL_CACHE="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
-        PC_ARGS=""
         PC_JOBS=""
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -201,6 +202,7 @@ ENV_MOUSE_SENS=""
 ENV_MOUSE_DEADZONE=""
 ENV_STEER_RAMP=""
 ENV_PREWARM=""
+ENV_MUTE=""
 
 require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
@@ -221,7 +223,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -242,7 +244,7 @@ apply_preset() {
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
@@ -269,18 +271,22 @@ apply_preset() {
             CONSOLE="series-x"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
             preset_val ENV_FG MACBOX_METALFX_FG "1"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "64"
+            # Full internal render resolution: the title's own upscaler
+            # ratio, never the reduced MACBOX_RENDER_SCALE of the smaller
+            # presets (an explicit environment value or --render-scale wins).
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "1.0"
             ;;
         bench)
             CONSOLE="series-s"
             preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
             preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
-            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
             preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
             preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
             preset_val ENV_FG MACBOX_METALFX_FG "0"
@@ -298,11 +304,19 @@ apply_preset() {
 DETECTED_GIB=0
 detect_preset() {
     MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    case "$MEM_BYTES" in ''|*[!0-9]*) MEM_BYTES=0 ;; esac
     DETECTED_GIB=$((MEM_BYTES / 1073741824))
-    if [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 18 ]; then
-        PRESET="low-ram"
-    elif [ "$DETECTED_GIB" -gt 0 ] && [ "$DETECTED_GIB" -le 28 ]; then
+    if [ "$DETECTED_GIB" -eq 0 ]; then
         PRESET="balanced"
+    elif [ "$DETECTED_GIB" -le 18 ]; then
+        PRESET="low-ram"
+    elif [ "$DETECTED_GIB" -le 36 ]; then
+        PRESET="balanced"
+    elif [ "$DETECTED_GIB" -le 48 ]; then
+        # Series X can grow a much larger unified-memory working set. Keep
+        # the automatic path on Series S through 48 GiB. A 36 GiB report
+        # found `balanced` stable where `quality` hit device page faults.
+        PRESET="high"
     else
         PRESET="quality"
     fi
@@ -335,14 +349,8 @@ if [ -z "$PRESET" ]; then
     AUTO_PRESET=1
 fi
 
-# Pass 2: parse all flags and collect positional args (title.exe + optional -- title-args).
-POS_ARGS=""
-set -- "$@"
-# Store remaining positional arguments in a clean positional list via a second shift loop.
+# Pass 2: parse flags and leave optional title arguments in the positional list.
 TARGET_EXE=""
-EXTRA_COUNT=0
-
-# Use a temporary newline-free argument array via eval-safe positional rebuild.
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
@@ -477,6 +485,8 @@ while [ $# -gt 0 ]; do
             ENV_DIAGNOSTICS="1"; shift ;;
         --prewarm)
             ENV_PREWARM="1"; shift ;;
+        --mute)
+            ENV_MUTE="1"; shift ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --)
@@ -541,7 +551,7 @@ export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
-# The Metal bridge reads MACBOX_METAL_FPS_OVERLAY; MACBOX_FPS_HUD alone is not read.
+# The Metal bridge reads MACBOX_METAL_FPS_OVERLAY first, then MACBOX_FPS_HUD; ` (left of 1) or fn+F7 toggles it in game.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
 export_if_set MACBOX_METAL_MAX_TEX_DIM "$ENV_MAX_TEX_DIM"
 export_if_set MACBOX_SPILL_SHADERS "$ENV_SPILL_SHADERS"
@@ -578,6 +588,7 @@ export_if_set MACBOX_MOUSE_SENS "$ENV_MOUSE_SENS"
 export_if_set MACBOX_MOUSE_DEADZONE "$ENV_MOUSE_DEADZONE"
 export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
 export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
+export_if_set MACBOX_MUTE "$ENV_MUTE"
 if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
     echo "macbox: prewarm: every pipeline the title creates is translated and compiled now;"
     echo "macbox: prewarm: 'host pipelines all made' is logged after every batch; wait at the title screen until it stops"

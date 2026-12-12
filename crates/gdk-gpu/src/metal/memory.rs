@@ -322,6 +322,23 @@ fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
     taken
 }
 
+/// Promotes any deferred or pressure-unwired range covering `va` back into
+/// `WRAPS`. Called on GPU pointer-page bitmap misses before `learn_missed_pages`.
+pub(crate) fn promote_deferred_at(va: u64) -> bool {
+    if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let Some((ds, dl, locked)) = take_deferred_covering(va as usize) else {
+        return false;
+    };
+    DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
+    wrap_one(ds, dl);
+    if locked && let Some(m) = super::metal() {
+        m.munlock_range(ds, dl);
+    }
+    true
+}
+
 /// [`take_deferred_covering`] on `map` with split chunk `chunk` (0: off).
 fn take_deferred_covering_in(
     map: &mut BTreeMap<usize, (usize, bool)>,
@@ -517,6 +534,38 @@ pub(crate) fn segment_valid(pins: &Pins, unmap_epoch: u64, grow_epoch: u64) -> b
     true
 }
 
+/// Returns `true` if every wrap/span recorded in `pins` at or after
+/// `unmap_epoch` is still live (not removed/replaced in `REMOVED_RING`).
+/// Callers must hold `BUILDING.read()` so no concurrent `unwrap` /
+/// `evict_cold_spans` can remove a pinned wrap between this check and
+/// `queue::enqueue_submit`.
+pub(crate) fn pins_valid(pins: &[Pins], unmap_epoch: u64) -> bool {
+    if pins.is_empty() {
+        return true;
+    }
+    if unmap_epoch == 0 {
+        return false;
+    }
+    let cur = UNMAP_EPOCH.load(Ordering::Acquire);
+    if cur == unmap_epoch {
+        return true;
+    }
+    if cur.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+        return false;
+    }
+    let ring = REMOVED_RING.read().unwrap_or_else(|e| e.into_inner());
+    if ring.epoch.saturating_sub(unmap_epoch) > REMOVED_RING_LEN as u64 {
+        return false;
+    }
+    for e in (unmap_epoch + 1)..=ring.epoch {
+        let (ep, wid) = ring.entries[(e as usize) & (REMOVED_RING_LEN - 1)];
+        if ep != e || pins.iter().any(|p| p.wrap_ids.contains(&wid)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
 /// offset from the wrap's start (`wrap_offset`, matching `pages::Table` pairs),
 /// its GPU address, and the bytes left in the wrap from it.
@@ -546,11 +595,12 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
     }
-    if w.lazy.load(Ordering::Acquire) && w.lazy.swap(false, Ordering::AcqRel) {
+    if w.lazy.load(Ordering::Acquire) {
         if let Some(m) = super::metal() {
             m.set_resident(w.handle, true);
         }
-        if w.page_id().is_none()
+        if w.lazy.swap(false, Ordering::AcqRel)
+            && w.page_id().is_none()
             && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
         {
             w.set_page_id(Some(id));
@@ -1227,6 +1277,94 @@ impl Drop for WrapCacheGuard {
     }
 }
 
+/// Read-only single-wrap lookup for zero-copy GPU detiling: returns a `Place`
+/// only when `[va, va + len)` lies wholly inside one existing wrap under a
+/// single `WRAPS.read()` hold (never allocating a new wrap or span). Promotes
+/// lazy/cold wraps into Metal residency and pins the wrap when called inside
+/// [`collecting`].
+pub(crate) fn translate_single_wrap(va: u64, len: u64) -> Option<Place> {
+    if va == 0 || len == 0 {
+        return None;
+    }
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let place = find(&map, va as usize)?;
+    if (place.left as u64) < len || place.gpu == 0 {
+        return None;
+    }
+    // Pin before `ensure_resident` so `cold_unresident_pass` cannot evict `handle` in between.
+    collect(place.handle, place.wrap_id);
+    ensure_resident(place.handle);
+    note_page_used(va, len);
+    Some(place)
+}
+
+/// Read-only multi-wrap 64 KiB page-table lookup for paged zero-copy GPU
+/// detiling (`MACBOX_METAL_GPU_DETILE_PAGED=1`). Populates `out_pages` with
+/// one 64-bit `MTLBuffer.gpuAddress` per 64 KiB virtual page covering
+/// `[va, va + len)` under a single `WRAPS.read()` hold, never allocating new
+/// wraps or spans. `va` must be 16-byte aligned: a GPU detile element is at
+/// most 16 bytes, so it cannot straddle two unrelated 64 KiB buffers. Returns
+/// `true`, ensures residency, and pins every
+/// referenced wrap (when called inside [`collecting`]) only if every 64 KiB
+/// page is wholly covered by an existing 16-byte-aligned wrap; otherwise
+/// clears `out_pages` and returns `false` with zero pins added.
+pub(crate) fn translate_paged_wraps(va: u64, len: u64, out_pages: &mut Vec<u64>) -> bool {
+    out_pages.clear();
+    if va == 0 || len == 0 || (va & 15) != 0 {
+        return false;
+    }
+    const PAGE: usize = 1 << 16;
+    let start = va as usize;
+    let Some(end) = start.checked_add(len as usize) else {
+        return false;
+    };
+    let p0 = start >> 16;
+    let p1 = end.div_ceil(PAGE);
+    let n_pages = p1 - p0;
+    out_pages.reserve(n_pages);
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut pins: Vec<(Handle, u64)> = Vec::new();
+    let mut cur_start = usize::MAX;
+    let mut cur_end = 0usize;
+    let mut cur_gpu = 0u64;
+    for p in p0..p1 {
+        let page_va = p << 16;
+        let hi = (page_va + PAGE).min(end);
+        let page_gpu = if cur_start <= page_va && cur_end >= hi {
+            cur_gpu.wrapping_add((page_va - cur_start) as u64)
+        } else {
+            let Some(place) = find(&map, page_va) else {
+                out_pages.clear();
+                return false;
+            };
+            if place.left < (hi - page_va) || place.gpu == 0 {
+                out_pages.clear();
+                return false;
+            }
+            let pin = (place.handle, place.wrap_id);
+            if pins.last() != Some(&pin) {
+                pins.push(pin);
+            }
+            cur_start = page_va;
+            cur_end = page_va.saturating_add(place.left);
+            cur_gpu = place.gpu;
+            place.gpu
+        };
+        if (page_gpu & 15) != 0 {
+            out_pages.clear();
+            return false;
+        }
+        out_pages.push(page_gpu);
+    }
+    for (h, wid) in pins {
+        // Pin before `ensure_resident` so `cold_unresident_pass` cannot evict `h` in between.
+        collect(h, wid);
+        ensure_resident(h);
+    }
+    note_page_used(va, len);
+    true
+}
+
 /// The place of `va`, if it is in a wrap; `len` bytes from it lie in one
 /// wrap, or in a span made over the run of adjacent wraps holding them
 /// (else counted in [`crossings`], and the place in the first wrap given).
@@ -1773,38 +1911,54 @@ fn cold_unresident_enabled() -> bool {
 
 #[inline]
 fn ensure_resident(handle: Handle) {
-    if COLD_OUT_COUNT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let was_out = COLD_OUT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|m| m.remove(&handle))
-        .is_some();
-    if was_out {
-        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
-        COLD_BACK.fetch_add(1, Ordering::Relaxed);
+    ensure_resident_with(handle, &COLD_OUT, &COLD_OUT_COUNT, &COLD_BACK, |handle| {
         if let Some(m) = super::metal() {
             m.set_resident(handle, true);
         }
+    });
+}
+
+fn ensure_resident_with(
+    handle: Handle,
+    cold_out: &Mutex<Option<std::collections::HashMap<Handle, usize>>>,
+    count: &AtomicUsize,
+    back: &AtomicU64,
+    restore: impl FnOnce(Handle),
+) {
+    if count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = cold_out.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if !map.contains_key(&handle) {
+        return;
+    }
+    // Keep the marker and count visible while Metal is restoring residency.
+    // Another translation must not take the fast path or reuse this handle
+    // until the bridge call has returned.
+    restore(handle);
+    if map.remove(&handle).is_some() {
+        count.fetch_sub(1, Ordering::Release);
+        back.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Removes owned wraps `>= COLD_MIN_LEN` whose pages and wrap metadata have
-/// been idle for `>= COLD_FRAMES` and have no live descriptor-heap uses from
-/// Metal's residency set, allowing macOS to compress/reclaim them.
+/// Removes owned, non-lazy, unexposed wraps `>= COLD_MIN_LEN` whose pages and
+/// wrap metadata have been idle for `>= COLD_FRAMES` and have no live
+/// descriptor-heap uses from Metal's residency set, allowing macOS to
+/// compress/reclaim them without risking GPU page faults on GPU-page-table-
+/// exposed wraps.
 fn cold_unresident_pass(frame: u64) {
     if !cold_unresident_enabled() || frame < u64::from(COLD_FRAMES) {
         return;
     }
     let Some(m) = super::metal() else { return };
     let now = frame as u32;
-    let raw_candidates: Vec<(usize, usize, Handle, u64)> = {
+    let raw_candidates: Vec<(usize, usize, Handle, u64, Option<u32>)> = {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut cands = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.len < COLD_MIN_LEN {
+            if !w.owned || w.len < COLD_MIN_LEN || w.lazy.load(Ordering::Acquire) {
                 continue;
             }
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < u64::from(COLD_FRAMES) {
@@ -1821,7 +1975,7 @@ fn cold_unresident_pass(frame: u64) {
                 }
             }
             if !any_hot {
-                cands.push((start, w.len, w.handle, w.wrap_id));
+                cands.push((start, w.len, w.handle, w.wrap_id, w.page_id()));
             }
         }
         cands
@@ -1829,17 +1983,20 @@ fn cold_unresident_pass(frame: u64) {
     if raw_candidates.is_empty() {
         return;
     }
-    // Filter out wraps still referenced by live descriptor slots or pinned in
-    // in-flight / cached command-list segments outside `WRAPS` lock.
-    let eligible: Vec<(usize, usize, Handle)> = {
+    // Filter out wraps exposed/covered in GPU page tables, referenced by live
+    // descriptor slots, or pinned in in-flight / cached segments outside `WRAPS`.
+    let page_ids: Vec<u32> = raw_candidates.iter().filter_map(|c| c.4).collect();
+    let exposed = super::pages::exposed_or_covered_ids(&page_ids);
+    let eligible: Vec<(usize, usize, Handle, Option<u32>)> = {
         let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         raw_candidates
             .into_iter()
-            .filter(|&(_, _, h, wid)| {
-                !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
+            .filter(|&(_, _, h, wid, pid)| {
+                !pid.is_some_and(|id| exposed.contains(&id))
+                    && !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
                     && !crate::descriptor::metal::has_live_uses(wid)
             })
-            .map(|(s, l, h, _)| (s, l, h))
+            .map(|(s, l, h, _, pid)| (s, l, h, pid))
             .collect()
     };
     if eligible.is_empty() {
@@ -1847,18 +2004,24 @@ fn cold_unresident_pass(frame: u64) {
     }
     let mut added = 0usize;
     let (out_len, out_bytes) = {
-        // Re-verify under `WRAPS.read()` so `unwrap` cannot concurrently bury `h`.
+        // Re-verify under `WRAPS.read()` so `unwrap` cannot concurrently bury `h`
+        // and concurrent pointer-page learning cannot expose a page-table wrap.
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let recheck_ids: Vec<u32> = eligible.iter().filter_map(|e| e.3).collect();
+        let recheck_exposed = super::pages::exposed_or_covered_ids(&recheck_ids);
         let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = COLD_OUT.lock().unwrap_or_else(|e| e.into_inner());
         let out = guard.get_or_insert_with(std::collections::HashMap::new);
-        for (start, len, h) in eligible {
-            let still_cold = !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
+        for (start, len, h, pid) in eligible {
+            let still_cold = !pid.is_some_and(|id| recheck_exposed.contains(&id))
+                && !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
                 && map.get(&start).is_some_and(|w| {
-                    w.handle == h && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
+                    w.handle == h
+                        && !w.lazy.load(Ordering::Acquire)
+                        && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if still_cold && out.insert(h, len).is_none() {
-                COLD_OUT_COUNT.fetch_add(1, Ordering::Relaxed);
+                COLD_OUT_COUNT.fetch_add(1, Ordering::Release);
                 m.set_resident(h, false);
                 added += 1;
             }
@@ -1873,6 +2036,212 @@ fn cold_unresident_pass(frame: u64) {
             out_mib = out_bytes >> 20,
             back,
             "metal: cold title wraps out of the residency set"
+        );
+    }
+}
+
+fn evict_idle_wraps_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_EVICT_IDLE_WRAPS").ok().as_deref() != Some("0"))
+}
+
+struct ColdWrapCandidate {
+    start: usize,
+    len: usize,
+    handle: Handle,
+    wrap_id: u64,
+    page_id: Option<u32>,
+    owned: bool,
+    touched: bool,
+    lazy: bool,
+    last_used: u64,
+}
+
+fn select_cold_unexposed_wraps(
+    entries: &[ColdWrapCandidate],
+    frame: u64,
+    min_age: u64,
+    exposed_or_covered: &std::collections::HashSet<u32>,
+    pinned_handles: &std::collections::HashSet<Handle>,
+    pinned_wids: &std::collections::HashSet<u64>,
+    max_evict: usize,
+) -> Vec<(usize, usize, u64)> {
+    let mut eligible: Vec<(u64, usize, usize, u64)> = entries
+        .iter()
+        .filter(|c| {
+            c.owned
+                && !c.touched
+                && !c.lazy
+                && frame.saturating_sub(c.last_used) >= min_age
+                && !c.page_id.is_some_and(|id| exposed_or_covered.contains(&id))
+                && !pinned_handles.contains(&c.handle)
+                && !pinned_wids.contains(&c.wrap_id)
+        })
+        .map(|c| (c.last_used, c.start, c.len, c.wrap_id))
+        .collect();
+    // Oldest first, then largest first so we unwire the biggest idle wraps first.
+    eligible.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+    eligible.into_iter().take(max_evict).map(|(_, s, l, wid)| (s, l, wid)).collect()
+}
+
+/// Unwires cold, untouched, non-lazy, unexposed owned `WRAPS` entries under
+/// memory pressure to release wired Mach VM pages without ever touching
+/// GPU-page-table-exposed wraps.
+///
+/// Unwired ranges are recorded in `DEFERRED_WRAPS` atomically under
+/// `BUILDING.write() -> WRAPS.write() -> DEFERRED_WRAPS.write()` so any later
+/// GPU lookup or pointer-page miss transparently re-wraps them on demand, and
+/// `unwrap()` removes them cleanly if the title frees the memory first.
+fn evict_cold_unexposed_wraps(frame: u64) {
+    if !super::texture::under_memory_pressure() || !evict_idle_wraps_enabled() {
+        return;
+    }
+    const MIN_AGE: u64 = 300;
+    const MAX_EVICT_WRAPS: usize = 32;
+
+    // Pass 1: snapshot potentially eligible cold wraps under `WRAPS.read()`.
+    let raw: Vec<ColdWrapCandidate> = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (&start, w) in map.iter() {
+            if !w.owned || w.touched.load(Ordering::Acquire) || w.lazy.load(Ordering::Acquire) {
+                continue;
+            }
+            let last_used = w.last_used.load(Ordering::Relaxed);
+            if frame.saturating_sub(last_used) < MIN_AGE {
+                continue;
+            }
+            out.push(ColdWrapCandidate {
+                start,
+                len: w.len,
+                handle: w.handle,
+                wrap_id: w.wrap_id,
+                page_id: w.page_id(),
+                owned: w.owned,
+                touched: false,
+                lazy: false,
+                last_used,
+            });
+        }
+        out
+    };
+    if raw.is_empty() {
+        return;
+    }
+
+    // Pass 2: filter out physical-heap ranges, GPU-page-table-exposed/covered
+    // wraps, pinned handles, and descriptor-pinned wraps outside `WRAPS`.
+    let cands: Vec<ColdWrapCandidate> = crate::watch::with_metal_physical_guard(|phys| {
+        raw.into_iter()
+            .filter(|c| !crate::watch::in_metal_physical_map(phys, c.start, c.len))
+            .collect()
+    });
+    if cands.is_empty() {
+        return;
+    }
+    let page_ids: Vec<u32> = cands.iter().filter_map(|c| c.page_id).collect();
+    let exposed = super::pages::exposed_or_covered_ids(&page_ids);
+    let pinned_handles: std::collections::HashSet<Handle> = {
+        let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        cands
+            .iter()
+            .filter(|c| pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&c.handle)))
+            .map(|c| c.handle)
+            .collect()
+    };
+    let pinned_wids: std::collections::HashSet<u64> = cands
+        .iter()
+        .filter(|c| crate::descriptor::metal::has_live_uses(c.wrap_id))
+        .map(|c| c.wrap_id)
+        .collect();
+    let chosen = select_cold_unexposed_wraps(
+        &cands,
+        frame,
+        MIN_AGE,
+        &exposed,
+        &pinned_handles,
+        &pinned_wids,
+        MAX_EVICT_WRAPS,
+    );
+    if chosen.is_empty() {
+        return;
+    }
+
+    // Pass 3: re-verify under `BUILDING.write() -> WRAPS.write()`, atomically
+    // unmap from `pages` only if still unexposed, move into `DEFERRED_WRAPS`,
+    // and collect handles to retire outside all locks.
+    let mut retired: Vec<Wrap> = Vec::new();
+    let mut freed_ids: Vec<u32> = Vec::new();
+    let mut views: Vec<std::sync::Arc<crate::descriptor::metal::TypedView>> = Vec::new();
+    let mut unwired_bytes: usize = 0;
+    {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        for (start, orig_len, wid) in chosen {
+            let (handle, page_id) = match map.map.get(&start) {
+                Some(w)
+                    if w.wrap_id == wid
+                        && w.len == orig_len
+                        && w.owned
+                        && !w.touched.load(Ordering::Acquire)
+                        && !w.lazy.load(Ordering::Acquire)
+                        && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= MIN_AGE =>
+                {
+                    (w.handle, w.page_id())
+                }
+                _ => continue,
+            };
+            let is_pinned = PIN_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|s| s.counts.contains_key(&handle));
+            if is_pinned || crate::descriptor::metal::has_live_uses(wid) {
+                continue;
+            }
+            if let Some(id) = page_id {
+                let unmapped = super::pages::unmap_if_unexposed(id, start as u64, orig_len as u64, |lo, hi| {
+                    map.map
+                        .range(..hi as usize)
+                        .rev()
+                        .take_while(|&(&s, other)| s + other.len > lo as usize)
+                        .filter(|&(&s, _)| s != start)
+                        .filter_map(|(&s, other)| {
+                            Some((other.page_id()?, ((s + other.len).min(hi as usize) - s.max(lo as usize)) as u32))
+                        })
+                        .max_by_key(|&(_, bytes)| bytes)
+                });
+                if !unmapped {
+                    continue;
+                }
+                freed_ids.push(id);
+            }
+            if let Some(w) = map.remove(&start) {
+                let w_len = w.len;
+                WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
+                views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                {
+                    let mut deferred = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                    let _ = remove_deferred_in(&mut deferred, start, w_len);
+                    deferred.insert(start, (w_len, false));
+                    DEFERRED_COUNT.store(deferred.len() as u64, Ordering::Relaxed);
+                }
+                unwired_bytes = unwired_bytes.saturating_add(w_len);
+                retired.push(w);
+            }
+        }
+    }
+    super::pages::free_ids(&freed_ids);
+    drop(views);
+    let unwired_n = retired.len();
+    for w in &retired {
+        bury_wrap(w);
+    }
+    if unwired_n > 0 {
+        tracing::debug!(
+            wraps = unwired_n,
+            mib = unwired_bytes >> 20,
+            "metal: unwired cold unexposed wraps under memory pressure"
         );
     }
 }
@@ -1951,17 +2320,26 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                     if adj_touched {
                         note_grown_wrap(at);
                     }
-                    true
+                    let to_unlock = if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+                        let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                        remove_deferred_in(&mut d, at, len)
+                    } else {
+                        Vec::new()
+                    };
+                    (true, to_unlock)
                 }
                 None => {
                     if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
                         tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
                     }
-                    false
+                    (false, Vec::new())
                 }
             };
             drop(map);
-            if wrapped {
+            for (s, l) in wrapped.1 {
+                m.munlock_range(s, l);
+            }
+            if wrapped.0 {
                 crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
             }
             return;
@@ -1982,7 +2360,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
             finish_removed(removed);
             continue;
         }
-        let wrapped = match wrap_writable_opts(m, at, len, lazy) {
+        let (wrapped, to_unlock) = match wrap_writable_opts(m, at, len, lazy) {
             Some(w) => {
                 let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
                     || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
@@ -2007,17 +2385,26 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                 if adj_touched {
                     note_grown_wrap(at);
                 }
-                true
+                let to_unlock = if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+                    let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                    remove_deferred_in(&mut d, at, len)
+                } else {
+                    Vec::new()
+                };
+                (true, to_unlock)
             }
             None => {
                 if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
                 }
-                false
+                (false, Vec::new())
             }
         };
         drop(map);
         drop(_building);
+        for (s, l) in to_unlock {
+            m.munlock_range(s, l);
+        }
         if wrapped {
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
         }
@@ -2121,7 +2508,7 @@ pub(crate) fn bury_view(handle: super::Handle) {
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
-    if COLD_OUT_COUNT.load(Ordering::Relaxed) > 0
+    if COLD_OUT_COUNT.load(Ordering::Acquire) > 0
         && COLD_OUT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2129,7 +2516,7 @@ fn bury_wrap(w: &Wrap) {
             .and_then(|m| m.remove(&w.handle))
             .is_some()
     {
-        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        COLD_OUT_COUNT.fetch_sub(1, Ordering::Release);
     }
     bury(w.handle);
 }
@@ -2475,6 +2862,9 @@ fn start_reap_worker() {
                 if phase == 0 || (pressure && phase == 15) {
                     super::texture::evict_unused(frame);
                 }
+                if phase == 5 && pressure {
+                    evict_cold_unexposed_wraps(frame);
+                }
                 if phase == 10 || (pressure && phase == 25) {
                     evict_cold_spans(frame);
                 }
@@ -2506,7 +2896,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             || phase == 10
             || phase == 20
             || (frame.is_multiple_of(4) && has_buried_pins())
-            || ((phase == 15 || phase == 25) && super::texture::under_memory_pressure())
+            || ((phase == 5 || phase == 15 || phase == 25) && super::texture::under_memory_pressure())
     } else {
         false
     };
@@ -2523,7 +2913,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
-fn wait_for_gpu() {
+pub(crate) fn wait_for_gpu() {
     wait_for_serial(super::queue::pending_token());
 }
 
@@ -2532,26 +2922,34 @@ fn wait_for_gpu() {
 pub(crate) fn wait_for_serial(token: u64) {
     let Some(serial) = super::queue::serial_for_token(token) else { return };
     let Some(m) = super::metal() else { return };
-    if m.completed() >= serial {
+    let mut last_done = m.completed();
+    if last_done >= serial {
         super::queue::advance_finished_tokens();
         return;
     }
-    let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
-            }
-            continue;
-        }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
+    let started = std::time::Instant::now();
+    let mut last_progress = started;
+    while last_done < serial {
+        let errors = m.errors();
+        // After an earlier recovered GPU error (`errors > 0`), keep waiting on
+        // the shared event while `completed()` advances (do NOT bail out just
+        // because another recovered fault fired, or because a heavy frame took
+        // >200 ms). When macOS revokes the GPU, `m.wait` returns `serial`
+        // immediately via `gpu_dead()`. Only break early if the queue makes
+        // zero progress for 3 s after an earlier error.
+        let step = if errors > 0 {
+            std::time::Duration::from_millis(100)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        let now_done = m.wait(serial, step);
+        if now_done >= serial {
             break;
         }
-        if m.errors() != errors {
+        if now_done > last_done {
+            last_done = now_done;
+            last_progress = std::time::Instant::now();
+        } else if errors > 0 && last_progress.elapsed() > std::time::Duration::from_secs(3) {
             break;
         }
     }
@@ -2602,29 +3000,25 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     let Some(m) = super::metal() else {
         return;
     };
-    // `len == 0` frees the whole commit: resolve its length first, so the
-    // deferred pieces after `at` (`take_deferred_covering`) go with it.
-    let len = if len == 0 {
-        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-        unwrap_len(&map, at, 0)
-    } else {
-        len
-    };
-    if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
-        let to_unlock = {
-            let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-            remove_deferred_in(&mut d, at, len)
-        };
-        for (s, l) in to_unlock {
-            m.munlock_range(s, l);
-        }
-    }
-    let removed = {
+    // Remove deferred pieces and live wraps atomically under `BUILDING -> WRAPS -> DEFERRED_WRAPS`
+    // so `evict_cold_unexposed_wraps` cannot move a wrap into `DEFERRED_WRAPS`
+    // across a concurrent `unwrap`.
+    let (removed, to_unlock) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = unwrap_len(&map, at, len);
-        remove_in(&mut map, at, len)
+        let to_unlock = if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
+            let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            remove_deferred_in(&mut d, at, len)
+        } else {
+            Vec::new()
+        };
+        let removed = remove_in(&mut map, at, len);
+        (removed, to_unlock)
     };
+    for (s, l) in to_unlock {
+        m.munlock_range(s, l);
+    }
     if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
@@ -2974,6 +3368,105 @@ pub(crate) fn debug_stats() -> String {
 mod tests {
     use super::*;
 
+    struct ColdFixture {
+        out: Mutex<Option<std::collections::HashMap<Handle, usize>>>,
+        count: AtomicUsize,
+        back: AtomicU64,
+    }
+
+    impl ColdFixture {
+        fn new(handles: &[Handle]) -> Self {
+            Self {
+                out: Mutex::new(Some(handles.iter().map(|&h| (h, 1)).collect())),
+                count: AtomicUsize::new(handles.len()),
+                back: AtomicU64::new(0),
+            }
+        }
+
+        fn ensure(&self, handle: Handle, restore: impl FnOnce(Handle)) {
+            ensure_resident_with(handle, &self.out, &self.count, &self.back, restore);
+        }
+    }
+
+    fn concurrent_cold_restores(second: Handle) {
+        use std::{sync::{Arc, mpsc}, thread, time::Duration};
+        const FIRST: Handle = 1;
+        let handles = if second == FIRST { vec![FIRST] } else { vec![FIRST, second] };
+        let state = Arc::new(ColdFixture::new(&handles));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let first = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.ensure(FIRST, |h| {
+                assert_eq!(h, FIRST);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first restore started");
+        let while_restoring = state.count.load(Ordering::Acquire);
+        let back_while_restoring = state.back.load(Ordering::Relaxed);
+        let second_thread = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                state.ensure(second, |h| { assert_eq!(h, second); });
+                done_tx.send(()).unwrap();
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("second started");
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second_thread.join().unwrap();
+        assert_eq!(while_restoring, handles.len(), "a pending restore must remain counted");
+        assert_eq!(back_while_restoring, 0, "a pending restore is not yet complete");
+        assert!(!returned_early, "another lookup must wait until the restore finishes");
+        assert_eq!(state.count.load(Ordering::Acquire), 0);
+        assert_eq!(state.back.load(Ordering::Relaxed), handles.len() as u64);
+        assert!(state.out.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_cold_restore_of_same_handle_waits() {
+        concurrent_cold_restores(1);
+    }
+
+    #[test]
+    fn concurrent_cold_restore_of_distinct_handles_stays_consistent() {
+        concurrent_cold_restores(2);
+    }
+
+    #[test]
+    fn cold_restore_fast_path_and_unrelated_handle_leave_state_unchanged() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let empty = ColdFixture::new(&[]);
+        let lock = empty.out.lock().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::scope(|s| {
+            let worker = s.spawn(|| {
+                empty.ensure(1, |_| panic!("empty fast path must not restore"));
+                done_tx.send(()).unwrap();
+            });
+            let bypassed_lock = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            drop(lock);
+            worker.join().unwrap();
+            assert!(bypassed_lock, "empty fast path must not acquire the mutex");
+        });
+        assert_eq!(empty.count.load(Ordering::Relaxed), 0);
+        assert_eq!(empty.back.load(Ordering::Relaxed), 0);
+        let one = ColdFixture::new(&[1]);
+        one.ensure(2, |_| panic!("unrelated handle must not restore"));
+        assert_eq!(one.count.load(Ordering::Relaxed), 1);
+        assert_eq!(one.back.load(Ordering::Relaxed), 0);
+        assert_eq!(one.out.lock().unwrap().as_ref().unwrap().len(), 1);
+        one.ensure(1, |_| {});
+        assert_eq!(one.count.load(Ordering::Relaxed), 0);
+        assert_eq!(one.back.load(Ordering::Relaxed), 1);
+    }
+
     /// A CPU-only commit deferred with split wraps on, of which GPU work
     /// promoted one middle chunk, is freed with `unwrap(at, 0)`: the whole
     /// commit's length is recorded, so the deferred pieces before and after
@@ -3124,8 +3617,8 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge");
             return;
         };
-        if !crate::watch::rosetta() {
-            println!("SKIPPED {name}: requires Rosetta mach_vm_remap");
+        if !crate::watch::wine_darwin() {
+            println!("SKIPPED {name}: requires macOS Wine mach_vm_remap");
             return;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -3380,6 +3873,136 @@ mod tests {
         assert!(segment_valid(&pins, u1, g1));
         note_removed_wraps(&[202]);
         assert!(!segment_valid(&pins, u1, g1), "removing a pinned wrap invalidates segment");
+    }
+
+    #[test]
+    fn select_cold_unexposed_wraps_protects_touched_lazy_exposed_pinned_and_young() {
+        let mut exposed = std::collections::HashSet::new();
+        exposed.insert(10u32);
+        let mut pinned_handles = std::collections::HashSet::new();
+        pinned_handles.insert(500u64);
+        let mut pinned_wids = std::collections::HashSet::new();
+        pinned_wids.insert(200u64);
+
+        let entries = vec![
+            // Not owned (slice): must never be selected.
+            ColdWrapCandidate { start: 0x1000, len: 64 << 20, handle: 1, wrap_id: 1, page_id: Some(1), owned: false, touched: false, lazy: false, last_used: 0 },
+            // Touched: must never be selected.
+            ColdWrapCandidate { start: 0x2000, len: 64 << 20, handle: 2, wrap_id: 2, page_id: Some(2), owned: true, touched: true, lazy: false, last_used: 0 },
+            // Lazy (already not resident): must never be selected.
+            ColdWrapCandidate { start: 0x3000, len: 64 << 20, handle: 3, wrap_id: 3, page_id: None, owned: true, touched: false, lazy: true, last_used: 0 },
+            // Exposed or proactively covered in GPU page tables: must never be selected.
+            ColdWrapCandidate { start: 0x4000, len: 64 << 20, handle: 4, wrap_id: 4, page_id: Some(10), owned: true, touched: false, lazy: false, last_used: 0 },
+            // Pinned handle in PIN_STATE: must never be selected.
+            ColdWrapCandidate { start: 0x4800, len: 64 << 20, handle: 500, wrap_id: 5, page_id: Some(5), owned: true, touched: false, lazy: false, last_used: 0 },
+            // Pinned by live descriptor slot: must never be selected.
+            ColdWrapCandidate { start: 0x5000, len: 64 << 20, handle: 6, wrap_id: 200, page_id: Some(6), owned: true, touched: false, lazy: false, last_used: 0 },
+            // Too young (age 299 < 300): must never be selected.
+            ColdWrapCandidate { start: 0x6000, len: 64 << 20, handle: 7, wrap_id: 7, page_id: Some(7), owned: true, touched: false, lazy: false, last_used: 701 },
+            // Eligible A: age 500, 16 MiB.
+            ColdWrapCandidate { start: 0x7000, len: 16 << 20, handle: 8, wrap_id: 8, page_id: Some(8), owned: true, touched: false, lazy: false, last_used: 500 },
+            // Eligible B: age 900, 32 MiB (oldest -> second after larger C).
+            ColdWrapCandidate { start: 0x8000, len: 32 << 20, handle: 9, wrap_id: 9, page_id: Some(9), owned: true, touched: false, lazy: false, last_used: 100 },
+            // Eligible C: age 900, 64 MiB (same oldest age, larger -> first).
+            ColdWrapCandidate { start: 0x9000, len: 64 << 20, handle: 10, wrap_id: 10, page_id: None, owned: true, touched: false, lazy: false, last_used: 100 },
+        ];
+
+        let chosen = select_cold_unexposed_wraps(
+            &entries,
+            1000,
+            300,
+            &exposed,
+            &pinned_handles,
+            &pinned_wids,
+            32,
+        );
+        assert_eq!(
+            chosen,
+            vec![
+                (0x9000, 64 << 20, 10),
+                (0x8000, 32 << 20, 9),
+                (0x7000, 16 << 20, 8),
+            ]
+        );
+
+        let capped = select_cold_unexposed_wraps(
+            &entries,
+            1000,
+            300,
+            &exposed,
+            &pinned_handles,
+            &pinned_wids,
+            1,
+        );
+        assert_eq!(capped, vec![(0x9000, 64 << 20, 10)]);
+    }
+
+    #[test]
+    fn translate_paged_wraps_resolves_multi_wrap_and_rejects_gaps() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(_) = super::super::metal() else {
+            println!("SKIPPED translate_paged_wraps_resolves_multi_wrap_and_rejects_gaps: no Metal bridge");
+            return;
+        };
+        const PAGE: usize = 1 << 16;
+        // Allocate a 3-page region and wrap pages 0 and 1 separately (leaving page 2 unwrapped).
+        // SAFETY: fresh committed allocation owned by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert_eq!(base & (PAGE - 1), 0);
+        wrap(base, PAGE);
+        wrap(base + PAGE, PAGE);
+
+        let mut pages = Vec::new();
+        // Multi-wrap spanning pages 0 and 1 with non-zero offset inside page 0 succeeds and pins both wraps.
+        let (ok, pins) = collecting(|| translate_paged_wraps((base + 0x4000) as u64, (PAGE + 0x2000) as u64, &mut pages));
+        assert!(ok, "contiguous multi-wrap must resolve");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pins.wrap_ids.len(), 2, "must pin both wraps");
+        assert_ne!(pages[0], 0);
+        assert_ne!(pages[1], 0);
+        assert_eq!(pages[0] & 15, 0);
+        assert_eq!(pages[1] & 15, 0);
+
+        // The detile shader reads up to 16 bytes at once. An unaligned
+        // start can place one element across two unrelated GPU buffers.
+        use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 128, height: 128, depth: 1, mips: 1,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S,
+        }).unwrap();
+        let last = layout.offset(0, 127, 127, 0).unwrap() as usize;
+        assert_eq!(last, PAGE - 4);
+        assert!((1 + last) % PAGE + 4 > PAGE, "an element crosses the page boundary");
+        for offset in [1, 2, 7, 8, 15] {
+            pages.push(1); // Failed calls must clear any previous output.
+            let (ok, pins) = collecting(|| {
+                translate_paged_wraps((base + offset) as u64, PAGE as u64, &mut pages)
+            });
+            assert!(!ok, "unaligned start {offset} must use staged detiling");
+            assert!(pages.is_empty());
+            assert!(pins.wrap_ids.is_empty());
+        }
+        let (ok, pins) = collecting(|| {
+            translate_paged_wraps((base + 16) as u64, PAGE as u64, &mut pages)
+        });
+        assert!(ok, "a 16-byte-aligned multi-page range must still resolve");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pins.wrap_ids.len(), 2);
+
+        // Spanning into unwrapped page 2 must fail cleanly with zero pins added.
+        let (ok_gap, pins_gap) = collecting(|| translate_paged_wraps(base as u64, (2 * PAGE + 64) as u64, &mut pages));
+        assert!(!ok_gap, "range crossing unwrapped page must fail");
+        assert!(pages.is_empty());
+        assert!(pins_gap.wrap_ids.is_empty());
+
+        unwrap(base + PAGE, 0);
+        unwrap(base, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
 

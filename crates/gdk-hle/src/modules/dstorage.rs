@@ -1421,9 +1421,22 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(error) => break Err(from_win32(&error)),
         }
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_READ {
+        tracing::warn!(
+            offset = request.offset,
+            size = out.len(),
+            elapsed_ms = elapsed.as_millis() as u64,
+            "dstorage: slow read"
+        );
+    }
+    READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     result
 }
+
+/// Reads slower than this are logged as warnings; they usually mean the
+/// drive holding the game data is stalling, which freezes the title.
+const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the

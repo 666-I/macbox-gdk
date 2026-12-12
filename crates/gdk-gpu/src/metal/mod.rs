@@ -15,6 +15,8 @@ pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod rt;
+#[cfg(all(test, macbox_dxc_metal))]
+mod rt_bench;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]
@@ -28,11 +30,16 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs,
-    ShutdownArgs, SubmitArgs, WaitArgs, WrapArgs,
+    Bridge, Call, HostMemoryArgs, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs,
+    PresentArgs, ReleaseArgs, ShutdownArgs, SubmitArgs, VmDetachArgs, VmRemapArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
+
+/// Boost native motor levels by 25% within Core Haptics' intensity range.
+fn native_rumble_speed(speed: u16) -> u64 {
+    (u64::from(speed) * 5 / 4).min(u64::from(u16::MAX))
+}
 
 /// Whether `MACBOX_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
@@ -81,6 +88,12 @@ pub(crate) fn shutdown() {
     }
 }
 
+/// The Metal backend if it has already been initialized, without triggering
+/// lazy initialization (useful during shutdown, status reporting, or non-Metal runs).
+pub(crate) fn metal_if_loaded() -> Option<&'static Metal> {
+    METAL.get().and_then(Option::as_ref)
+}
+
 /// Words the library writes: the last serial the GPU finished, and how many
 /// command buffers ended in an error.
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
@@ -89,9 +102,23 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+/// Highest `MTLGPUFamilyApple*` reported at init (e.g. `1009` = Apple9, 0 if unknown).
+static GPU_FAMILY: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn gpu_family() -> u64 {
+    GPU_FAMILY.load(Ordering::Relaxed)
+}
+
+/// Matches `format_supports_shader_atomic` in `tools/macos/metal-bridge-submit.sh`:
+/// `RG32_UINT` / `RG32_SINT` texture atomics require `gpu_family >= 1009` (Apple9+).
+#[cfg(test)]
+pub(crate) fn supports_rg32_shader_atomic() -> bool {
+    gpu_family() >= 1009
 }
 
 /// The bridge's test switches: a save of the pipeline archive fails once when
@@ -128,10 +155,13 @@ fn make() -> Result<Metal, String> {
         unified: 0,
         max_samplers: 0,
         test_hooks: test_hooks(),
+        host_flags: 0,
         cache,
         name: [0; 64],
         err: [0; 128],
-        archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0")),
+        archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0"))
+            | (u64::from(std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1")) << 1),
+        gpu_family: 0,
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
@@ -139,6 +169,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    GPU_FAMILY.store(init.gpu_family, Ordering::Relaxed);
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -154,6 +185,9 @@ fn make() -> Result<Metal, String> {
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,
         argument_buffer_samplers = init.max_samplers,
+        gpu_family = init.gpu_family,
+        host_arch = if init.host_flags & 1 != 0 { "arm64" } else { "x86_64" },
+        rosetta = init.host_flags & 2 != 0,
         call_ns,
         "Metal device ready through the bridge"
     );
@@ -389,6 +423,50 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// Aliases `[src, src + size)` onto `[target, target + size)` in this task
+    /// via native `mach_vm_remap` on the Unix side.
+    ///
+    /// # Safety
+    /// Both ranges must be page-aligned and owned by the caller.
+    pub(crate) unsafe fn vm_remap(&self, target: u64, src: u64, size: u64, flags: i32) -> (bool, i32, u64) {
+        let mut a = VmRemapArgs {
+            target,
+            src,
+            size,
+            flags: flags as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; caller upholds alignment and ownership.
+        unsafe { self.bridge.call(Call::VmRemap, &mut a) };
+        (a.ok != 0, a.kr as u32 as i32, a.out_addr)
+    }
+
+    /// Detaches `[target, target + size)` back to fresh zeroed anonymous RW pages
+    /// via native `mmap(MAP_PRIVATE | MAP_FIXED | MAP_ANON)` on the Unix side.
+    ///
+    /// # Safety
+    /// The caller must own `[target, target + size)`.
+    pub(crate) unsafe fn vm_detach(&self, target: u64, size: u64) -> bool {
+        let mut a = VmDetachArgs { target, size, ok: 0 };
+        // SAFETY: the entry's struct; caller owns the mapping.
+        unsafe { self.bridge.call(Call::VmDetach, &mut a) };
+        a.ok != 0
+    }
+
+    /// Queries macOS host memory counters (`hw.memsize`, `kern.memorystatus_level`,
+    /// `vm.compressor_bytes_used`, `vm.swapusage`) via native `sysctlbyname`.
+    pub(crate) fn host_memory(&self) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+        let mut a = HostMemoryArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HostMemory, &mut a) };
+        (a.ok != 0).then_some((
+            a.total,
+            a.level,
+            (a.has_compressor != 0).then_some(a.compressor),
+            (a.has_swap != 0).then_some(a.swap),
+        ))
+    }
+
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
     /// latched button state (`LMB=bit0, RMB=bit1`), returning `None` until the
     /// Metal window's mouse monitor is installed.
@@ -401,6 +479,18 @@ impl Metal {
 
     /// Polls a native macOS GameController.framework controller (DualShock 4,
     /// DualSense, Xbox) at `slot`, returning `(buttons, lt, rt, lx, ly, rx, ry)`.
+    pub(crate) fn rumble_gamepad(&self, slot: usize, low: u16, high: u16) -> bool {
+        let mut a = bridge::RumbleGamepadArgs {
+            slot: slot as u64,
+            low: native_rumble_speed(low),
+            high: native_rumble_speed(high),
+            native: 0,
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::RumbleGamepad, &mut a) };
+        a.native != 0
+    }
+
     pub(crate) fn poll_gamepad(&self, slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
         let mut a = bridge::PollGamepadArgs {
             slot: slot as u64,
@@ -572,6 +662,9 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let status = unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.drains != 0 {
+            crate::drain_before::note_bridge(a.drains, a.drain_empty, a.drain_ns);
+        }
         if status != 0 || a.ok == 0 {
             Err(SubmitFail { bad: a.bad, status, tag: a.serial })
         } else {
@@ -757,6 +850,7 @@ impl Metal {
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+        crate::drain_before::on_present();
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -837,6 +931,9 @@ impl Metal {
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            let archive = self.archive_stats(false);
+            let drain = crate::drain_before::window_text(frames);
+            crate::drain_before::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -863,11 +960,16 @@ impl Metal {
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
+                archive_hits = archive.hits,
+                archive_misses = archive.misses,
+                archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),
                 dropped = ?crate::list::metal::dropped(),
+                dropped_indirect = ?crate::list::metal::dropped_indirect(),
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 rt_as = ?bvh_builder::stats(),
+                drain = drain.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {
@@ -882,10 +984,16 @@ impl Metal {
                     frame,
                     sync = %crate::descriptor::take_metal_sync_stats(frames),
                     up = %texture::take_upload_stats(frames),
+                    fol = %crate::follow_mip::take_window_text(),
                     watch = %crate::watch::frame_line(frames),
                     msl = %crate::pipeline::metal::direct_msl_stats(),
                     "metal cpu breakdown"
                 );
+                if crate::mac_switches::halves_coalesce() {
+                    // Translations this run made (cache hits add nothing).
+                    let (modules, barriers) = gdk_shader::emit::halves_coalesce_stats();
+                    tracing::info!(frame, modules, barriers, "MACBOX_HALVES_COALESCE: barriers left out by translations so far");
+                }
                 tracing::info!(frame, "{}", p.times.line());
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));

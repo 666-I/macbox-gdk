@@ -40,6 +40,8 @@ def parse_run_log(path):
         "res_churn": [],
         "gpu_hot_comp": defaultdict(list),
         "gpu_hot_rend": defaultdict(list),
+        # profile id (as gpu_hot prints it) -> shader hashes logged by gdk-gpu
+        "profile_shaders": defaultdict(set),
         "cpu_breakdowns": [],
         "mem_breakdowns": [],
         "long_frames": [],
@@ -123,6 +125,12 @@ def parse_run_log(path):
                     data["stats_frame"].append(rec)
             elif "macbox_metal: residency churn" in line:
                 data["res_churn"].append(line)
+            elif "compute pipeline profile id" in line:
+                # gdk-gpu logs `profile_id=<8 hex> shader=<hash>` for every compute pipeline it
+                # builds at MACBOX_METAL_STATS>=2: the same id the bridge prints in gpu_hot.
+                m = re.search(r"profile_id=([0-9a-f]{8})\b.*?shader=([^\s,]+)", line)
+                if m:
+                    data["profile_shaders"][m.group(1)].add(m.group(2))
             elif "macbox_metal: gpu_hot/frame" in line:
                 # The bridge prints `gpu_hot/frame (uniq_c=.. sum_c=..ms drop=..): comp=[..]` with
                 # `<hash>(<tx>x<ty>x<tz>,<dxil>B):<ms>ms(<encs>e/<disps>d)` per pipeline, or
@@ -145,7 +153,7 @@ def parse_run_log(path):
                 data["mem_breakdowns"].append(line)
             elif "long frame" in line:
                 data["long_frames"].append(line)
-            elif "command buffer failed" in line or "Insufficient Memory" in line:
+            elif re.search(r"\bcommand buffer(?: \d+(?: \([^\n]*\))?)? failed\b", line) or "Insufficient Memory" in line:
                 data["errors"].append(line)
     return data
 
@@ -228,11 +236,11 @@ def main():
         lines.append("")
 
     # Frame summaries (steady-state)
-    f_all = [kv for kv, _ in run["frame_summaries"] if kv.get("fps", 0) > 0.5]
+    f_all = [kv for kv, _ in run["frame_summaries"]]
     f_ss = steady_slice(f_all)
-    lines.append(f"## 1. Frame Rate & Pacing (steady-state {len(f_ss)}/{len(f_all)} 5s windows)")
+    lines.append(f"## 1. Frame Rate & Pacing (steady-state {len(f_ss)}/{len(f_all)} reporting windows)")
     if f_ss:
-        lines.append(f"- **FPS (native present):** avg `{fmt(mean([x['fps'] for x in f_ss]))}` | min `{fmt(min(x['fps'] for x in f_ss))}` | max `{fmt(max(x['fps'] for x in f_ss))}`")
+        lines.append(f"- **FPS (native present):** avg `{fmt(mean([x['fps'] for x in f_ss]))}` | min `{fmt(min(x['fps'] for x in f_ss))}` | max `{fmt(max(x['fps'] for x in f_ss))}` (mean of window rates)")
         lines.append(f"- **Frame ms:** avg `{fmt(mean([x.get('frame_ms',0) for x in f_ss]),1)}` | p50 `{fmt(mean([x.get('p50_ms',0) for x in f_ss]),1)}` | p95 `{fmt(mean([x.get('p95_ms',0) for x in f_ss]),1)}` | p99 `{fmt(mean([x.get('p99_ms',0) for x in f_ss]),1)}` | max `{fmt(max(x.get('max_ms',0) for x in f_ss),1)}`")
         lines.append(f"- **Stalls >100ms:** total `{int(sum(x.get('over_100ms',0) for x in f_ss))}`")
         lines.append(f"- **GPU ms (reported):** `{fmt(mean([x.get('gpu_ms',0) for x in f_ss]),1)}` | **Upload ms:** `{fmt(mean([x.get('upload_ms',0) for x in f_ss]),2)}` | **Present CPU ms:** `{fmt(mean([x.get('present_ms',0) for x in f_ss]),2)}`")
@@ -278,10 +286,13 @@ def main():
             key=lambda kv: mean([v[0] for v in kv[1]]),
             reverse=True,
         )[:15]
-        lines.append("| Pipeline | Avg ms/frame | Max ms/frame | Avg encs/frame | Meta |")
-        lines.append("|---|---:|---:|---:|---|")
+        lines.append("| Pipeline | Shader | Avg ms/frame | Max ms/frame | Avg encs/frame | Meta |")
+        lines.append("|---|---|---:|---:|---:|---|")
         for name, vals in ranked:
-            lines.append(f"| `{name}` | {fmt(mean([v[0] for v in vals]))} | {fmt(max(v[0] for v in vals))} | {fmt(mean([v[1] for v in vals]), 1)} | {vals[-1][2]} |")
+            shaders = sorted(run["profile_shaders"].get(name, ()))
+            # Several shaders can share an id only by FNV collision or an identical container prefix.
+            shader = ", ".join(f"`{h}`" for h in shaders) if shaders else "-"
+            lines.append(f"| `{name}` | {shader} | {fmt(mean([v[0] for v in vals]))} | {fmt(max(v[0] for v in vals))} | {fmt(mean([v[1] for v in vals]), 1)} | {vals[-1][2]} |")
     else:
         lines.append("- No `gpu_hot/frame` compute entries captured.")
     lines.append("")
@@ -426,16 +437,14 @@ cleanup() {
     if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
         kill -TERM "$RUN_PID" 2>/dev/null || true
         sleep 1
-    fi
-    # Ensure any child gdk-run.exe started by this harness exits cleanly on timed runs
-    if [ "$DURATION" -gt 0 ]; then
-        GDK_PID="$(pgrep -f 'gdk-run\.exe' | head -n 1 || true)"
-        if [ -n "$GDK_PID" ]; then
-            kill -TERM "$GDK_PID" 2>/dev/null || true
-            sleep 1
-            kill -KILL "$GDK_PID" 2>/dev/null || true
+        if kill -0 "$RUN_PID" 2>/dev/null; then
+            # A hung launcher must not leak into the next sequential profile.
+            kill -KILL "$RUN_PID" 2>/dev/null || true
         fi
+        wait "$RUN_PID" 2>/dev/null || true
     fi
+    # Do not signal a process found by name: it may belong to a different
+    # MacBox session. RUN_PID is the launcher this harness actually started.
     echo "profile-harness: generating report..."
     analyze_profile "$OUT" || true
 }

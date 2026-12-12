@@ -271,6 +271,18 @@ mod bvh_tests;
 mod container;
 mod rayquery_match;
 pub(crate) mod sites;
+
+/// Returns a per-shader cache discriminator when hardware `RayQuery`
+/// substitution is active and `container` matches a listed RT shader, so
+/// toggling HW RT never invalidates cached non-RT shaders.
+pub fn hw_rt_cache_tag(container: &[u8]) -> Option<[u8; 9]> {
+    if !sites::enabled() || !sites::matches_container(container) {
+        return None;
+    }
+    let mode = u8::from(sites::all_sites_enabled()) | (u8::from(sites::candidates_enabled()) << 1);
+    let mask = sites::shader_mask().to_le_bytes();
+    Some([mode, mask[0], mask[1], mask[2], mask[3], mask[4], mask[5], mask[6], mask[7]])
+}
 #[cfg(test)]
 mod code_table_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.
@@ -311,6 +323,7 @@ mod lds_order_tests;
 mod lds_rounds_tests;
 mod lockstep;
 mod lower;
+mod meshexact;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
@@ -354,6 +367,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod walk;
+pub use bitcode::opt::coalesced as halves_coalesce_stats;
 pub use walk::group_skip_stats;
 #[cfg(test)]
 mod walk_tests;
@@ -674,9 +688,10 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
-    /// Per-domain bindless `ResourceHeap` access mask:
+    /// Per-domain bindless `ResourceHeap` access mask and typed-buffer flags:
     /// bit 0 = buf read, bit 1 = tex read, bit 2 = buf write, bit 3 = tex write
-    /// (0 falls back to conservative `3` when `heap`/`heap_writes` is true).
+    /// (0 falls back to conservative `3` when `heap`/`heap_writes` is true);
+    /// bit 4 = typed-buffer read, bit 5 = typed-buffer write, bit 6 = typed flags known.
     pub heap_domains: u8,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
@@ -694,6 +709,32 @@ pub struct HostShader {
     /// Mac: optional direct MSL 3.2 compute shader source and threadgroup size,
     /// bypassing DXIL + `metal-shaderconverter` when supported.
     pub msl: Option<(String, [u32; 3])>,
+}
+
+/// A lowered shader for synthetic host tests without static sampler bindings.
+#[cfg(all(test, windows))]
+fn test_host_shader(l: lower::Lowered, stage: HwStage) -> HostShader {
+    HostShader {
+        stage,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_srv_bytes: l.root_srv_bytes,
+        memory: l.memory,
+        memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
+        view_addresses: l.view_addresses,
+        heap: l.heap,
+        heap_writes: l.heap_writes,
+        heap_domains: l.heap_domains,
+        view_marks: l.view_marks,
+        host_reads: Default::default(),
+        msl: None,
+    }
 }
 
 impl HostShader {
@@ -716,6 +757,29 @@ impl HostShader {
         } else {
             let m = (self.heap_domains >> 2) & 3;
             if m != 0 { m } else { 3 }
+        }
+    }
+
+    /// True when the translator recorded exact typed-buffer read/write flags
+    /// (`heap_domains & 0x40`); legacy disk-cache entries return `false`.
+    #[inline]
+    pub fn typed_domains_known(&self) -> bool {
+        (self.heap_domains & 0x40) != 0
+    }
+
+    /// True if this shader may read a typed buffer (`MTLTextureTypeTextureBuffer`).
+    #[inline]
+    pub fn reads_typed_buffer(&self) -> bool {
+        !self.typed_domains_known() || (self.heap_domains & 0x10) != 0
+    }
+
+    /// True if this shader may write a typed buffer UAV (`MTLTextureTypeTextureBuffer`).
+    #[inline]
+    pub fn writes_typed_buffer(&self) -> bool {
+        if self.typed_domains_known() {
+            (self.heap_domains & 0x20) != 0
+        } else {
+            self.heap_writes
         }
     }
 }
@@ -1083,6 +1147,23 @@ pub struct Options {
     /// alias barriers from inner loops while preserving dynamic page learning
     /// for uncovered wrapped arenas. The shader cache keys on it. Mac.
     pub coalesce_read_misses: bool,
+    /// In halves, consecutive hand-overs across the 32-lane halves of a
+    /// console wave (ballots, lane values, lockstep branch conditions) whose
+    /// stores read nothing the barrier before them orders meet at one group
+    /// barrier instead of one each (`bitcode::opt::barriers`; exact). Off by
+    /// default (`MACBOX_HALVES_COALESCE=1`). The shader cache keys on it. Mac.
+    pub halves_coalesce: bool,
+    /// Selective Apple-Silicon-safe fast-math: LLVM 3.7 `UnsafeAlgebra | NSZ | ARCP`
+    /// flags (omitting `nnan`/`ninf`), same-block `FMad` contraction, and BVH
+    /// triangle `ray.inv` reuse outside `strict_fp_insts` (`SV_Position`,
+    /// `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`, NaN/Inf checks, and
+    /// pinned slab tests stay IEEE-exact). The shader cache keys on it. Mac.
+    pub fast_fp: bool,
+    /// Recover exact runtime vertex/primitive counts for mesh shaders from the
+    /// thread-0 allocation request (`s_sendmsg` 9) and emit `setMeshOutputCounts`
+    /// at its dominating block instead of reserving declared maxima on TBDR.
+    /// The shader cache keys on it. Mac.
+    pub mesh_exact: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1517,7 +1598,8 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(options.shader_clean);
+    let coalesce = if options.halves_coalesce { bitcode::opt::BARRIERS } else { 0 };
+    let _clean = shader::CleanScope::new(options.shader_clean | coalesce);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1664,6 +1746,8 @@ fn emit_form_with(
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             coalesce_read_misses: options.coalesce_read_misses,
+            fast_fp: options.fast_fp,
+            mesh_exact: options.mesh_exact,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

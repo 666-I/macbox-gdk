@@ -11,6 +11,7 @@ use super::*;
 
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
+mod heap_defer_tests;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
@@ -18,6 +19,24 @@ fn bridge(test: &str) -> Option<&'static Metal> {
         println!("SKIPPED {test}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
     }
     m
+}
+
+#[test]
+fn native_rumble_boost_preserves_silence_and_caps_full_strength() {
+    assert_eq!(native_rumble_speed(0), 0);
+    assert_eq!(native_rumble_speed(16_384), 20_480);
+    assert_eq!(native_rumble_speed(60_000), u64::from(u16::MAX));
+    assert_eq!(native_rumble_speed(u16::MAX), u64::from(u16::MAX));
+}
+
+#[test]
+fn native_rumble_leaves_unpolled_and_invalid_slots_to_the_caller() {
+    let Some(m) = bridge("native_rumble_leaves_unpolled_and_invalid_slots_to_the_caller") else {
+        return;
+    };
+    // A plugged-in device cannot take this slot until the native backend polls it.
+    assert!(!m.rumble_gamepad(0, u16::MAX, 1));
+    assert!(!m.rumble_gamepad(usize::MAX, u16::MAX, 1));
 }
 
 /// Committed memory of our own, 64 KiB aligned as title memory is.
@@ -73,6 +92,90 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// A shader can read a typed buffer view (`make_buffer_view`) by resource ID in an argument buffer.
+/// Run with `MTL_SHADER_VALIDATION=1` and `MACBOX_METAL_RESIDENCY_DETACH=0` to check residency.
+#[test]
+fn indirectly_bound_buffer_view_reads_value() {
+    let Some(m) = bridge("indirectly_bound_buffer_view_reads_value") else { return };
+    const R32_UINT: u64 = 53;
+    let backing = Memory::new(1 << 16);
+    backing.words()[0] = 67890;
+    let buf = m.wrap(backing.at, backing.len).expect("backing buffer");
+    let view = m.buffer_view(buf.handle, 0, 16, R32_UINT, 4).expect("typed buffer view");
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Inputs { texture_buffer<uint, access::read> tb; };
+kernel void main_cs(device const Inputs &inputs [[buffer(0)]], device uint &out [[buffer(1)]]) {
+    out = inputs.tb.read(0u).x;
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("read buffer view");
+    let input = Memory::new(1 << 16);
+    let output = Memory::new(1 << 16);
+    input.bytes()[..8].copy_from_slice(&view.resource_id.to_le_bytes());
+    let src = m.wrap(input.at, input.len).expect("input buffer");
+    let dst = m.wrap(output.at, output.len).expect("output buffer");
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (src.handle, dst.handle), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    assert_eq!(output.words()[0], 67890);
+    for handle in [src.handle, dst.handle, view.handle, buf.handle, pipeline.handle] {
+        m.release(handle);
+    }
+}
+
+/// Detached residency sets (`MACBOX_METAL_RESIDENCY_DETACH=1`, default) rely on
+/// `requestResidency`, which macOS drops after ~2 s without a refresh. With eager
+/// residency commits clearing the dirty flags during allocation, a headless run
+/// (no `present()`) with a >2 s CPU gap before `submit()` must still refresh
+/// detached residency before committing the command buffer.
+#[test]
+fn detached_residency_survives_idle_gap_before_submit() {
+    let Some(m) = bridge("detached_residency_survives_idle_gap_before_submit") else {
+        return;
+    };
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main_cs(device const ulong *addrs [[buffer(0)]]) {
+    const device uint *src = reinterpret_cast<const device uint *>(addrs[0]);
+    device uint *dst = reinterpret_cast<device uint *>(addrs[1]);
+    dst[0] = src[0];
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("indirect copy");
+    // 32 KiB buffers sit on their own GPU pages separate from directly bound `args`.
+    let src = m.new_buffer(32768).expect("src buffer");
+    let dst = m.new_buffer(32768).expect("dst buffer");
+    let args = m.new_buffer(64).expect("arg buffer");
+    // SAFETY: fresh shared buffers returned by the Metal bridge.
+    unsafe {
+        *(src.cpu as *mut u32) = 0x1234_5678;
+        *(dst.cpu as *mut u32) = 0xDEAD_BEEF;
+        let ptrs = args.cpu as *mut u64;
+        *ptrs = src.gpu;
+        *ptrs.add(1) = dst.gpu;
+    }
+    // Exceed macOS's ~2 s detached `requestResidency` expiry with no `present()`.
+    std::thread::sleep(Duration::from_millis(3000));
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (args.handle, 0), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    // SAFETY: GPU work completed before reading back `dst`.
+    let got = unsafe { *(dst.cpu as *const u32) };
+    for handle in [args.handle, dst.handle, src.handle, pipeline.handle] {
+        m.release(handle);
+    }
+    assert_eq!(got, 0x1234_5678, "indirect buffer access dropped after idle gap");
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile
@@ -123,8 +226,10 @@ fn the_completion_word_moves_with_no_wait() {
 const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
 
 /// The pipeline archive across processes: an empty cache gets a shard; a
-/// fresh process on that cache finds the pipeline in it; a cache where the
-/// shard cannot be put in place reports that and still runs the pipeline.
+/// fresh process on that cache finds the pipeline in it; new pipelines of
+/// a later process go to new shards, which leave the earlier shard as it
+/// was, and the next process finds every pipeline; a cache where the shard
+/// cannot be put in place reports that and still runs the pipeline.
 /// Each phase is this test again in a child process, as the bridge reads its
 /// cache once per process.
 #[cfg(macbox_dxc_metal)]
@@ -161,6 +266,8 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     for (phase, cache) in [
         ("write", &good),
         ("read-only-hit", &good),
+        ("grow", &good),
+        ("read-only-hit-all", &good),
         ("read-only-miss", &cold),
         ("blocked", &blocked),
         ("replay", &replay),
@@ -218,6 +325,37 @@ fn archive_phase(phase: &str) {
             let after = m.archive_stats(true);
             assert_eq!(after.shards_written, 0, "{after:?}");
             assert!(after.hits > before.hits, "the pipeline was not found in the shard: {after:?}");
+            assert_eq!(after.misses, before.misses, "{after:?}");
+        }
+        "grow" => {
+            // Two saves in one process, the first with a pipeline of the
+            // loaded shard's kind: each writes its own new shard.
+            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            let first = std::fs::read(&shard).unwrap();
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            let after = m.archive_stats(true);
+            assert!(after.hits > before.hits, "the loaded shard's pipeline was missed: {after:?}");
+            assert_eq!(after.shards_written, 1, "{after:?}");
+            draw_triangle("archive phase", true, None, format::mtl::RGBA8_UNORM);
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 2, "{after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            // Nothing new: no shard.
+            assert_eq!(m.archive_stats(true).shards_written, 2);
+            assert_eq!(std::fs::read(&shard).unwrap(), first, "the loaded shard was rewritten");
+            for name in ["pipelines-01.metallib", "pipelines-m-00.metallib"] {
+                let path = folder.join(name);
+                assert!(std::fs::metadata(&path).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {path:?}");
+            }
+        }
+        "read-only-hit-all" => {
+            assert_eq!(before.shards_loaded, 3, "{before:?}");
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            draw_triangle("archive phase", true, None, format::mtl::RGBA8_UNORM);
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 3, "a pipeline was not found in the shards: {after:?}");
             assert_eq!(after.misses, before.misses, "{after:?}");
         }
         "read-only-miss" => {
@@ -279,20 +417,10 @@ fn the_binding_contract_runs_on_metal_through_the_converter() {
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_root_signature_of_ours_binds_as_dxcs_does() {
-    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let name = "a_root_signature_of_ours_binds_as_dxcs_does";
     let Some(m) = bridge(name) else { return };
     let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
-    let linear = gdk_shader::emit::StaticSampler {
-        filter: 0x15,
-        address: [1, 1, 1],
-        mip_lod_bias: 0.0,
-        max_anisotropy: 16,
-        comparison: 4,
-        border: 2,
-        min_lod: 0.0,
-        max_lod: f32::MAX,
-    };
     let layout = RootLayout {
         params: vec![
             view(ParamKind::Constants { dwords: 16 }, 0, 0),
@@ -303,11 +431,29 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
             view(ParamKind::Uav, 0, 2),
             view(ParamKind::Srv, 1, 2),
         ],
-        samplers: vec![RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: vec![s0()],
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(BARE, &layout.serialize()).expect("container");
     run_binding(m, &container, name);
+}
+
+/// binding-test.hlsl's static sampler `s0`, with what DXC gives
+/// `StaticSampler(s0, space=0, filter=FILTER_MIN_MAG_MIP_LINEAR)` by default.
+#[cfg(macbox_dxc_metal)]
+fn s0() -> gdk_shader::emit::root::RootSampler {
+    let sampler = gdk_shader::emit::StaticSampler {
+        filter: 0x15,
+        address: [1, 1, 1],
+        mip_lod_bias: 0.0,
+        max_anisotropy: 16,
+        comparison: 4,
+        border: 2,
+        min_lod: 0.0,
+        max_lod: f32::MAX,
+    };
+    let visibility = gdk_shader::emit::root::Visibility::All;
+    gdk_shader::emit::root::RootSampler { sampler, filter: 0x15, register: 0, space: 0, visibility }
 }
 
 #[cfg(macbox_dxc_metal)]
@@ -359,14 +505,20 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         words[0x8000 / 4 + i] = 7 * i as u32;
     }
     // The top-level argument buffer, as the converter's reflection lays it
-    // out: 16 user-data dwords, then each root view's GPU address.
-    let mut arguments = [0u8; 128];
+    // out: 16 user-data dwords, each root view's GPU address, then the
+    // static samplers' table (a `Table` of slot and space −1), as
+    // `list/metal.rs` writes them. Without the table, `s0` is read through
+    // a null pointer: some GPUs still sample, an M1 Max gives 0
+    // (srt54558/macbox-gdk#62, 0xjohnnydev/macbox-gdk#90).
+    let mut arguments = [0u8; 120];
     for (i, v) in [5u32, 3, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    let table = crate::descriptor::metal::static_sampler_table(&[s0()]).expect("a static sampler table");
+    arguments[112..120].copy_from_slice(&table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
@@ -712,6 +864,302 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     m.release(pipeline.handle);
 }
 
+/// Indirect rectangle lists with several records, expanded on the GPU before
+/// the pass: record 0 draws the rectangle of vertices 0 to 2 (the top left
+/// quarter), record 1 the one of vertices 3 to 5 (the bottom right quarter),
+/// plain and through 16-bit indices, all records or only the first by a
+/// count. Every pixel is checked.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_rectangle_lists_expand_every_record() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_rectangle_lists_expand_every_record";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_INPUT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    const R32G32_FLOAT: u32 = 16;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let mut position = VertexInput { format: 29, ..Default::default() };
+    position.name[..9].copy_from_slice(b"position0");
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 16);
+    let bytes = memory.bytes();
+    // Three corners a rectangle, the right angle first; the fourth is made.
+    let corners = [[-1.0f32, 1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, -1.0], [0.0, -1.0], [1.0, 0.0]];
+    for (i, c) in corners.iter().enumerate() {
+        bytes[i * 12..i * 12 + 4].copy_from_slice(&c[0].to_le_bytes());
+        bytes[i * 12 + 4..i * 12 + 8].copy_from_slice(&c[1].to_le_bytes());
+    }
+    let mut put = |at: usize, words: &[u32]| {
+        for (i, v) in words.iter().enumerate() {
+            bytes[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put(0x100, &[3, 1, 0, 0, 3, 1, 3, 0]);
+    put(0x200, &[3, 1, 0, 0, 0, 3, 1, 3, 0, 0]);
+    put(0x300, &[1]);
+    for (i, v) in bytes[0x400..0x40c].chunks_mut(2).enumerate() {
+        v.copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let (n, code) = crate::primitive::rect_element_spec(R32G32_FLOAT).expect("a rectangle element");
+    let element = u64::from(code) << 32 | u64::from(n) << 40;
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    for indexed in [false, true] {
+        for counted in [false, true] {
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            s.vertex_buffers(&[(0, w.handle, 0, 12)]);
+            let index = indexed.then_some((w.handle, 0x400, false));
+            s.expand_rects_indirect(0, w.handle, 0, 12, 6, 2, 2, index, &[element]);
+            let count = counted.then_some((w.handle, 0x300));
+            const TRIANGLE: u64 = 3;
+            if indexed {
+                let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x400) };
+                s.indirect(what, (w.handle, 0x200), 20, 2, count, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0x100), 16, 2, count, 1 << 20);
+            }
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+            let want = [64u8, 128, 191, 255];
+            let mut wrong = Vec::new();
+            for (i, p) in pixels.chunks(4).enumerate() {
+                // Row 0 is clip space's top.
+                let (x, row) = (i % 64, i / 64);
+                let inside = (x < 32 && row < 32) || (!counted && x >= 32 && row >= 32);
+                let expected = if inside { want } else { [0; 4] };
+                if p.iter().zip(expected).any(|(&a, b)| a.abs_diff(b) > 1) {
+                    wrong.push((x, row));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "indexed {indexed}, counted {counted}: {} pixels wrong, the first at {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+            m.release(target.handle);
+        }
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+#[cfg(macbox_dxc_metal)]
+const DRAW_COLOUR_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-vs.dxil"));
+#[cfg(macbox_dxc_metal)]
+const DRAW_COLOUR_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-ps.dxil"));
+
+/// The GPU's indirect rectangle expansion against the CPU's
+/// (`primitive::expand_rects`, the reference for direct draws): 16
+/// rectangles in two records, the right angle at each corner in turn and
+/// both windings, with a float2 position, a colour in each element kind
+/// the kernel converts (f16, unorm and snorm of 16 and 8 bits, the most
+/// negative snorms, colours that leave the normalized range at the fourth
+/// corner) and an integer it does not (the fourth corner keeps `va`'s). Each is drawn once
+/// expanded on the GPU, plain and through reversed 16-bit indices, and once
+/// as the triangles the CPU expands from the same corners; the colour is
+/// interpolated into a 32-bit float target, which must match bit for bit
+/// (an f16 fourth corner exactly between two halves rounds to the even one
+/// on both).
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_rectangle_expansion_matches_the_cpu_reference() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "indirect_rectangle_expansion_matches_the_cpu_reference";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let vertex = with_root_signature(DRAW_COLOUR_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_COLOUR_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA32_FLOAT: u64 = 125;
+    const R32G32_FLOAT: u32 = 16;
+    const TRIANGLE: u64 = 3;
+    const STRIDE: usize = 20;
+    const R32_UINT: u32 = 42;
+    const RECTS: usize = 16;
+    const SIZE: usize = 64;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let mut seed = 0x2545_f491_u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    // Rectangle r fills the 12x12 pixels at the centre of cell (r % 4, r / 4).
+    let mut corners = vec![[0.0f32; 2]; RECTS * 3];
+    for r in 0..RECTS {
+        let at = |dx: usize, dy: usize| {
+            let px = [(r % 4 * 16 + 2 + dx) as f32, (r / 4 * 16 + 2 + dy) as f32];
+            px.map(|p| p / 32.0 - 1.0)
+        };
+        let (along_x, along_y) = (at(12, 0), at(0, 12));
+        let mut three = if r % 2 == 0 { [at(0, 0), along_x, along_y] } else { [at(0, 0), along_y, along_x] };
+        three.rotate_right(r % 3);
+        corners[r * 3..r * 3 + 3].copy_from_slice(&three);
+    }
+    // DXGI format, bytes per colour.
+    let kinds: [(u32, usize); 5] = [(10, 8), (11, 8), (13, 8), (28, 4), (31, 4)];
+    let mut wrong = Vec::new();
+    for (format, bytes) in kinds {
+        let mut position = VertexInput { format: 29, ..Default::default() };
+        position.name[..9].copy_from_slice(b"position0");
+        let mut colour = VertexInput { format: format::vertex(format).expect("a vertex format"), offset: 8, ..Default::default() };
+        colour.name[..7].copy_from_slice(b"colour0");
+        let mut id = VertexInput { format: format::vertex(R32_UINT).expect("a vertex format"), offset: 16, ..Default::default() };
+        id.name[..3].copy_from_slice(b"id0");
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position, colour, id]) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let mut corner_bytes = vec![0u8; RECTS * 3 * STRIDE];
+        for (v, xy) in corner_bytes.chunks_mut(STRIDE).zip(&corners) {
+            v[..4].copy_from_slice(&xy[0].to_le_bytes());
+            v[4..8].copy_from_slice(&xy[1].to_le_bytes());
+            for c in v[8..8 + bytes].chunks_mut(if format == 10 { 2 } else { 1 }) {
+                if format == 10 {
+                    // Halves from 1/8 to 4, either sign: no infinities or NaNs.
+                    let r = random();
+                    let half = (r & 0x8000) as u16 | ((12 + (r >> 16) % 5) as u16) << 10 | (r & 0x3ff) as u16;
+                    c.copy_from_slice(&half.to_le_bytes());
+                } else {
+                    c[0] = random() as u8;
+                }
+            }
+            v[16..20].copy_from_slice(&(random() % 256).to_le_bytes());
+        }
+        // The most negative snorm, which reads as -1 like the one above it.
+        for v in corner_bytes.chunks_mut(STRIDE * 4) {
+            v[8..10].copy_from_slice(if bytes == 8 { &[0x00, 0x80] } else { &[0x80, 0x80] });
+        }
+        let (n, code) = crate::primitive::rect_element_spec(format).expect("a rectangle element");
+        let (pn, pcode) = crate::primitive::rect_element_spec(R32G32_FLOAT).expect("a rectangle element");
+        let elements = [u64::from(pcode) << 32 | u64::from(pn) << 40, 8 | u64::from(code) << 32 | u64::from(n) << 40];
+        let memory = Memory::new(1 << 16);
+        let bytes_at = memory.bytes();
+        bytes_at[..corner_bytes.len()].copy_from_slice(&corner_bytes);
+        // Indices 0x2000: the corners backwards, rectangle by rectangle and within each.
+        let count = RECTS * 3;
+        for i in 0..count {
+            bytes_at[0x2000 + i * 2..0x2002 + i * 2].copy_from_slice(&((count - 1 - i) as u16).to_le_bytes());
+        }
+        let mut put = |at: usize, words: &[u32]| {
+            for (i, v) in words.iter().enumerate() {
+                bytes_at[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let half = (count / 2) as u32;
+        put(0x3000, &[half, 1, 0, 0, half, 1, half, 0]);
+        put(0x3100, &[half, 1, 0, 0, 0, half, 1, half, 0, 0]);
+        let w = m.wrap(memory.at, memory.len).expect("wrap");
+        let draw = |s: &mut Stream| {
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: SIZE as u64, height: SIZE as u64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (SIZE as u32, SIZE as u32), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE as u32, SIZE as u32]]);
+            target
+        };
+        let finish = |mut s: Stream, target: Object| {
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; SIZE * SIZE * 16];
+            m.texture_region(target.handle, false, (SIZE as u32, SIZE as u32), pixels.as_mut_ptr(), SIZE * 16);
+            m.release(target.handle);
+            pixels
+        };
+        for indexed in [false, true] {
+            // The CPU's: the corners as the draw fetches them, expanded at 0x4000.
+            let mut gathered = corner_bytes.clone();
+            if indexed {
+                for (i, v) in gathered.chunks_mut(STRIDE).enumerate() {
+                    let from = (count - 1 - i) * STRIDE;
+                    v.copy_from_slice(&corner_bytes[from..from + STRIDE]);
+                }
+            }
+            let expanded = &mut memory.bytes()[0x4000..0x4000 + RECTS * 6 * STRIDE];
+            let elements_cpu = [(0, R32G32_FLOAT), (8, format), (16, R32_UINT)];
+            crate::primitive::expand_rects(&gathered, expanded, STRIDE, &elements_cpu);
+            let mut s = Stream::default();
+            let target = draw(&mut s);
+            s.vertex_buffers(&[(0, w.handle, 0x4000, STRIDE as u32)]);
+            s.draw(TRIANGLE, 0, (RECTS * 6) as u32, 1, 0);
+            let want = finish(s, target);
+            let mut s = Stream::default();
+            let target = draw(&mut s);
+            s.vertex_buffers(&[(0, w.handle, 0, STRIDE as u32)]);
+            let index = indexed.then_some((w.handle, 0x2000, false));
+            s.expand_rects_indirect(0, w.handle, 0, STRIDE as u32, count as u32, (RECTS / 2) as u32, 2, index, &elements);
+            if indexed {
+                let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x2000) };
+                s.indirect(what, (w.handle, 0x3100), 20, 2, None, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0x3000), 16, 2, None, 1 << 20);
+            }
+            let got = finish(s, target);
+            let covered = want.chunks(16).filter(|p| p.iter().any(|&b| b != 0)).count();
+            assert!(covered >= RECTS * 12 * 12, "format {format}: the CPU's rectangles cover only {covered} pixels");
+            let differ: Vec<usize> = (0..SIZE * SIZE).filter(|&i| want[i * 16..i * 16 + 16] != got[i * 16..i * 16 + 16]).collect();
+            if let Some(&first) = differ.first() {
+                let texel = |p: &[u8]| -> Vec<f32> { p[first * 16..first * 16 + 16].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+                wrong.push(format!(
+                    "format {format}, indexed {indexed}: {} pixels differ, the first ({}, {}) {:?} instead of {:?}",
+                    differ.len(),
+                    first % SIZE,
+                    first / SIZE,
+                    texel(&got),
+                    texel(&want)
+                ));
+            }
+        }
+        m.release(w.handle);
+        m.release(pipeline.handle);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[cfg(macbox_dxc_metal)]
 const DRAW_RECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-rect.dxil"));
 
@@ -802,6 +1250,117 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         m.release(target.handle);
     }
     for h in [wrapped.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+/// Indirect rectangle-list records through the geometry emulation, plain
+/// (kind 4) and through 16-bit indices (kind 5), clamped on the GPU before
+/// the pass: a record of no vertices or no instances runs no groups, one of
+/// six vertices and two instances draws rectangles 0, 1, 8 and 9, and
+/// records past the count never run. A pipeline size of no vertices a group
+/// runs every record empty (no division by zero). Every pixel is checked.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_geometry_records_are_clamped_and_cut_by_the_count() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_geometry_records_are_clamped_and_cut_by_the_count";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_RECT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let geometry = gdk_shader::emit::rectangle_gs(&vertex).expect("the rectangle geometry shader");
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let program = crate::metal::Program::Geometry { vertex: &vertex, geometry: &geometry };
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(64 << 10);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    // Vertices (or indices) and instances a record; the rest 0.
+    const RECORDS: [[u32; 2]; 5] = [[3, 1], [0, 2], [6, 0], [6, 2], [24, 2]];
+    let words = memory.words();
+    for (i, [count, instances]) in RECORDS.iter().enumerate() {
+        // Draws 16 bytes apart; indexed draws 20 bytes apart from 0x100.
+        words[i * 4..i * 4 + 4].copy_from_slice(&[*count, *instances, 0, 0]);
+        words[0x100 / 4 + i * 5..0x100 / 4 + i * 5 + 5].copy_from_slice(&[*count, *instances, 0, 0, 0]);
+    }
+    // Indices 0 to 47, 16-bit, at 0x400: the same vertices as without.
+    for (i, v) in memory.bytes()[0x400..].chunks_mut(2).take(48).enumerate() {
+        v.copy_from_slice(&(i as u16).to_le_bytes());
+    }
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let all: Vec<u32> = (0..16).collect();
+    let cases: [(Option<u32>, u64, &[u32]); 4] = [
+        (Some(4), pipeline.threads[0], &[0, 1, 8, 9]),
+        (Some(1), pipeline.threads[0], &[0]),
+        (None, pipeline.threads[0], &all),
+        (None, 0, &[]),
+    ];
+    for indexed in [false, true] {
+        for &(count, vertices, drawn) in &cases {
+            memory.words()[0x300 / 4] = count.unwrap_or(0);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 64, 64]]);
+            s.args(stream::RenderStage::Object, (0, 0), &[]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let sizes = [vertices, pipeline.threads[1], pipeline.threads[2]];
+            let counted = count.map(|_| (w.handle, 0x300));
+            if indexed {
+                let indices = Some(stream::GeometryIndices { wide: false, address: w.gpu + 0x400 });
+                s.indirect(stream::Indirect::Geometry { sizes, indices }, (w.handle, 0x100), 20, RECORDS.len() as u32, counted, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Geometry { sizes, indices: None }, (w.handle, 0), 16, RECORDS.len() as u32, counted, 1 << 20);
+            }
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+            let want = [64u8, 128, 191, 255];
+            let mut wrong = Vec::new();
+            for (i, p) in pixels.chunks(4).enumerate() {
+                // Row 0 is clip space's top (y = 1).
+                let (x, y) = (i % 64, 63 - i / 64);
+                let r = (y / 16 * 4 + x / 16) as u32;
+                let inside = drawn.contains(&r) && (4..12).contains(&(x % 16)) && (4..12).contains(&(y % 16));
+                let expected = if inside { want } else { [0; 4] };
+                if p.iter().zip(expected).any(|(&a, b)| a.abs_diff(b) > 1) {
+                    wrong.push((x, y));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "indexed {indexed}, count {count:?}, {vertices} vertices a group: {} pixels wrong, the first at {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+            m.release(target.handle);
+        }
+    }
+    for h in [w.handle, pipeline.handle] {
         m.release(h);
     }
 }
@@ -1063,6 +1622,88 @@ fn indirect_draws_run_their_records_up_to_the_count() {
         let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
         assert_eq!(wrong, 0, "indexed {indexed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
         m.release(target.handle);
+    }
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}
+
+/// Indirect draws share a budget of 2^27 vertex instances a command buffer,
+/// past which records run empty. Records of 2^24 indices, all 0 (no
+/// triangle covers a pixel), spend the budget; a full-target triangle after
+/// them shows whether any was left. At 3 instances (2^24 x 3 a record, each
+/// under 2^26) two leave room and three do not. At 2^26 instances, cut to 4
+/// (2^26 a record: the clamp's path for records that large), one leaves
+/// room and two do not; uncut, the cost would wrap and the triangle draw.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_draws_past_the_budget_run_empty() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "indirect_draws_past_the_budget_run_empty";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA8_UNORM: u64 = 70;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // Records at 0; 16-bit indices from 0x10000: 2^24 zeros, then 0, 1, 2.
+    const INDICES: u64 = 0x10000;
+    const SPENT: u32 = 1 << 24;
+    let memory = Memory::new(INDICES as usize + (SPENT as usize + 3) * 2 + (64 << 10));
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let triangle = INDICES as usize + SPENT as usize * 2;
+    memory.bytes()[triangle..triangle + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let colour = [0.25f32, 0.5, 0.75, 1.0];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    for (instances, enough) in [(3u32, 3usize), (1 << 26, 2)] {
+        for (spenders, drawn) in [(enough - 1, true), (enough, false)] {
+            let words = memory.words();
+            for i in 0..spenders {
+                words[i * 5..i * 5 + 5].copy_from_slice(&[SPENT, instances, 0, 0, 0]);
+            }
+            words[spenders * 5..spenders * 5 + 5].copy_from_slice(&[3, 1, SPENT, 0, 0]);
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 8, height: 8, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let mut s = Stream::default();
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (8, 8), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, 8, 8]]);
+            s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+            let what = stream::Indirect::Indexed { primitive: 3, wide: false, index: (w.handle, INDICES) };
+            s.indirect(what, (w.handle, 0), 20, spenders as u32 + 1, None, 1 << 20);
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(30)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; 8 * 8 * 4];
+            m.texture_region(target.handle, false, (8, 8), pixels.as_mut_ptr(), 32);
+            let want = if drawn { [64u8, 128, 191, 255] } else { [0; 4] };
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(
+                wrong,
+                0,
+                "{spenders} records of {instances} instances: {wrong} of 64 pixels are not {want:?}; the first is {:?}",
+                &pixels[..4]
+            );
+            m.release(target.handle);
+        }
     }
     m.release(w.handle);
     m.release(pipeline.handle);
@@ -1762,6 +2403,173 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
     assert!(host_bytes < soft_bytes, "host FP16 DXIL ({host_bytes}B) should be smaller than soft ({soft_bytes}B)");
 
     for h in [p_soft.handle, p_host.handle, fp_in.handle, fp_soft.handle, fp_host.handle, wh.handle] {
+        m.release(h);
+    }
+}
+
+/// Regression test for `v_med3_f32` followed by a float-only consumer under
+/// `MACBOX_FAST_MATH=1`: RDNA2 defines `v_med3_f32` with any NaN operand as
+/// `min(a, b, c)` (so `clamp(NaN, 0.0, 65504.0)` yields `0.0`), not `65504.0`.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn med3_with_float_consumer_sanitizes_nan_under_fast_math() {
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "med3_with_float_consumer_sanitizes_nan_under_fast_math";
+    let Some(m) = bridge(name) else { return };
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let vop3 = |op: u32, vdst: u8, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | u32::from(vdst),
+            (s0 & 0x1FF) | ((s1 & 0x1FF) << 9) | ((s2 & 0x1FF) << 18),
+        ]
+    };
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // Each lane `tid` reads 4 dwords `(a, b, c, _)` from SRV at `tid * 16`,
+    // runs `v_med3_f32 v3, v3, v4, v5`, feeds it to a float-only consumer
+    // (`v_add_f32 v3, 0, v3`), and stores `v3` to UAV at `tid * 4`.
+    let mut words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x4(8, 4, 0)[0],
+        s_load_x4(8, 4, 0)[1],
+        s_load_x4(12, 4, 32)[0],
+        s_load_x4(12, 4, 32)[1],
+        vop2(0x1A, 1, 0, 128 + 4), // v1 = tid << 4 (16 bytes/lane)
+        vop2(0x1A, 2, 0, 128 + 2), // v2 = tid << 2 (4 bytes/lane)
+        mubuf(0x0f, 1, 3, 8)[0],   // buffer_load_dwordx4 v[3:6], v1, s[8:11], 0 offen
+        mubuf(0x0f, 1, 3, 8)[1],
+        vop3(0x157, 3, 256 + 3, 256 + 4, 256 + 5)[0], // v_med3_f32 v3, v3, v4, v5
+        vop3(0x157, 3, 256 + 3, 256 + 4, 256 + 5)[1],
+        vop2(0x03, 3, 3, 128),     // v_add_f32 v3, 0, v3 (float-only consumer!)
+    ];
+    words.extend(mubuf(0x1c, 2, 3, 12)); // buffer_store_dword v3, v2, s[12:15], 0 offen
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("med3 ir");
+    let st = gdk_shader::structure::structure(&ir).expect("med3 st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("med3 res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("med3 io");
+    let opts = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        fast_math: true,
+        fast_flush: true,
+        ..Default::default()
+    };
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit med3");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+    let pipe = match m.compute_pipeline(&cont, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("med3 pipeline failed: {e}"),
+    };
+
+    let f = f32::to_bits;
+    let nan = f32::NAN.to_bits();
+    let max_hdr = f(65504.0);
+    let cases: &[([u32; 4], Option<f32>)] = &[
+        // All 6 permutations of (0.0, 65504.0, NaN): RDNA2 returns 0.0 (NOT 65504.0).
+        ([f(0.0), max_hdr, nan, 0], Some(0.0)),
+        ([max_hdr, f(0.0), nan, 0], Some(0.0)),
+        ([nan, max_hdr, f(0.0), 0], Some(0.0)),
+        ([max_hdr, nan, f(0.0), 0], Some(0.0)),
+        ([f(0.0), nan, max_hdr, 0], Some(0.0)),
+        ([nan, f(0.0), max_hdr, 0], Some(0.0)),
+        // Two NaNs: sole non-NaN operand.
+        ([nan, f(5.0), nan, 0], Some(5.0)),
+        ([nan, nan, f(-2.0), 0], Some(-2.0)),
+        ([f(7.0), nan, nan, 0], Some(7.0)),
+        // Three NaNs: NaN.
+        ([nan, nan, nan, 0], None),
+        // Normal medians.
+        ([f(1.0), f(2.0), f(3.0), 0], Some(2.0)),
+        ([max_hdr, f(0.0), f(42.0), 0], Some(42.0)),
+    ];
+
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let in_buf = m.new_buffer(32 * 16).expect("in_buf");
+    let out_buf = m.new_buffer(32 * 4).expect("out_buf");
+    // SAFETY: newly allocated shared buffer.
+    let in_words = unsafe { std::slice::from_raw_parts_mut(in_buf.cpu as *mut u32, 32 * 4) };
+    for (i, &(c, _)) in cases.iter().enumerate() {
+        in_words[i * 4..i * 4 + 4].copy_from_slice(&c);
+    }
+    // SAFETY: `heap` holds well over 2 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: in_buf.gpu, view: 0, metadata: (32 * 16) as u64 });
+        e.add(1).write(Entry { gpu: out_buf.gpu, view: 0, metadata: (32 * 4) as u64 });
+    }
+    let mut s = Stream::default();
+    s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &[0u8; 64], [1, 1, 1]);
+    s.barrier();
+    let ser = m.submit(&mut s).expect("submit med3");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+
+    // SAFETY: GPU finished.
+    let out_words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, cases.len()) };
+    for (i, (&(inp, expect), &got)) in cases.iter().zip(out_words.iter()).enumerate() {
+        let got_f = f32::from_bits(got);
+        match expect {
+            Some(want) => assert_eq!(
+                got_f,
+                want,
+                "case {i}: v_med3_f32({:?}, {:?}, {:?}) + 0.0 = {got_f} ({got:#010x}), want {want}",
+                f32::from_bits(inp[0]),
+                f32::from_bits(inp[1]),
+                f32::from_bits(inp[2]),
+            ),
+            None => assert!(got_f.is_nan(), "case {i}: expected NaN, got {got_f}"),
+        }
+    }
+    for h in [pipe.handle, in_buf.handle, out_buf.handle, wh.handle] {
         m.release(h);
     }
 }
@@ -2558,6 +3366,10 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     let stg_d = m.new_buffer(d_img as usize).expect("stg_d");
     let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
     let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+    let status = m.new_buffer(4).expect("metalfx status");
+    let require_fg = std::env::var("MACBOX_TEST_REQUIRE_FG").is_ok_and(|v| v == "1");
+    // SAFETY: the shared buffer is four bytes and no command is in flight.
+    unsafe { *(status.cpu as *mut u32) = u32::MAX };
 
     let errors_before = m.errors();
     let zero_h = fg_f32_to_f16(0.0);
@@ -2567,6 +3379,8 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     // falls back to prev(p + 0.5*mv) once p - 0.5*mv exits the bottom edge, duplicating
     // the foreground bar and creating a hard horizontal brightness seam across the frame.
     for frame in 0..4u16 {
+        // SAFETY: the previous submit completed before reusing this buffer.
+        unsafe { *(status.cpu as *mut u32) = u32::MAX };
         // SAFETY: previous submit completed via `m.wait`.
         let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
         let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
@@ -2614,7 +3428,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
         s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.barrier();
-        s.metalfx_interpolate(&MetalfxInterpolate {
+        s.metalfx_interpolate_with_status(&MetalfxInterpolate {
             color: curr_t.handle,
             prev_color: prev_t.handle,
             depth: depth_t.handle,
@@ -2631,7 +3445,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
             reset_history: frame == 0,
             depth_reversed: true,
             ui_composited: false,
-        });
+        }, status.handle);
         if frame == 3 {
             s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
         }
@@ -2641,6 +3455,16 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
 
     // SAFETY: frame 3 download completed.
     let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    // SAFETY: the interpolation submit completed before the status read.
+    let exit_path = unsafe { *(status.cpu as *const u32) };
+    assert!(exit_path <= 1, "interpolation path was not reported: {exit_path}");
+    if require_fg { assert_eq!(exit_path, 1, "MetalFX border-exit path was not exercised"); }
+    if exit_path == 0 {
+        eprintln!("MetalFX border-exit path was not exercised; verifying the copy fallback");
+        // SAFETY: the last upload completed before its command buffer finished.
+        let current = unsafe { std::slice::from_raw_parts(stg_c.cpu as *const u8, c_img as usize) };
+        assert_eq!(out, current, "border-exit fallback must copy the current frame");
+    } else {
     let mut ghost_red = 0u32;
     for y in 230..OH {
         let i = ((y * OW + 240) * 4) as usize;
@@ -2656,10 +3480,16 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     }
     assert_eq!(ghost_red, 0, "border-exit foreground object duplicated into bottom strip");
     assert!(max_seam <= 4, "border-exit horizontal seam remained on vignetted background: jump={max_seam}");
+    }
+
+    // SAFETY: no command using the status buffer is in flight.
+    unsafe { *(status.cpu as *mut u32) = u32::MAX };
 
     // Part B: uniform horizontal camera pan must stay unattenuated at the exiting border.
     let pan_mv = fg_f32_to_f16(12.0);
     for frame in 0..4u16 {
+        // SAFETY: the previous submit completed before reusing this buffer.
+        unsafe { *(status.cpu as *mut u32) = u32::MAX };
         // SAFETY: previous submit completed via `m.wait`.
         let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
         let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
@@ -2685,7 +3515,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
         s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
         s.barrier();
-        s.metalfx_interpolate(&MetalfxInterpolate {
+        s.metalfx_interpolate_with_status(&MetalfxInterpolate {
             color: curr_t.handle,
             prev_color: prev_t.handle,
             depth: depth_t.handle,
@@ -2702,7 +3532,7 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
             reset_history: frame == 0,
             depth_reversed: true,
             ui_composited: false,
-        });
+        }, status.handle);
         if frame == 3 {
             s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
         }
@@ -2713,18 +3543,66 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
 
     // SAFETY: frame 3 download completed.
     let out_pan = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
-    let mut pan_err = 0.0f32;
-    for x in 0..16u32 {
-        let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
-        let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
-        pan_err += (got - gt).abs();
+    // SAFETY: the submit and wait above completed before this read.
+    let actual_mfx = match unsafe { *(status.cpu as *const u32) } {
+        0 => false,
+        1 => true,
+        value => panic!("interpolation path was not reported: {value}"),
+    };
+    if require_fg { assert!(actual_mfx, "MetalFX pan path was not exercised"); }
+    // SAFETY: the last upload completed before its command buffer finished.
+    let current = unsafe { std::slice::from_raw_parts(stg_c.cpu as *const u8, c_img as usize) };
+    if !actual_mfx {
+        // The bridge reports the real path, including unavailable GPU support
+        // and interpolator creation failure, rather than a host OS guess.
+        eprintln!("MetalFX interpolation was not exercised; verifying the actual copy fallback");
+        assert_eq!(out_pan, current, "fallback must copy the current frame");
+    } else {
+        let mut pan_err = 0.0f32;
+        for x in 0..16u32 {
+            let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
+            let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
+            pan_err += (got - gt).abs();
+        }
+        let pan_l1 = pan_err / 16.0;
+        assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
     }
-    let pan_l1 = pan_err / 16.0;
-    assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
+
+    // A missing previous texture forces the same copy fallback on every OS,
+    // so the fallback itself remains exercised on newer Macs as well.
+    // SAFETY: the previous submit completed before resetting the status.
+    unsafe { *(status.cpu as *mut u32) = u32::MAX };
+    let mut s = Stream::default();
+    s.metalfx_interpolate_with_status(&MetalfxInterpolate {
+        color: curr_t.handle,
+        prev_color: 0,
+        depth: depth_t.handle,
+        motion: motion_t.handle,
+        ui: 0,
+        output: out_t.handle,
+        motion_scale: [1.0, 1.0],
+        jitter: [0.0, 0.0],
+        delta_time: 1.0 / 30.0,
+        near_plane: 0.1,
+        far_plane: 10000.0,
+        fov_deg: 60.0,
+        aspect_ratio: OW as f32 / OH as f32,
+        reset_history: false,
+        depth_reversed: true,
+        ui_composited: false,
+    }, status.handle);
+    s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+    let serial = m.submit(&mut s).expect("forced fallback submit");
+    assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "forced fallback timed out");
+    // SAFETY: the forced-fallback download completed.
+    let fallback = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    assert_eq!(fallback, current, "frame interpolation fallback must copy the current frame");
+    assert_eq!(unsafe { *(status.cpu as *const u32) }, 0, "forced path must report copy fallback");
+    assert_eq!(m.errors(), errors_before, "Metal error during fallback test");
 
     for h in [
         prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
-        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
+        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle, status.handle,
     ] {
         m.release(h);
     }
@@ -3499,4 +4377,1628 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
     for h in [wh.handle, out_flat.handle, out_gs.handle, p_flat.handle, p_gs.handle] {
         m.release(h);
     }
+}
+
+/// Reproduces a single-pass multi-threadgroup image-UAV reduction (AMD SPD
+/// global-ticket pattern used by single-pass auto-exposure):
+///   1. Every threadgroup `g` stores a coarse float value into a 2D `R32_FLOAT`
+///      UAV texture (`u1`) at `(g, 0)`.
+///   2. Drains stores (`s_waitcnt_vscnt 0`) + `s_barrier` and atomically
+///      increments a global ticket counter in a 2D `R32_UINT` UAV texture
+///      (`u0`) at `(0, 0)` with `image_atomic_add ... glc`.
+///   3. The last threadgroup (`old == groups - 1`) resets `u0(0, 0)` to 0,
+///      reads all `groups` coarse texels from `u1` via `image_load`, sums them,
+///      and stores the sum to buffer UAV `u2`.
+/// Without `GloballyCoherent` (`0x4000`) on image UAV handles and device fences
+/// around the ticket `image_atomic_add`, per-core L1 texture caches on Apple
+/// Silicon are not coherent across threadgroups and the final group reads stale
+/// or zeroed coarse texels.
+#[test]
+fn spd_image_uav_global_ticket_reduction_is_coherent() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "spd_image_uav_global_ticket_reduction_is_coherent";
+    let Some(m) = bridge(name) else { return };
+
+    const GROUPS: u32 = 256;
+    const ITERS: u32 = 48;
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let s_load_x8 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let v_mov = |vdst: u8, src0: u32| 0x7E00_0200 | (u32::from(vdst) << 17) | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mimg = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32, glc: bool| -> [u32; 2] {
+        [
+            0xF000_0000 | (op << 18) | (u32::from(glc) << 13) | (1 << 12) | (dmask << 8) | (1 << 3),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    let s_cbranch_scc0 = |rel: i16| 0xBF84_0000 | (rel as u16 as u32);
+    let s_cbranch_scc1 = |rel: i16| 0xBF85_0000 | (rel as u16 as u32);
+    let s_cmp_eq_u32_lit = |s0: u8| 0xBF06_0000 | (0xFF << 8) | u32::from(s0);
+    let s_cmp_lt_u32_lit = |s0: u8| 0xBF0A_0000 | (0xFF << 8) | u32::from(s0);
+    let s_add_u32 = |sdst: u8, s0: u8, src1: u32| 0x8000_0000 | (u32::from(sdst) << 16) | (src1 << 8) | u32::from(s0);
+    let v_readfirstlane = |sdst: u8, vsrc: u8| 0x7E00_0400 | (u32::from(sdst) << 17) | (256 + u32::from(vsrc));
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let mut words: Vec<u32> = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x8(8, 4, 0)[0],
+        s_load_x8(8, 4, 0)[1],
+        s_load_x8(16, 4, 32)[0],
+        s_load_x8(16, 4, 32)[1],
+        s_load_x4(24, 4, 64)[0],
+        s_load_x4(24, 4, 64)[1],
+        v_mov(1, 0),
+        v_mov(2, 7),
+        v_mov(3, 128),
+        // 1. image_store u1(tgid_x, 0) = val
+        mimg(0x08, 1, 2, 16, 1, false)[0],
+        mimg(0x08, 1, 2, 16, 1, false)[1],
+        // 2. s_waitcnt_vscnt null, 0
+        0xBBFD_0000,
+        // 3. s_barrier
+        0xBF8A_0000,
+        // 4. image_atomic_add u0(0, 0) += 1 (glc=true returns old ticket)
+        v_mov(4, 128 + 1),
+        v_mov(5, 128),
+        v_mov(6, 128),
+        mimg(0x11, 4, 5, 8, 1, true)[0],
+        mimg(0x11, 4, 5, 8, 1, true)[1],
+        // 5. if old != GROUPS - 1 -> exit
+        v_readfirstlane(28, 4),
+        s_cmp_eq_u32_lit(28),
+        GROUPS - 1,
+    ];
+    let branch_to_end_idx = words.len();
+    words.push(0);
+
+    words.extend([
+        v_mov(4, 128),
+        mimg(0x0f, 4, 5, 8, 1, false)[0],
+        mimg(0x0f, 4, 5, 8, 1, false)[1],
+        s_mov_b32(29, 128),
+        v_mov(7, 128),
+    ]);
+    let loop_top = words.len();
+    words.extend([
+        v_mov(2, 29),
+        mimg(0x00, 8, 2, 16, 1, false)[0],
+        mimg(0x00, 8, 2, 16, 1, false)[1],
+        vop2(0x03, 7, 7, 256 + 8),
+        s_add_u32(29, 29, 128 + 1),
+        s_cmp_lt_u32_lit(29),
+        GROUPS,
+    ]);
+    let back_rel = (loop_top as isize - (words.len() as isize + 1)) as i16;
+    words.push(s_cbranch_scc1(back_rel));
+    words.extend([
+        v_mov(9, 128),
+        mubuf(0x1c, 9, 7, 24)[0],
+        mubuf(0x1c, 9, 7, 24)[1],
+    ]);
+    let end_idx = words.len();
+    words[branch_to_end_idx] = s_cbranch_scc0((end_idx as isize - (branch_to_end_idx as isize + 1)) as i16);
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 16, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("spd ir");
+    let st = gdk_shader::structure::structure(&ir).expect("spd st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("spd res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("spd io");
+    let opts = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        fast_math: true,
+        fast_flush: true,
+        ..Default::default()
+    };
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit spd");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+    let pipe = match m.compute_pipeline(&cont, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("spd pipeline failed: {e}"),
+    };
+
+    let ticket_tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::R32_UINT,
+        width: 1,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2 | 0x20,
+        ..Default::default()
+    }).expect("ticket_tex");
+    let coarse_tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::R32_FLOAT,
+        width: GROUPS as u64,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2,
+        ..Default::default()
+    }).expect("coarse_tex");
+    let out_buf = m.new_buffer(64).expect("out_buf");
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    // SAFETY: `heap` holds well over 3 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: 0, view: ticket_tex.resource_id, metadata: 0 });
+        e.add(1).write(Entry { gpu: 0, view: coarse_tex.resource_id, metadata: 0 });
+        e.add(2).write(Entry { gpu: out_buf.gpu, view: 0, metadata: 64 });
+    }
+
+    {
+        let mut s = Stream::default();
+        s.clear_uav(2, ticket_tex.handle, 0, 1 | (1u64 << 32), 1, [0; 4]);
+        s.barrier();
+        let ser = m.submit(&mut s).expect("clear ticket");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+    }
+
+    for iter in 1..=ITERS {
+        let val = iter as f32;
+        let mut args = [0u8; 64];
+        args[0..4].copy_from_slice(&val.to_bits().to_le_bytes());
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &args, [GROUPS, 1, 1]);
+        s.barrier();
+        let ser = m.submit(&mut s).expect("submit spd");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+        assert_eq!(m.errors(), 0);
+        // SAFETY: GPU finished.
+        let got_bits = unsafe { *(out_buf.cpu as *const u32) };
+        let got = f32::from_bits(got_bits);
+        let want = val * GROUPS as f32;
+        assert_eq!(
+            got, want,
+            "SPD image-UAV global-ticket reduction mismatch on iter {iter}: got {got} (want {want})"
+        );
+    }
+
+    for h in [pipe.handle, out_buf.handle, coarse_tex.handle, ticket_tex.handle, wh.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn clear_uav_1d_texture_writes_all_texels() {
+    let name = "clear_uav_1d_texture_writes_all_texels";
+    let Some(m) = bridge(name) else { return };
+
+    let tex1d = m.texture(TextureArgs {
+        kind: texture::kind::ONE,
+        format: super::format::mtl::R32_FLOAT,
+        width: 16,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2,
+        ..Default::default()
+    }).expect("1D texture");
+    let out = Memory::new(4096);
+    let ow = m.wrap(out.at, out.len).expect("wrap out");
+    let clear_f = 3.25f32;
+    let mut s = Stream::default();
+    s.clear_uav(13, tex1d.handle, 0, 16 | (1u64 << 32), 1, [clear_f.to_bits(), 0, 0, 0]);
+    s.barrier();
+    s.download(tex1d.handle, 0, 0, [0; 3], [16, 1, 1], ow.handle, 0, 256, 256);
+    let ser = m.submit(&mut s).expect("submit 1D clear");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+    assert_eq!(m.errors(), 0);
+    for i in 0..16 {
+        let got = f32::from_bits(out.words()[i]);
+        assert_eq!(got, clear_f, "1D UAV clear texel {i}: got {got}, want {clear_f}");
+    }
+
+    // 4-slice R32_UINT 1D array: initialize each slice distinctly, then clear
+    // slices 1..=2 through a 2-slice ONE_ARRAY view starting at slice 1 (op 17).
+    let tex1da = m.texture(TextureArgs {
+        kind: texture::kind::ONE_ARRAY,
+        format: super::format::mtl::R32_UINT,
+        width: 16,
+        height: 1,
+        depth: 1,
+        layers: 4,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2,
+        ..Default::default()
+    }).expect("1D array texture");
+    let view_mid = m
+        .texture_view(ViewArgs {
+            texture: tex1da.handle,
+            format: super::format::mtl::R32_UINT,
+            kind: texture::kind::ONE_ARRAY,
+            level: 0,
+            levels: 1,
+            slice: 1,
+            slices: 2,
+            swizzle: 0,
+            ..Default::default()
+        })
+        .expect("1D array 2-slice view");
+    for sl in 0..4u32 {
+        let v_sl = m
+            .texture_view(ViewArgs {
+                texture: tex1da.handle,
+                format: super::format::mtl::R32_UINT,
+                kind: texture::kind::ONE_ARRAY,
+                level: 0,
+                levels: 1,
+                slice: u64::from(sl),
+                slices: 1,
+                swizzle: 0,
+                ..Default::default()
+            })
+            .expect("single-slice view");
+        let mut s = Stream::default();
+        s.clear_uav(17, v_sl.handle, 0, 16 | (1u64 << 32), 1, [0x100 + sl, 0, 0, 0]);
+        s.barrier();
+        let ser = m.submit(&mut s).expect("init 1D array slice");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+        m.release(v_sl.handle);
+    }
+    let mut s = Stream::default();
+    s.clear_uav(17, view_mid.handle, 0, 16 | (1u64 << 32), 2, [0xDEAD_BEEF, 0, 0, 0]);
+    s.barrier();
+    for sl in 0..4u32 {
+        s.download(tex1da.handle, 0, sl, [0; 3], [16, 1, 1], ow.handle, u64::from(sl) * 256, 256, 256);
+    }
+    let ser = m.submit(&mut s).expect("clear 1D array mid slices");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+    assert_eq!(m.errors(), 0);
+    for sl in 0..4usize {
+        let want = if sl == 1 || sl == 2 { 0xDEAD_BEEFu32 } else { 0x100 + sl as u32 };
+        let base_w = sl * 64;
+        for i in 0..16 {
+            assert_eq!(
+                out.words()[base_w + i],
+                want,
+                "1D array slice {sl} texel {i}: got {:#x}, want {want:#x}",
+                out.words()[base_w + i]
+            );
+        }
+    }
+    for h in [view_mid.handle, tex1da.handle, ow.handle, tex1d.handle] {
+        m.release(h);
+    }
+}
+
+/// Verifies `Options::halves_coalesce` (two cross-half counts in a row at
+/// one barrier, inside a lockstep group skip) gives bit-for-bit the output
+/// of one barrier each, and the console's, on real Metal hardware across the
+/// same active-lane patterns as the group-skip test.
+#[test]
+fn halves_coalesce_matches_one_barrier_each_bit_for_bit() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "halves_coalesce_matches_one_barrier_each_bit_for_bit";
+    let Some(m) = bridge(name) else { return };
+
+    // Wave64 CS (128 threads = 2 console waves = 4 Metal SIMD32 waves):
+    //   user_data[0] = threshold T (s0), user_data[4] = descriptor table ptr (s4)
+    //   1. Store 0xDEAD0000 | tid to out[tid]
+    //   2. Save EXEC; active iff tid >= T (`v_cmpx_le_u32 exec, s0, v0`)
+    //   3. `s_cbranch_execz +5` (skip body when no lane active!)
+    //   4. Body: `v_cmp_lt_u32 vcc, 40, v0`; `s_bcnt1_i32_b64 s12, vcc` (cross-half ballot!);
+    //      `v_add_nc_u32 v1, s12, v0`; `buffer_store_dword` to out[tid]
+    //   5. Restore EXEC; `s_endpgm`
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x03 << 8) | src0;
+    let s_mov_b64 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x04 << 8) | src0;
+    let s_bcnt1_b64 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x10 << 8) | src0;
+    let s_load_x4 = |sdst: u8, sbase: u8, off: u32| -> [u32; 2] {
+        [0xF408_0000 | ((sdst as u32) << 6) | ((sbase as u32) >> 1), (125u32 << 25) | off]
+    };
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mubuf_store = |vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE070_1000, // buffer_store_dword offen=1 (op=0x1c << 18 = 0x700000)
+            (vaddr as u32) | ((vdata as u32) << 8) | (((srsrc as u32) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    // v_cmpx_le_u32 exec, s0, v0 (VOPC op 0x53 -> 0x7DA6_0000 | vsrc1<<9 | src0)
+    // Wait: VOPC op 0xD3 (cmpx_le_u32): 0x7C00_0000 | (0xD3 << 17) | (0 << 9) | 0 = 0x7DA6_0000
+    let v_cmpx_le_u32_s0_v0 = 0x7C00_0000u32 | (0xD3u32 << 17) | (0u32 << 9) | 0u32;
+    // v_cmp_lt_u32 vcc, 40, v0 (VOPC op 0xC1 -> 0x7D82_00A8)
+    let v_cmp_lt_u32_40_v0 = 0x7D82_00A8u32;
+    // v_cmp_lt_u32 vcc, 20, v0
+    let v_cmp_lt_u32_20_v0 = 0x7D82_0094u32;
+    // v_or_b32 v1, 0xDEAD0000, v0 (VOP2 op 0x1C, literal 0xFF)
+    let words: Vec<u32> = vec![
+        s_mov_b32(5, 0x80),                    // s5 = 0 (high dword of table ptr)
+        s_load_x4(8, 4, 0)[0],                 // s[8:11] = UAV descriptor at table+0
+        s_load_x4(8, 4, 0)[1],
+        vop2(0x1A, 2, 0, 130),                 // v2 = v0 << 2 (byte offset)
+        vop2(0x1C, 1, 0, 255),                 // v1 = 0xDEAD0000 | v0
+        0xDEAD_0000,
+        mubuf_store(2, 1, 8)[0],               // out[tid] = 0xDEAD0000 | tid
+        mubuf_store(2, 1, 8)[1],
+        s_mov_b64(2, 126),                     // s[2:3] = exec
+        v_cmpx_le_u32_s0_v0,                   // exec &= (s0 <= v0)
+        0xBF88_0008,                           // s_cbranch_execz +8 (skip body to restore)
+        v_cmp_lt_u32_40_v0,                    // vcc = (40 < v0)
+        s_bcnt1_b64(12, 106),                  // s12 = popcnt(vcc)  [cross-half ballot]
+        v_cmp_lt_u32_20_v0,                    // vcc = (20 < v0)
+        s_bcnt1_b64(13, 106),                  // s13 = popcnt(vcc)  [the next one]
+        vop2(0x25, 1, 0, 12),                  // v1 = s12 + v0
+        vop2(0x25, 1, 1, 13),                  // v1 = s13 + v1
+        mubuf_store(2, 1, 8)[0],               // out[tid] = both counts + tid
+        mubuf_store(2, 1, 8)[1],
+        s_mov_b64(126, 2),                     // exec = s[2:3]
+        0xBF81_0000,                           // s_endpgm
+    ];
+
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [128, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, true, 16).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+    let build_pipe = |halves_coalesce: bool| -> Option<(ComputePipeline, Vec<u8>)> {
+        let opts = Options {
+            host_wave32: true,
+            narrow_waves: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_fast_first: true,
+            halves_group_skip: true,
+            halves_coalesce,
+            ..Default::default()
+        };
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont, false) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("pipeline failed (coalesce={halves_coalesce}): {e}"),
+        };
+        Some((pipe, sh.dxil))
+    };
+    let stats_before = emit::halves_coalesce_stats();
+    let Some((p_flat, dxil_flat)) = build_pipe(false) else { return };
+    let Some((p_gs, dxil_gs)) = build_pipe(true) else { return };
+    let stats_after = emit::halves_coalesce_stats();
+    assert_ne!(dxil_flat, dxil_gs, "coalescing must change the DXIL");
+    assert!(stats_after.1 > stats_before.1, "coalescing must leave a barrier out ({stats_before:?} -> {stats_after:?})");
+
+    const N: usize = 128;
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let out_flat = m.new_buffer(N * 4).expect("out_flat");
+    let out_gs = m.new_buffer(N * 4).expect("out_gs");
+
+    let run = |pipe: ComputePipeline, out_gpu: u64, out_cpu: usize, threshold: u32| -> Vec<u32> {
+        // SAFETY: `heap` holds at least 1 Entry and `out_cpu` holds N u32s.
+        unsafe {
+            heap.at.cast::<Entry>().write(Entry { gpu: out_gpu, view: 0, metadata: (N * 4) as u64 });
+            std::ptr::write_bytes(out_cpu as *mut u8, 0, N * 4);
+        }
+        let mut root_ud = [0u32; 16];
+        root_ud[0] = threshold;
+        let ud_bytes: &[u8] = unsafe { std::slice::from_raw_parts(root_ud.as_ptr().cast(), 64) };
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), ud_bytes, [1, 1, 1]);
+        s.barrier();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU timed out for threshold={threshold}");
+        assert_eq!(m.errors(), 0, "GPU errors for threshold={threshold}");
+        // SAFETY: GPU finished writing N u32s.
+        unsafe { std::slice::from_raw_parts(out_cpu as *const u32, N) }.to_vec()
+    };
+
+    // Test all threadgroup EXEC patterns:
+    //   0   -> all 128 lanes active
+    //   30  -> mixed wave 0 (lanes 30..63 across halves) + full wave 1
+    //   45  -> lower half of wave 0 fully EXEC==0, only upper half (45..63) + wave 1 active
+    //   80  -> wave 0 fully EXEC==0, only wave 1 lanes 80..127 active
+    //   200 -> ALL 128 lanes EXEC==0 (lockstep fast-skip over body!)
+    for threshold in [0u32, 30, 45, 80, 200] {
+        let got_flat = run(p_flat, out_flat.gpu, out_flat.cpu, threshold);
+        let got_gs = run(p_gs, out_gs.gpu, out_gs.cpu, threshold);
+        assert_eq!(got_gs, got_flat, "coalesced != one barrier each for threshold={threshold}");
+        // Also verify against the exact console wave64 semantics!
+        for tid in 0..N as u32 {
+            let want = if tid < threshold {
+                0xDEAD_0000 | tid
+            } else {
+                let wave_base = tid & !63;
+                let active_gt = |k: u32| {
+                    (wave_base..wave_base + 64).filter(|&l| l >= threshold && l > k).count() as u32
+                };
+                active_gt(40) + active_gt(20) + tid
+            };
+            assert_eq!(got_gs[tid as usize], want, "wrong console semantics at threshold={threshold} tid={tid}");
+        }
+    }
+    for h in [wh.handle, out_flat.handle, out_gs.handle, p_flat.handle, p_gs.handle] {
+        m.release(h);
+    }
+}
+
+/// Offline `MACBOX_PREBUILD=1` compiles compute pipelines directly into the
+/// parallel per-kind binary archive slots without allocating runtime handles,
+/// flushes them on `archive_stats(true)`, and a subsequent normal run hits the
+/// written compute shard through `read_archives_by_kind`.
+#[test]
+fn prebuild_parallel_archive_writes_compute_shard_and_hits_by_kind() {
+    const NAME: &str = "prebuild_parallel_archive_writes_compute_shard_and_hits_by_kind";
+    const PHASE: &str = "MACBOX_TEST_PREBUILD_ARCHIVE_PHASE";
+    const MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = tid * 3u + 1u;
+}
+"#;
+    if let Ok(phase) = std::env::var(PHASE) {
+        let m = metal().expect("child must have Metal bridge");
+        let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+        let folder = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
+            .expect("bridge created cache folder");
+        let shard = folder.join("pipelines-c-00.metallib");
+        let before = m.archive_stats(false);
+        match phase.as_str() {
+            "prebuild" => {
+                assert_eq!(before.enabled, 1, "{before:?}");
+                assert_eq!(before.shards_loaded, 0, "{before:?}");
+                let p = m.compute_pipeline_msl(MSL, [32, 1, 1]).expect("prebuild compute pipeline");
+                assert_eq!(p.handle, 0, "prebuild mode must not allocate a runtime pipeline handle");
+                let after = m.archive_stats(true);
+                assert!(after.shards_written >= 1, "expected prebuilt shard write: {after:?}");
+                assert_eq!(
+                    (after.add_failures, after.save_failures, after.rename_failures),
+                    (0, 0, 0),
+                    "{after:?}"
+                );
+                assert!(
+                    std::fs::metadata(&shard).is_ok_and(|md| md.is_file() && md.len() > 0),
+                    "missing compute shard at {shard:?}"
+                );
+            }
+            "hit" => {
+                assert_eq!(before.enabled, 0, "{before:?}");
+                assert_eq!(before.shards_loaded, 1, "{before:?}");
+                let p = m.compute_pipeline_msl(MSL, [32, 1, 1]).expect("compute pipeline from shard");
+                assert_ne!(p.handle, 0, "normal mode must return a live pipeline handle");
+                let after = m.archive_stats(false);
+                assert!(after.hits > before.hits, "expected binary archive hit: {before:?} -> {after:?}");
+                assert_eq!(after.misses, before.misses, "unexpected miss: {before:?} -> {after:?}");
+                m.release(p.handle);
+            }
+            other => panic!("unknown phase {other}"),
+        }
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = format!(r"Z:\tmp\macbox-prebuild-archive-test-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for (phase, prebuild, write) in [("prebuild", "1", "1"), ("hit", "0", "0")] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(PHASE, phase)
+            .env("MACBOX_PREBUILD", prebuild)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", write)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn gpu_detile_handles_more_than_sixteen_batches_in_one_submit() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_handles_more_than_sixteen_batches_in_one_submit") else { return };
+    const SIDE: u32 = 128;
+    const ROW: usize = SIDE as usize * 4;
+    const BYTES: usize = ROW * SIDE as usize;
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: SIDE,
+        height: SIDE,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_S,
+    }).unwrap();
+    let expected: Vec<u8> = (0..BYTES).map(|i| (i.wrapping_mul(41) ^ (i >> 7)) as u8).collect();
+    let input = Memory::new(layout.size as usize);
+    layout.tile(input.bytes(), 0, 0, &expected, ROW, BYTES).unwrap();
+    let wrapped = m.wrap(input.at, input.len).expect("source buffer");
+    let tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: format::mtl::RGBA8_UNORM,
+        width: SIDE.into(), height: SIDE.into(), depth: 1,
+        levels: 1, layers: 1, samples: 1, usage: 1, storage: 2,
+        ..Default::default()
+    }).expect("destination texture");
+    let (mut args, sub_base, _) = texture::build_gpu_detile_plan(
+        &layout, tex.handle, SIDE, SIDE, false, 0, 0, 0, None,
+    ).expect("gpu detile plan");
+    args.src_buf = wrapped.handle;
+    args.src_offset = sub_base as u64;
+    let mut stream = Stream::default();
+    for _ in 0..17 {
+        stream.detile_upload(&args);
+        stream.barrier();
+    }
+    // Aborting after the overflow allocations must leave the bridge usable.
+    let mut bad = stream.words().to_vec();
+    bad.push(0xff | (1 << 16));
+    assert!(m.submit_words_opts_detailed(&bad, 0).is_err());
+
+    // MetalFX splits a submission into command buffers. Exercise overflow
+    // allocations on both sides, including an abort after the first commit.
+    let make_mfx = |format, width: u32, height: u32, usage| m.texture(TextureArgs {
+        kind: texture::kind::TWO, format, width: width.into(), height: height.into(), usage, storage: 0,
+        ..Default::default()
+    }).expect("MetalFX texture");
+    let color = make_mfx(format::mtl::RGBA16_FLOAT, 64, 64, 1);
+    let depth = make_mfx(format::mtl::R32_FLOAT, 64, 64, 1);
+    let motion = make_mfx(format::mtl::RG16_FLOAT, 64, 64, 1);
+    let upscale = make_mfx(format::mtl::R32_UINT, 128, 128, 1 | 2 | 16);
+    let mut color_px = vec![0x3c00u16; 64 * 64 * 4];
+    let mut depth_px = vec![0.5f32; 64 * 64];
+    let mut motion_px = vec![0u16; 64 * 64 * 2];
+    m.texture_region(color.handle, true, (64, 64), color_px.as_mut_ptr().cast(), 64 * 8);
+    m.texture_region(depth.handle, true, (64, 64), depth_px.as_mut_ptr().cast(), 64 * 4);
+    m.texture_region(motion.handle, true, (64, 64), motion_px.as_mut_ptr().cast(), 64 * 4);
+    stream.temporal_upscale(
+        color.handle, depth.handle, motion.handle, 0, 0, upscale.handle,
+        [64, 64], [128, 128], [64, 64], [0.0, 0.0], [1.0, 1.0], 1.0, 0.0,
+        [0.1, 1000.0, 60.0, 1.0 / 30.0], 0x01 | 0x08 | 0x20 | (1 << 16),
+    );
+    for _ in 0..17 {
+        stream.detile_upload(&args);
+        stream.barrier();
+    }
+    let mut bad_after_split = stream.words().to_vec();
+    bad_after_split.push(0xff | (1 << 16));
+    assert!(m.submit_words_opts_detailed(&bad_after_split, 0).is_err());
+    let serial = m.submit(&mut stream).expect("submit detile batches");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0, "GPU detile failed");
+
+    let output = Memory::new(BYTES);
+    let dst = m.wrap(output.at, output.len).expect("download buffer");
+    let mut download = Stream::default();
+    download.download(tex.handle, 0, 0, [0; 3], [SIDE, SIDE, 1], dst.handle, 0, ROW as u64, BYTES as u64);
+    let serial = m.submit(&mut download).expect("download");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0, "download failed");
+    assert_eq!(output.bytes(), expected);
+    m.release(dst.handle);
+    m.release(tex.handle);
+    m.release(wrapped.handle);
+    for handle in [color.handle, depth.handle, motion.handle, upscale.handle] {
+        m.release(handle);
+    }
+}
+
+#[test]
+fn gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit") else { return };
+    const PAGE: usize = 1 << 16;
+    let cases = [
+        ("rgba8_64kb_s_off0", 256u32, 256u32, 1u32, 4u32, 1u32, format::mtl::RGBA8_UNORM, false, Swizzle::SW_64KB_S, 0usize),
+        ("rgba16f_64kb_d_off4k", 256, 256, 1, 8, 1, format::mtl::RGBA16_FLOAT, false, Swizzle::SW_64KB_D, 0x1000),
+        ("bc7_64kb_s_off8k", 512, 512, 1, 16, 4, format::mtl::BC7_RGBA_UNORM, true, Swizzle::SW_64KB_S, 0x2000),
+        ("rgba8_4kb_s_off12k", 256, 256, 1, 4, 1, format::mtl::RGBA8_UNORM, false, Swizzle::SW_4KB_S, 0x3000),
+    ];
+    for (label, w, h, mips, bpe, block, mtl_fmt, compressed, swizzle, page_off) in cases {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips,
+            element_bytes: bpe,
+            block,
+            samples: 1,
+            swizzle,
+        })
+        .unwrap();
+
+        let info = &layout.mips[0];
+        let row_src = info.width as usize * bpe as usize;
+        let lin_len = row_src * info.height as usize;
+        let expected: Vec<u8> = (0..lin_len)
+            .map(|i| ((i.wrapping_mul(41) ^ (bpe as usize * 17) ^ page_off) & 0xff) as u8)
+            .collect();
+        let mut flat_tiled = vec![0u8; layout.size as usize];
+        layout.tile(&mut flat_tiled, 0, 0, &expected, row_src, lin_len).unwrap();
+
+        let tex = m
+            .texture(TextureArgs {
+                kind: texture::kind::TWO,
+                format: mtl_fmt,
+                width: u64::from(w),
+                height: u64::from(h),
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: 1,
+                storage: 2,
+                ..Default::default()
+            })
+            .expect("private texture");
+
+        let (mut args, sub_base, sub_len) =
+            texture::build_gpu_detile_plan(&layout, tex.handle, w, h, compressed, 0, 0, 0, None)
+                .expect("gpu detile plan");
+        let sub_bytes = &flat_tiled[sub_base..sub_base + sub_len];
+        let total_span = page_off + sub_len;
+        let n_pages = total_span.div_ceil(PAGE);
+        assert!(n_pages >= 2, "{label}: test must span multiple 64 KiB wraps");
+
+        // Scatter the tiled bytes across `n_pages` separate, disjoint 64 KiB Metal wraps.
+        let mut page_mems: Vec<Memory> = Vec::with_capacity(n_pages);
+        let mut page_wraps = Vec::with_capacity(n_pages);
+        let mut page_gpus: Vec<u64> = Vec::with_capacity(n_pages);
+        for pi in 0..n_pages {
+            let mem = Memory::new(PAGE);
+            let p_lo = pi * PAGE;
+            let p_hi = p_lo + PAGE;
+            let copy_lo = p_lo.max(page_off);
+            let copy_hi = p_hi.min(page_off + sub_len);
+            if copy_lo < copy_hi {
+                let dst_off = copy_lo - p_lo;
+                let src_off = copy_lo - page_off;
+                mem.bytes()[dst_off..dst_off + (copy_hi - copy_lo)]
+                    .copy_from_slice(&sub_bytes[src_off..src_off + (copy_hi - copy_lo)]);
+            }
+            let w_buf = m.wrap(mem.at, mem.len).expect("wrap disjoint page");
+            page_gpus.push(w_buf.gpu);
+            page_wraps.push(w_buf);
+            page_mems.push(mem);
+        }
+
+        let pt_mem = Memory::new(PAGE);
+        let pt_bytes = n_pages * std::mem::size_of::<u64>();
+        // SAFETY: `pt_mem` is 64 KiB >= `pt_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(page_gpus.as_ptr().cast::<u8>(), pt_mem.at, pt_bytes);
+        }
+        let pt_wrap = m.wrap(pt_mem.at, pt_mem.len).expect("wrap page table");
+
+        args.src_buf = pt_wrap.handle;
+        args.src_offset = 0;
+        args.src_va = 0;
+        args.paged = true;
+        args.page_off = page_off as u16;
+
+        let mut s = Stream::default();
+        s.detile_upload(&args);
+        let serial = m.submit(&mut s).expect("submit paged detile");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "{label}: GPU did not finish");
+        assert_eq!(m.errors(), 0, "{label}: paged detile errored");
+
+        let row_dl = row_src.next_multiple_of(256);
+        let img_dl = row_dl * info.height as usize;
+        let out = Memory::new(img_dl.next_multiple_of(PAGE));
+        let ow = m.wrap(out.at, out.len).expect("wrap download");
+        let mut ds = Stream::default();
+        ds.download(tex.handle, 0, 0, [0; 3], [w, h, 1], ow.handle, 0, row_dl as u64, img_dl as u64);
+        let ser = m.submit(&mut ds).expect("submit download");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+        assert_eq!(m.errors(), 0);
+        for y in 0..info.height as usize {
+            assert_eq!(
+                &out.bytes()[y * row_dl..y * row_dl + row_src],
+                &expected[y * row_src..(y + 1) * row_src],
+                "{label} row {y} mismatch"
+            );
+        }
+
+        m.release(ow.handle);
+        m.release(pt_wrap.handle);
+        for w_buf in page_wraps {
+            m.release(w_buf.handle);
+        }
+        m.release(tex.handle);
+        drop(page_mems);
+        drop(pt_mem);
+    }
+}
+
+#[test]
+fn gpu_detile_mips_and_partial_rows_match_cpu() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_mips_and_partial_rows_match_cpu") else { return };
+    const PAGE: usize = 1 << 16;
+    const MIPS: u32 = 8;
+    for (mtl_format, element_bytes, block, width, height) in [
+        (format::mtl::R8_UNORM, 1u32, 1u32, 129u32, 65u32),
+        (format::mtl::RG8_UNORM, 2, 1, 129, 65),
+        (format::mtl::RGBA8_UNORM, 4, 1, 129, 65),
+        (format::mtl::RGBA16_FLOAT, 8, 1, 129, 65),
+        (format::mtl::RGBA32_FLOAT, 16, 1, 129, 65),
+        (format::mtl::BC1_RGBA, 8, 4, 132, 68),
+        (format::mtl::BC7_RGBA_UNORM, 16, 4, 132, 68),
+    ] {
+        for swizzle in [
+            Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D,
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d, width, height, depth: 1,
+                mips: MIPS, element_bytes, block, samples: 1, swizzle,
+            }).unwrap();
+            let input = Memory::new((layout.size as usize).next_multiple_of(PAGE));
+            let mut expected = Vec::new();
+            let mut offsets = Vec::new();
+            let mut total = 0usize;
+            for (mip, info) in layout.mips.iter().enumerate() {
+                let row = info.width as usize * element_bytes as usize;
+                let bytes: Vec<u8> = (0..row * info.height as usize)
+                    .map(|i| (i.wrapping_mul(41) ^ (i >> 7) ^ (mip * 31)) as u8)
+                    .collect();
+                layout.tile(input.bytes(), mip as u32, 0, &bytes, row, bytes.len()).unwrap();
+                offsets.push(total);
+                total += row.next_multiple_of(256) * info.height as usize;
+                expected.push(bytes);
+            }
+            let src = m.wrap(input.at, input.len).expect("source buffer");
+            let output = Memory::new(total.next_multiple_of(PAGE));
+            let dst = m.wrap(output.at, output.len).expect("download buffer");
+            let tex = m.texture(TextureArgs {
+                kind: texture::kind::TWO, format: mtl_format,
+                width: width.into(), height: height.into(), depth: 1,
+                levels: MIPS.into(), layers: 1, samples: 1, usage: 1, storage: 2,
+                ..Default::default()
+            }).expect("destination texture");
+            let mut stream = Stream::default();
+            for mip in 0..MIPS {
+                let (mut args, base, _) = texture::build_gpu_detile_plan(
+                    &layout, tex.handle, width, height, block == 4, 0, mip, 0, None,
+                ).expect("gpu detile plan");
+                args.src_buf = src.handle;
+                args.src_offset = base as u64;
+                stream.detile_upload(&args);
+            }
+            for mip in 0..MIPS {
+                let info = &layout.mips[mip as usize];
+                let row = (info.width as usize * element_bytes as usize).next_multiple_of(256);
+                stream.download(tex.handle, mip, 0, [0; 3], [(width >> mip).max(1), (height >> mip).max(1), 1], dst.handle,
+                    offsets[mip as usize] as u64, row as u64, (row * info.height as usize) as u64);
+            }
+            let errors = m.errors();
+            let serial = m.submit(&mut stream).expect("submit mip uploads");
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+            assert_eq!(m.errors(), errors, "GPU error for {swizzle:?}, {element_bytes} bytes");
+            for mip in 0..MIPS as usize {
+                let info = &layout.mips[mip];
+                let row = info.width as usize * element_bytes as usize;
+                let pitch = row.next_multiple_of(256);
+                for y in 0..info.height as usize {
+                    assert_eq!(&output.bytes()[offsets[mip] + y * pitch..offsets[mip] + y * pitch + row],
+                        &expected[mip][y * row..(y + 1) * row], "{swizzle:?} {element_bytes} bytes mip {mip} row {y}");
+                }
+            }
+            let changed: Vec<u8> = expected[0].iter().map(|b| b ^ 0x5a).collect();
+            layout.tile(input.bytes(), 0, 0, &changed, layout.mips[0].width as usize * element_bytes as usize, changed.len()).unwrap();
+            let rows = if block == 4 { 2..15 } else { 7..57 };
+            let (mut args, base, _) = texture::build_gpu_detile_plan(
+                &layout, tex.handle, width, height, block == 4, 0, 0, 0, Some(rows.clone()),
+            ).expect("partial gpu detile plan");
+            args.src_buf = src.handle;
+            args.src_offset = base as u64;
+            let row = layout.mips[0].width as usize * element_bytes as usize;
+            let pitch = row.next_multiple_of(256);
+            let mut stream = Stream::default();
+            stream.detile_upload(&args);
+            stream.download(tex.handle, 0, 0, [0; 3], [width, height, 1], dst.handle, 0, pitch as u64, (pitch * layout.mips[0].height as usize) as u64);
+            let serial = m.submit(&mut stream).expect("submit partial upload");
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+            assert_eq!(m.errors(), errors, "GPU partial error for {swizzle:?}, {element_bytes} bytes");
+            for y in 0..layout.mips[0].height as usize {
+                let want = if rows.contains(&(y as u32)) { &changed } else { &expected[0] };
+                assert_eq!(&output.bytes()[y * pitch..y * pitch + row], &want[y * row..(y + 1) * row],
+                    "{swizzle:?} {element_bytes} bytes partial row {y}");
+            }
+            m.release(tex.handle);
+            m.release(dst.handle);
+            m.release(src.handle);
+        }
+    }
+}
+
+#[test]
+fn gpu_detile_array_slices_with_trimmed_base_mips_match_cpu() {
+    use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let Some(m) = bridge("gpu_detile_array_slices_with_trimmed_base_mips_match_cpu") else { return };
+    const PAGE: usize = 1 << 16;
+    const MIPS: u32 = 7;
+    const SLICES: u32 = 3;
+    for (mtl_format, element_bytes, block) in [
+        (format::mtl::R8_UNORM, 1u32, 1u32),
+        (format::mtl::RGBA8_UNORM, 4, 1),
+        (format::mtl::RGBA16_FLOAT, 8, 1),
+        (format::mtl::BC1_RGBA, 8, 4),
+        (format::mtl::BC7_RGBA_UNORM, 16, 4),
+    ] {
+        let (width, height) = (300u32, 172u32);
+        for swizzle in [
+            Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D,
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d, width, height, depth: SLICES,
+                mips: MIPS, element_bytes, block, samples: 1, swizzle,
+            }).unwrap();
+            let input = Memory::new((layout.size as usize).next_multiple_of(PAGE));
+            let src = m.wrap(input.at, input.len).expect("source buffer");
+            // Trimmed mips shift every Metal level and keep the guest's offsets.
+            for base_mip in [1u32, 2] {
+                let tex = m.texture(TextureArgs {
+                    kind: texture::kind::TWO_ARRAY, format: mtl_format,
+                    width: (width >> base_mip).into(), height: (height >> base_mip).into(), depth: 1,
+                    levels: (MIPS - base_mip).into(), layers: SLICES.into(), samples: 1, usage: 1, storage: 2,
+                    ..Default::default()
+                }).expect("destination texture");
+                let mut subresources = Vec::new();
+                let mut total = 0usize;
+                for slice in 0..SLICES {
+                    for mip in base_mip..MIPS {
+                        let info = &layout.mips[mip as usize];
+                        let row = info.width as usize * element_bytes as usize;
+                        let bytes: Vec<u8> = (0..row * info.height as usize)
+                            .map(|i| (i.wrapping_mul(41) ^ (i >> 7) ^ (mip as usize * 31) ^ (slice as usize * 97)) as u8)
+                            .collect();
+                        layout.tile(input.bytes(), mip, slice, &bytes, row, bytes.len()).unwrap();
+                        subresources.push((slice, mip, total, bytes));
+                        total += row.next_multiple_of(256) * info.height as usize;
+                    }
+                }
+                let output = Memory::new(total.next_multiple_of(PAGE));
+                let dst = m.wrap(output.at, output.len).expect("download buffer");
+                let mut stream = Stream::default();
+                for &(slice, mip, ..) in &subresources {
+                    let (mut args, base, _) = texture::build_gpu_detile_plan(
+                        &layout, tex.handle, width, height, block == 4, base_mip, mip, slice, None,
+                    ).expect("gpu detile plan");
+                    args.src_buf = src.handle;
+                    args.src_offset = base as u64;
+                    stream.detile_upload(&args);
+                }
+                for &(slice, mip, offset, _) in &subresources {
+                    let info = &layout.mips[mip as usize];
+                    let pitch = (info.width as usize * element_bytes as usize).next_multiple_of(256);
+                    stream.download(tex.handle, mip - base_mip, slice, [0; 3],
+                        [(width >> mip).max(1), (height >> mip).max(1), 1], dst.handle,
+                        offset as u64, pitch as u64, (pitch * info.height as usize) as u64);
+                }
+                let errors = m.errors();
+                let serial = m.submit(&mut stream).expect("submit array uploads");
+                assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+                assert_eq!(m.errors(), errors, "GPU error for {swizzle:?}, {element_bytes} bytes, base {base_mip}");
+                for (slice, mip, offset, bytes) in &subresources {
+                    let info = &layout.mips[*mip as usize];
+                    let row = info.width as usize * element_bytes as usize;
+                    let pitch = row.next_multiple_of(256);
+                    for y in 0..info.height as usize {
+                        assert_eq!(&output.bytes()[offset + y * pitch..offset + y * pitch + row],
+                            &bytes[y * row..(y + 1) * row],
+                            "{swizzle:?} {element_bytes} bytes base {base_mip} slice {slice} mip {mip} row {y}");
+                    }
+                }
+                assert!(texture::build_gpu_detile_plan(
+                    &layout, tex.handle, width, height, block == 4, base_mip, base_mip - 1, 0, None,
+                ).is_none(), "a trimmed mip has no Metal level to receive it");
+                m.release(dst.handle);
+                m.release(tex.handle);
+            }
+            m.release(src.handle);
+        }
+    }
+}
+
+#[test]
+fn shadow_sync_copy_unaligned_and_widen_rgb32_on_gpu() {
+    let Some(m) = bridge("shadow_sync_copy_unaligned_and_widen_rgb32_on_gpu") else { return };
+    let src_mem = Memory::new(4096);
+    for (i, b) in src_mem.bytes().iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+    }
+    let src_w = m.wrap(src_mem.at, src_mem.len).expect("wrap src");
+
+    // 1) Unaligned byte copies into non-zero slab offsets (`dst_off`), including non-4B shifts and tails.
+    let dst_copy = m.new_buffer(4096).expect("dst copy buf");
+    // SAFETY: `dst_copy.cpu` points to 4096 bytes of shared buffer memory.
+    let dst_copy_bytes = unsafe { std::slice::from_raw_parts_mut(dst_copy.cpu as *mut u8, 4096) };
+    dst_copy_bytes.fill(0xAA);
+    let cases = [(0u64, 0u64, 73u64), (1, 256, 95), (3, 512, 131), (6, 1024, 64)];
+    let mut s = Stream::default();
+    for &(soff, doff, count) in &cases {
+        s.shadow_sync((src_w.handle, soff), 0, 0, dst_copy.handle, doff, count, None);
+    }
+    let ser = m.submit(&mut s).expect("submit shadow copy");
+    assert!(m.wait(ser, Duration::from_secs(2)) >= ser);
+    assert_eq!(m.errors(), 0);
+    for &(soff, doff, count) in &cases {
+        let got = &dst_copy_bytes[doff as usize..(doff + count) as usize];
+        let want = &src_mem.bytes()[soff as usize..(soff + count) as usize];
+        assert_eq!(got, want, "shadow_copy_bytes mismatch for soff={soff} doff={doff} count={count}");
+        assert_eq!(dst_copy_bytes[(doff + count) as usize], 0xAA, "shadow_copy_bytes overwrote past end");
+    }
+
+    // 2) RGB32 -> RGBA32 widening (12B -> 16B with custom `.w`) into a non-zero slab offset.
+    let dst_widen = m.new_buffer(4096).expect("dst widen buf");
+    let count = 17u64;
+    let w_bits = 1.0f32.to_bits();
+    let dst_off = 256u64;
+    let src_off = 5u64; // deliberately unaligned!
+    let mut s2 = Stream::default();
+    s2.shadow_sync((src_w.handle, src_off), 0, 0, dst_widen.handle, dst_off, count, Some(w_bits));
+    let ser2 = m.submit(&mut s2).expect("submit shadow widen");
+    assert!(m.wait(ser2, Duration::from_secs(2)) >= ser2);
+    assert_eq!(m.errors(), 0);
+    // SAFETY: `dst_widen.cpu` points to 4096 bytes of shared buffer memory.
+    let got_u32 = unsafe {
+        std::slice::from_raw_parts((dst_widen.cpu as *const u8).add(dst_off as usize).cast::<u32>(), (count * 4) as usize)
+    };
+    for i in 0..count as usize {
+        let base = src_off as usize + i * 12;
+        let x = u32::from_le_bytes(src_mem.bytes()[base..base + 4].try_into().unwrap());
+        let y = u32::from_le_bytes(src_mem.bytes()[base + 4..base + 8].try_into().unwrap());
+        let z = u32::from_le_bytes(src_mem.bytes()[base + 8..base + 12].try_into().unwrap());
+        assert_eq!(&got_u32[i * 4..i * 4 + 4], &[x, y, z, w_bits], "rgb32 widen mismatch at elem {i}");
+    }
+
+    m.release(dst_widen.handle);
+    m.release(dst_copy.handle);
+    m.release(src_w.handle);
+}
+
+/// Regression test for typed-buffer (`MTLTextureTypeTextureBuffer`) vs plain
+/// `MTLBuffer` cross-cache coherency inside a single concurrent compute encoder.
+/// Exercises:
+/// 1. Typed-buffer UAV write -> `BARRIER_SCOPE_BUF_ONLY_BIT` (with resource handle
+///    and without `BARRIER_TYPED_TEX_BIT`, modeling a recording-time heap-sync race)
+///    -> plain-buffer read.
+/// 2. Plain-buffer UAV write -> `BARRIER_SCOPE_BUF_ONLY_BIT | BARRIER_TYPED_TEX_BIT`
+///    (even after an unrelated plain `BUF_ONLY` barrier cleared `compute_dirty & 1`
+///    and across an intervening per-resource `bar_res` barrier) -> `DISPATCH_READ_TYPED_BIT`
+///    typed-buffer read.
+/// 3. Plain-buffer UAV write -> global full-scope `barrier()` -> typed-buffer read.
+/// 4. Typed-buffer UAV write -> inline compute `copy()` and `BARRIER_SCOPE_TEX_ONLY_BIT`.
+#[test]
+fn typed_buffer_scoped_barriers_preserve_cross_cache_coherency() {
+    let Some(m) = bridge("typed_buffer_scoped_barriers_preserve_cross_cache_coherency") else { return };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestEntry {
+        gpu: u64,
+        view: u64,
+        metadata: u64,
+    }
+    let header = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MslHeapEntry { ulong gpu; ulong view; ulong metadata; };
+template <typename T>
+struct MslTexSlot { ulong gpu; T tex; ulong metadata; };
+"#;
+    let typed_write_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint tag = *reinterpret_cast<constant uint*>(root_args + 4);
+    texture_buffer<uint, access::write> tb =
+        reinterpret_cast<const device MslTexSlot<texture_buffer<uint, access::write>>*>(view_heap)[slot].tex;
+    tb.write(uint4(tag | i, 0, 0, 0), i);
+}}
+"#
+    );
+    let typed_read_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint in_slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint out_slot = *reinterpret_cast<constant uint*>(root_args + 4);
+    texture_buffer<uint, access::read> tb =
+        reinterpret_cast<const device MslTexSlot<texture_buffer<uint, access::read>>*>(view_heap)[in_slot].tex;
+    device uint *dst = reinterpret_cast<device uint*>(view_heap[out_slot].gpu);
+    dst[i] = tb.read(i).x;
+}}
+"#
+    );
+    let plain_write_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint tag = *reinterpret_cast<constant uint*>(root_args + 4);
+    device uint *dst = reinterpret_cast<device uint*>(view_heap[slot].gpu);
+    dst[i] = tag | i;
+}}
+"#
+    );
+    let plain_read_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint in_slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint out_slot = *reinterpret_cast<constant uint*>(root_args + 4);
+    const device uint *src = reinterpret_cast<const device uint*>(view_heap[in_slot].gpu);
+    device uint *dst = reinterpret_cast<device uint*>(view_heap[out_slot].gpu);
+    dst[i] = src[i];
+}}
+"#
+    );
+
+    let p_tw = m.compute_pipeline_msl(&typed_write_msl, [64, 1, 1]).expect("typed_write pipeline");
+    let p_tr = m.compute_pipeline_msl(&typed_read_msl, [64, 1, 1]).expect("typed_read pipeline");
+    let p_pw = m.compute_pipeline_msl(&plain_write_msl, [64, 1, 1]).expect("plain_write pipeline");
+    let p_pr = m.compute_pipeline_msl(&plain_read_msl, [64, 1, 1]).expect("plain_read pipeline");
+
+    const N: usize = 4096;
+    const GROUPS: [u32; 3] = [(N / 64) as u32, 1, 1];
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 18));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    let bv = m
+        .buffer_view(wd.handle, 0, N as u64, format::mtl::R32_UINT, 4)
+        .expect("R32_UINT texture_buffer view");
+    unsafe {
+        let views = heap.at.cast::<TestEntry>();
+        views.add(0).write(TestEntry { gpu: 0, view: bv.resource_id, metadata: (N * 4) as u64 });
+        views.add(1).write(TestEntry { gpu: wd.gpu, view: 0, metadata: (N * 4) as u64 });
+        views.add(2).write(TestEntry { gpu: wd.gpu + 0x10000, view: 0, metadata: (N * 4) as u64 });
+        views.add(3).write(TestEntry { gpu: wd.gpu + 0x20000, view: 0, metadata: (N * 4) as u64 });
+        views.add(4).write(TestEntry { gpu: wd.gpu + 0x30000, view: 0, metadata: (N * 4) as u64 });
+    }
+    let args = |a: u32, b: u32| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&a.to_le_bytes());
+        out[4..8].copy_from_slice(&b.to_le_bytes());
+        out
+    };
+    let f_tw = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT | Stream::DISPATCH_WRITE_TYPED_BIT;
+    let f_tr = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT | Stream::DISPATCH_READ_TYPED_BIT;
+    let f_pw = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT;
+    let f_pr = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT;
+
+    let errors_before = m.errors();
+    for iter in 0..8u32 {
+        let base = (iter + 1) << 24;
+        let dwords = data.words();
+        for i in 0..N {
+            dwords[i] = base | 0x110000 | i as u32;
+            dwords[0x10000 / 4 + i] = 0;
+            dwords[0x20000 / 4 + i] = 0;
+            dwords[0x30000 / 4 + i] = 0;
+        }
+        let mut s = Stream::default();
+        // Prime both plain and texture caches on buffer A inside the same encoder.
+        s.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 3), GROUPS, f_tr);
+        s.barrier();
+
+        // 1. Typed write -> BUF_ONLY resource barrier WITHOUT BARRIER_TYPED_TEX_BIT -> plain read (slot 2).
+        let tag1 = base | 0x220000;
+        s.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag1), GROUPS, f_tw);
+        s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[wd.handle]);
+        s.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s.barrier();
+
+        // 2. Plain write -> BUF_ONLY | TYPED_TEX barrier (after an earlier plain
+        //    BUF_ONLY barrier cleared `compute_dirty & 1`, and across a subsequent
+        //    per-resource `bar_res` barrier) -> typed read (slot 3).
+        let tag2 = base | 0x330000;
+        s.dispatch_with_flags(p_pw.handle, p_pw.threads, (wh.handle, ws.handle), &args(1, tag2), GROUPS, f_pw);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT);
+        s.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(2, 4), GROUPS, f_pr);
+        s.barrier_resources(0, &[wd.handle]);
+        s.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 3), GROUPS, f_tr);
+        s.barrier();
+
+        // 3. Plain write -> global full-scope barrier (narrowed to Buffers) -> typed read (slot 4).
+        let tag3 = base | 0x440000;
+        s.dispatch_with_flags(p_pw.handle, p_pw.threads, (wh.handle, ws.handle), &args(1, tag3), GROUPS, f_pw);
+        s.barrier();
+        s.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 4), GROUPS, f_tr);
+
+        let serial = m.submit(&mut s).expect("submit part 1");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish part 1");
+        for i in 0..N {
+            assert_eq!(dwords[0x10000 / 4 + i], tag1 | i as u32, "iter {iter} case 1 (typed->buf_only->plain) at {i}");
+            assert_eq!(dwords[0x20000 / 4 + i], tag2 | i as u32, "iter {iter} case 2 (plain->buf_only->typed) at {i}");
+            assert_eq!(dwords[0x30000 / 4 + i], tag3 | i as u32, "iter {iter} case 3 (plain->global_bar->typed) at {i}");
+        }
+
+        // 4. Typed write -> inline K_COPY (slot 2) and typed write -> TEX_ONLY -> typed read (slot 3).
+        let tag4 = base | 0x550000;
+        let tag5 = base | 0x660000;
+        let mut s2 = Stream::default();
+        s2.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag4), GROUPS, f_tw);
+        s2.copy((wd.handle, 0), (wd.handle, 0x10000), (N * 4) as u64);
+        s2.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag5), GROUPS, f_tw);
+        s2.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
+        s2.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 3), GROUPS, f_tr);
+        let serial2 = m.submit(&mut s2).expect("submit part 2");
+        assert!(m.wait(serial2, Duration::from_secs(5)) >= serial2, "GPU did not finish part 2");
+        for i in 0..N {
+            assert_eq!(dwords[0x10000 / 4 + i], tag4 | i as u32, "iter {iter} case 4a (typed->inline_copy) at {i}");
+            assert_eq!(dwords[0x20000 / 4 + i], tag5 | i as u32, "iter {iter} case 4b (typed->tex_only->typed) at {i}");
+        }
+    }
+    assert_eq!(m.errors(), errors_before, "typed-buffer barrier regression test produced GPU errors");
+    for h in [wh.handle, ws.handle, wd.handle, bv.handle, p_tw.handle, p_tr.handle, p_pw.handle, p_pr.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn contended_r32g32_uint_image_atomic_umax_matches_64bit_max() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, root::{ParamKind, Visibility, with_root_signature}};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "contended_r32g32_uint_image_atomic_umax_matches_64bit_max";
+    let Some(m) = bridge(name) else { return };
+
+    const W: u32 = 4;
+    const H: u32 = 1;
+    const GROUPS: u32 = 128;
+    const GROUP_THREADS: u32 = 64;
+    const TOTAL_THREADS: usize = (GROUPS * GROUP_THREADS) as usize;
+    const ITERS: usize = 8;
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_lshl_b32 = |sdst: u8, s0: u8, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | s0 as u32;
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let s_load_x8 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    let mimg = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32, glc: bool| -> [u32; 2] {
+        [
+            0xF000_0000 | (op << 18) | (u32::from(glc) << 13) | (1 << 12) | (dmask << 8) | (1 << 3),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // Each thread reads `[x, y, val_lo, val_hi]` from `t0` at `gid * 16`
+    // and executes an unused-return 64-bit `image_atomic_umax` on `u0(x, y)`.
+    let mut words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x8(8, 4, 0)[0],     // s[8:15] = u0 (RG32_UINT UAV)
+        s_load_x8(8, 4, 0)[1],
+        s_load_x4(16, 4, 32)[0],   // s[16:19] = t0 (input SRV buffer)
+        s_load_x4(16, 4, 32)[1],
+        s_lshl_b32(20, 7, 128 + 6),          // s20 = tgid_x * 64
+        vop2(0x25, 1, 0, 20),                // v1 = gid = s20 + v0
+        vop2(0x1A, 1, 1, 128 + 4),           // v1 = gid << 4 (16 bytes/thread)
+        mubuf(0x0e, 1, 2, 16)[0],            // buffer_load_dwordx4 v[2:5], v1, s[16:19], 0 offen
+        mubuf(0x0e, 1, 2, 16)[1],
+    ];
+    words.extend(mimg(0x17, 4, 2, 8, 3, false)); // image_atomic_umax v[4:5], v[2:3], s[8:15] dmask:0x3 dim:2d
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [GROUP_THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("r32g32 umax ir");
+    let st = gdk_shader::structure::structure(&ir).expect("r32g32 umax st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("r32g32 umax res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("r32g32 umax io");
+
+    let gpu_family = super::gpu_family();
+    let native_supported = super::supports_rg32_shader_atomic();
+    let tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::RG32_UINT,
+        width: W as u64,
+        height: H as u64,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        // Lock-emulated atomics only need Read|Write; ShaderAtomic (0x20) is
+        // only supported on RG32_UINT at gpu_family >= 1009 (Apple9+).
+        usage: if native_supported { 1 | 2 | 0x20 } else { 1 | 2 },
+        ..Default::default()
+    }).expect("rg32_uint tex");
+    let in_bytes = TOTAL_THREADS * 16;
+    let in_buf = m.new_buffer(in_bytes).expect("in_buf");
+    let up_buf = m.new_buffer(256).expect("up_buf");
+    let rb_buf = m.new_buffer(256).expect("rb_buf");
+
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    // SAFETY: `heap` holds well over 2 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: 0, view: tex.resource_id, metadata: 0 });
+        e.add(1).write(Entry { gpu: in_buf.gpu, view: 0, metadata: in_bytes as u64 });
+    }
+
+    for atomic_locks in [false, true] {
+        if !atomic_locks && !native_supported {
+            println!(
+                "r32g32_umax: atomic_locks=false omitted (gpu_family={gpu_family} < 1009; RG32_UINT shader atomics require Apple9+)"
+            );
+            continue;
+        }
+        let opts = emit::Options {
+            view_marks: false,
+            atomic_locks,
+            atomic_lock_rounds: atomic_locks,
+            atomic_umax: false,
+            atomic_lock_helpers: atomic_locks,
+            atomic_lock_keys: atomic_locks,
+            host_wave32: true,
+            narrow_waves: true,
+            fast_math: true,
+            fast_flush: true,
+            ..emit::Options::default()
+        };
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts)
+            .expect("emit r32g32 umax");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont, false) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                for h in [rb_buf.handle, up_buf.handle, in_buf.handle, tex.handle, wh.handle] {
+                    m.release(h);
+                }
+                return;
+            }
+            Err(e) => panic!("r32g32 umax pipeline: {e}"),
+        };
+
+        let lock_bufs = built.marks.map(|_| {
+            let len = emit::VIEW_WRITES_BYTES as usize;
+            let mb = m.new_buffer(len).expect("marks_buf");
+            // SAFETY: `mb.cpu` points to `len >= 64` bytes of shared memory.
+            unsafe { *(mb.cpu as *mut u32) = emit::VIEW_MARK_NONE; }
+            let wb = m.new_buffer(len).expect("writes_buf");
+            (mb, wb)
+        });
+
+        let mut args = Vec::new();
+        for (idx, param) in built.root.params.iter().enumerate() {
+            match param.kind {
+                ParamKind::Constants { dwords } => args.extend(std::iter::repeat_n(0u8, dwords as usize * 4)),
+                _ => {
+                    args.resize(args.len().next_multiple_of(8), 0);
+                    let addr = if let (Some((marks_i, writes_i)), Some((mb, wb))) = (built.marks, &lock_bufs) {
+                        if idx as u32 == marks_i {
+                            mb.gpu
+                        } else if idx as u32 == writes_i {
+                            wb.gpu
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    args.extend_from_slice(&addr.to_le_bytes());
+                }
+            }
+        }
+
+        let mut last_got = [0u64; W as usize];
+        for iter in 0..ITERS {
+            // Non-zero seeds with huge low 32 bits so low-word-only comparisons fail.
+            let mut seed_want = [0u64; W as usize];
+            // SAFETY: `up_buf.cpu` points to 256 bytes of shared memory.
+            let up_u64 = unsafe { std::slice::from_raw_parts_mut(up_buf.cpu as *mut u64, W as usize) };
+            for (tx, slot) in up_u64.iter_mut().enumerate() {
+                let seed_hi = 2u64 + tx as u64 + iter as u64;
+                let seed_lo = 0xFFFF_FFF0u64 - (tx as u64) * 16;
+                let val = (seed_hi << 32) | seed_lo;
+                *slot = val;
+                seed_want[tx] = val;
+            }
+
+            let mut want = seed_want;
+            // SAFETY: `in_buf.cpu` points to `TOTAL_THREADS * 16` bytes of shared memory.
+            let in_u32 = unsafe { std::slice::from_raw_parts_mut(in_buf.cpu as *mut u32, TOTAL_THREADS * 4) };
+            for gid in 0..TOTAL_THREADS {
+                let tx = gid & (W as usize - 1);
+                let round = gid / W as usize;
+                let win_hi = 0x20u32 + tx as u32 * 4 + iter as u32;
+                let winner_round = (257 * (iter + 1) + 73 * tx) % (TOTAL_THREADS / W as usize);
+
+                let (lo, hi) = if round == winner_round {
+                    // Winner has higher `hi` than seed & all losers, but much smaller `lo`.
+                    (0x0000_1234 + tx as u32 * 0x100 + iter as u32, win_hi)
+                } else if tx == 3 && round.is_multiple_of(17) {
+                    // Same-high-word tie-breakers on texel 3 (still below winner's `lo`).
+                    let tie_lo = 0x0000_0100 + ((round as u32) & 0xFF);
+                    (tie_lo, win_hi)
+                } else {
+                    // Losers have smaller `hi` (down from seed_hi to win_hi - 1) and huge `lo`.
+                    let lo_off = ((round * 13 + iter * 7 + tx) % 1024) as u32;
+                    (0xFFFF_FFFF - lo_off, win_hi - 1 - ((round as u32) & 3))
+                };
+                let val = (u64::from(hi) << 32) | u64::from(lo);
+                want[tx] = want[tx].max(val);
+                in_u32[gid * 4] = tx as u32;
+                in_u32[gid * 4 + 1] = 0;
+                in_u32[gid * 4 + 2] = lo;
+                in_u32[gid * 4 + 3] = hi;
+            }
+
+            // Pre-seed readback buffer so an unexecuted download fails loudly.
+            // SAFETY: `rb_buf.cpu` points to 256 bytes of shared memory.
+            unsafe { std::slice::from_raw_parts_mut(rb_buf.cpu as *mut u8, 256) }.fill(0xA5);
+
+            let mut s = Stream::default();
+            s.upload(up_buf.handle, 0, 256, 256, tex.handle, 0, 0, [0; 3], [W, H, 1]);
+            s.barrier();
+            s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &args, [GROUPS, 1, 1]);
+            s.barrier();
+            s.download(tex.handle, 0, 0, [0; 3], [W, H, 1], rb_buf.handle, 0, 256, 256);
+            let ser = m.submit(&mut s).expect("submit r32g32 umax");
+            assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
+            assert_eq!(m.errors(), 0);
+
+            // SAFETY: GPU finished and `rb_buf.cpu` holds 4 `RG32_UINT` texels.
+            let got = unsafe { std::slice::from_raw_parts(rb_buf.cpu as *const u64, W as usize) };
+            last_got.copy_from_slice(got);
+            for tx in 0..W as usize {
+                assert_eq!(
+                    got[tx], want[tx],
+                    "contended R32G32_UINT umax mismatch on iter {iter} texel {tx} (atomic_locks={}): got {:#018x}, want {:#018x}",
+                    opts.atomic_locks, got[tx], want[tx]
+                );
+            }
+        }
+
+        println!(
+            "r32g32_umax: atomic_locks={} iters={} threads={} got={:#018x?}",
+            opts.atomic_locks, ITERS, TOTAL_THREADS, last_got
+        );
+
+        if let Some((mb, wb)) = lock_bufs {
+            m.release(wb.handle);
+            m.release(mb.handle);
+        }
+        m.release(pipe.handle);
+    }
+
+    for h in [rb_buf.handle, up_buf.handle, in_buf.handle, tex.handle, wh.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn bridge_vm_remap_and_detach_share_and_isolate_pages() {
+    let Some(m) = bridge("bridge_vm_remap_and_detach_share_and_isolate_pages") else { return };
+    const LEN: usize = 128 << 10;
+    let heap = crate::alias::MetalPhysicalHeap::new(LEN).expect("MetalPhysicalHeap::new");
+    let view = Memory::new(LEN);
+    let readback = m.new_buffer(64).expect("readback buffer");
+
+    // Write a marker through the heap's CPU pointer, then alias `view` onto it via Call::VmRemap.
+    // SAFETY: `heap` owns `LEN` bytes at `cpu_address()`.
+    unsafe {
+        std::ptr::write_bytes(heap.cpu_address() as *mut u8, 0x3C, 64);
+        assert!(heap.alias_view(view.at as usize, 0, LEN), "alias_view via bridge vm_remap failed");
+    }
+    assert_eq!(&view.bytes()[..64], &[0x3Cu8; 64]);
+
+    // Mutate through the aliased view and verify both the heap CPU mapping and GPU copy see it.
+    view.bytes()[..64].fill(0xA5);
+    let mut heap_head = [0u8; 64];
+    // SAFETY: `heap` is live and 64 <= LEN.
+    unsafe { std::ptr::copy_nonoverlapping(heap.cpu_address() as *const u8, heap_head.as_mut_ptr(), 64) };
+    assert_eq!(heap_head, [0xA5u8; 64]);
+
+    let (heap_handle, heap_off, _) = heap.slice(0);
+    let mut s = Stream::default();
+    s.copy((heap_handle, heap_off as u64), (readback.handle, 0), 64);
+    let ser = m.submit(&mut s).expect("submit");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU copy did not finish");
+    let mut gpu_head = [0u8; 64];
+    // SAFETY: GPU copy completed above.
+    unsafe { std::ptr::copy_nonoverlapping(readback.cpu as *const u8, gpu_head.as_mut_ptr(), 64) };
+    m.release(readback.handle);
+    assert_eq!(gpu_head, [0xA5u8; 64]);
+
+    // Detach via Call::VmDetach: view becomes zeroed and isolated from the heap.
+    // SAFETY: `view` owns `[view.at, view.at + LEN)`, 64 KiB aligned.
+    assert!(unsafe { crate::alias::metal_detach_view(view.at as usize, LEN) }, "metal_detach_view failed");
+    assert_eq!(&view.bytes()[..64], &[0u8; 64]);
+    view.bytes()[..64].fill(0x7E);
+    // SAFETY: `heap` is still live.
+    unsafe { std::ptr::copy_nonoverlapping(heap.cpu_address() as *const u8, heap_head.as_mut_ptr(), 64) };
+    assert_eq!(heap_head, [0xA5u8; 64], "detached view write leaked into heap");
+}
+
+#[test]
+fn bridge_host_memory_returns_macos_counts() {
+    let Some(m) = bridge("bridge_host_memory_returns_macos_counts") else { return };
+    let (total, level, compressor, swap) = m.host_memory().expect("bridge host_memory");
+    assert!(total > 0 && total < (1024u64 << 30), "unexpected total {total}");
+    assert!(level <= 100, "unexpected level {level}");
+    assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
+    assert!(swap.is_some(), "expected vm.swapusage");
 }

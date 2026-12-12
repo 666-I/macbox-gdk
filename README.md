@@ -25,7 +25,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks the best preset (`low-ram` for 16 GiB, `balanced` for 24 GiB, `quality` for 32+ GiB; `--preset high` sits between `balanced` and `quality`: Series S with frame generation, full textures and a 1600x900 window), enables native Apple Metal + PC keyboard/mouse controls, and keeps your shader cache cleanly pruned on your main SSD:
+`./macbox.sh` automatically detects your Mac's RAM and picks a conservative preset (`low-ram` through 18 GiB, `balanced` through 36 GiB, `high` through 48 GiB, and `quality` above 48 GiB; if RAM detection fails it falls back to `balanced`). The automatic 19–48 GiB tiers keep the Series S profile because Series X can exceed the safe unified-memory working set on those Macs; choose `--preset quality` explicitly when you have measured that it is stable. The `high` preset uses Series S with frame generation, full textures and a 1600x900 window. MacBox also enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
 
 ```bash
 # Easiest: opens a macOS file picker (and remembers your last title next time!)
@@ -61,7 +61,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | Argument | Default | Meaning |
 |---|---|---|
 | `run --execute <exe>` | — | Load and execute a PE32+ title executable. |
-| `--console series-x` | **default** | Report an Xbox Series X profile (52 CUs, ~13.5 GiB title RAM budget, higher quality/internal resolution). Best stability for heavy titles on 24 GiB+ Macs. |
+| `--console series-x` | **default** | Report an Xbox Series X profile (52 CUs, ~13.5 GiB title RAM budget, higher quality/internal resolution). Use it when the title's working set fits your Mac; the automatic launcher waits until more than 48 GiB before selecting it. |
 | `--console series-s` | off | Report an Xbox Series S profile (20 CUs, ~7.6 GiB title RAM budget, lighter GPU load & lower memory footprint). Recommended on 16 GiB Macs or when GPU-bound, though some heavy titles may run tighter on internal pools. |
 | `inspect <exe>` | — | Inspect PE headers, imports, and metadata without executing. |
 | `config` | — | Print resolved runtime configuration and paths. |
@@ -77,9 +77,11 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
 | `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
-| `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / RAM HUD pill in the top-left corner (`0` hides it). |
+| `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / GPU / RAM / SYS HUD pill in the top-left corner (`0` hides it). |
+| `MACBOX_FPS_HUD_CORNER` | `tl`, `tr`, `bl`, `br` | `tl` | Places the FPS overlay in the selected corner. |
 | `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Directory for translated DXIL/shader caches. Keep on a fast local SSD. |
 | `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Directory for Metal IR and sharded `MTLBinaryArchive` pipeline caches. Keep on a fast local SSD. |
+| `MACBOX_PRUNE_CACHE` | `0`, `1` | `0` | Opt into age-based cleanup of old Metal cache variants at launch. The newest variant is preserved. Old `gpuarchiver-*` scratch is cleaned by default unless `MACBOX_SKIP_CACHE_PRUNE=1`; age alone does not establish that it is inactive. Stop other Wine/Metal users before removing shared cache data. |
 | `MACBOX_DATA_DIR` | path | external runtime dir | Directory for title save data and persistent storage (must be outside this repo). |
 
 ### Advanced Performance, Shader & Memory Switches
@@ -91,13 +93,17 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | `MACBOX_PAIRED_WAVES` | `0`, `1` | `1` | Exact paired wave64-to-SIMD32 compute lowering (pairs console lanes `n` and `n+32` in one 32-lane Apple SIMD group). Fixes wave64 artifacts with zero refused shaders. |
 | `MACBOX_METAL_FAST_IR` | `nobounds`, `nan`, `1`, `0` | `nobounds` | Metal IR converter optimization mode. **`nobounds`** keeps NaN-to-zero and position invariance while dropping per-load bounds checks (~2× faster compute). Use `nan` to re-enable hardware bounds checks on all shaders. |
 | `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `2` (on Metal) | Pages written on `k` consecutive takes are left unguarded (for 180 takes) to avoid repeated write-fault overhead on hot descriptor heaps. |
+| `MACBOX_HEAP_DEFER_GUARD` | `0`, `1` | `0` | Opt-in (Metal): keeps descriptor-heap 64 KiB pages opened during a frame writable until frame rollover (or `MACBOX_HEAP_DEFER_MAX_SUBMITS`), cutting repeated intra-frame write faults and protection calls while rescanning only frame-opened pages. |
+| `MACBOX_HEAP_DEFER_MAX_SUBMITS` | integer | `64` | Maximum consecutive deferred descriptor-heap syncs before re-guarding when `MACBOX_HEAP_DEFER_GUARD=1` (caps scan cost during non-presenting sequences). |
 | `MACBOX_FAULT_TRACKING` | `0`, `1` | `1` (macOS 27+), `0` (<27) | Page-guard write tracking for title memory. Auto-disabled below macOS 27 due to a Rosetta AVX fault-resume limitation. |
 | `MACBOX_NMT_PAGES` | `0`, `1` | `1` (Metal + fault tracking) | Enables picture-safe staged-copy page-guarding rules to cut streaming write-fault stutters. |
 | `MACBOX_METAL_SERIAL_COMPUTE` | `direct`, `pipeline`, `0`, `1` | `direct` | Compute encoder barrier mode: `direct` (concurrent + implicit barrier on direct compute pipeline switches), `pipeline` (also on indirect switches), `0` (explicit barriers only — fastest, experimental), `1` (strict serial — slowest, debugging). |
 | `MACBOX_METAL_WAVE_PLAN` | `0`, `1` | `1` | Per-resource `ComputeWave` barrier planner that narrows and elides redundant compute barriers. |
+| `MACBOX_SAMPLER_REDUCTION` | `0`, `1` | `1` | Map D3D12 minimum/maximum sampler filters (depth pyramids) to Metal's `reductionMode` on macOS 26+; `0` always averages, as before. |
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipelines TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merges consecutive compatible render passes to cut Metal encoder overhead. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2` | `1` | Dispatches single-record uncounted indirect compute directly without GPU clamp/fence splits. |
+| `MACBOX_METAL_INDIRECT_COMPUTE_CUT` | `0`, `1` | `1` | Commits earlier GPU work before each indirect compute dispatch so it never reads stale GPU-written arguments (flickering geometry). `0` keeps the work batched. |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Dispatches single-record uncounted indirect compute directly (`3`: fence-split only after compute write + buffer barrier, `2`: also on pipeline switch, `1`: no fence split, `0`: off). |
 | `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Number of async DirectStorage I/O & decompression worker threads. |
 | `MACBOX_DSTORAGE_ORDER` | `0`, `1` | `1` | Preserves enqueue order for held DirectStorage reads into physical pages. |
 | `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Honors DirectStorage queues created with auto-submit disabled. |
@@ -120,15 +126,20 @@ MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
-# 24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
+# 19–36 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
 MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+  tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
-# 32 GiB+ Apple Silicon Mac (higher visual fidelity)
+# 37–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
+MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 MACBOX_METALFX_FG=1 \
+MACBOX_WINDOW_MAX=1600x900 MACBOX_METAL_MAX_TEX_DIM=0 \
+  tools/macos/run.sh run --execute --console series-s /path/to/title.exe
+
+# More than 48 GiB Apple Silicon Mac (Series X quality profile)
 MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+  tools/macos/run.sh run --execute --console series-x /path/to/title.exe
 
 # Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
 MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \
@@ -219,10 +230,14 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
 | `MACBOX_FG_PACE_RATIO` | `0.20`..`0.55` | `0.48` | Target pacing ratio between interpolated and real frames under MetalFX FG. |
 | `MACBOX_FG_MAX_HOLD_MS` | `4.0`..`100.0` | `45.0` | Maximum target on-glass hold duration (ms) for paced frames under MetalFX FG so slow base frames stay symmetrically paced (~50/50) instead of 1:3 jitter. |
+| `MACBOX_FG_HOLD_GRID` | `0`, `1` | `1` | Quantise the FG hold to the display refresh grid (one refresh unless base frames last at least three); `0` uses the raw ratio × base frame time. |
+| `MACBOX_FG_REFRESH_HZ` | `20`..`500` | display | Refresh rate the FG hold is quantised to; by default read from the window's screen (60 Hz if unknown). |
+| `MACBOX_FG_PACE_SOURCE` | `gpu`, `present` | `gpu` | Base frame time for FG pacing: the GPU completion cadence of title frames, or `present` for the older present-interval estimate (includes the hold itself). |
+| `MACBOX_FG_ENQUEUE_BLOCK` | `0`, `1` | `0` | `1` makes the submit thread wait for the FG present worker; by default a stale queued frame is replaced and counted as `fg_skipped`. |
 | `MACBOX_FG_AUTO_BIAS` | `0`, `1` | `1` | Closed-loop on-glass FG pacing bias compensating macOS fullscreen Direct-to-Display `afterMinimumDuration` shortfall (~16.7 ms on 120 Hz ProMotion) while leaving windowed mode untouched. |
 | `MACBOX_METAL_VSYNC` | `0`, `1` | `1` | `0` sets `CAMetalLayer.displaySyncEnabled = NO` for uncapped presentation. |
 | `MACBOX_MAX_PENDING_PRESENTS` | `1`..`3` | `2` | Maximum queued asynchronous Metal present frames before backpressure waits. |
-| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Toggle top-left FPS / frame-time / CPU / RAM / `Compiling N` HUD overlay. |
+| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Starting state of the top-left FPS / frame-time / CPU / GPU / RAM / SYS / `Compiling N` HUD overlay; the key left of **1** (`` ` `` / `§`, or fn+F7) turns it on or off in game. |
 | `MACBOX_PRESENT_COMPOSITE` | `0`, `1` | `1` | Composite UI overlay plane during presentation. |
 
 ### Memory, Textures, Caches & Streaming
@@ -230,6 +245,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 |---|---|---|---|
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `128`, `256`, `512`, `1024` | preset | Cap max dimension of streamed compressed mipmapped textures (`0` = uncapped). |
 | `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `1` (preset) | Omit speculative `ShaderWrite` on pure render targets for lossless TBDR compression. |
+| `MACBOX_METAL_WRITABLE_TEX_HEAPS` | `0`, `1` | `0` | `1` allocates render targets and shader-written textures from the shared texture heaps again. By default each gets an allocation of its own: a heap gives a freed texture's range to the next texture, and a write still bound to the freed one then overwrites the new texture. |
 | `MACBOX_METAL_LAZY_CPU_WRAPS` | `0`, `1` | `0` | `1` defers Metal wiring of CPU-only XMem commits until GPU access (can add traversal stutters). |
 | `MACBOX_METAL_AMORTIZE_VIEW_PRUNE` | `0`, `1` | `1` | Space out placed-texture descriptor cache sweeps to reduce `sync_ms`. |
 | `MACBOX_METAL_CLEAN_VERIFY` | `0`, `1`, `alternate` | `1` | Fast-path verification of unchanged zero pages during texture upload. |
@@ -258,7 +274,8 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_RES_BARRIER` | `0`, `1` | `1` | Resource-scoped Metal barriers instead of global barriers where safe. |
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipeline TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merge consecutive compatible render passes. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2` | `1` | Direct dispatch for single-record uncounted indirect compute. |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Direct dispatch for single-record uncounted indirect compute (`3`: barrier-only fence split, `2`: dirty+pipe-switch fence split, `1`: no fence split, `0`: off). |
+| `MACBOX_METAL_SHARED_ORDER` | `0`, `1` | `0` | `1` orders command buffers on the queue by waiting on the shared event, as before. By default they wait on a plain event, which leaves no GPU idle time between them; a GPU fault then switches to the shared event. |
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
@@ -275,8 +292,10 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_PAIRED_FIRST` | `0`, `1` | `0` | With `MACBOX_PAIRED_WAVES=1` and `MACBOX_HALVES_LOCAL=1`: translate each program without half-local reads first (exact pairing), half-local reads only as the fallback. Removes 4-row bands at edges from 8x8-tile wave reductions; costs GPU time (measured: frame GPU time ~30 ms to ~49 ms on a 24 GB M5 Pro). |
 | `MACBOX_FAST_MATH` / `MACBOX_FAST_FLUSH` / `MACBOX_F16_HOST` / `MACBOX_EARLY_DEPTH` / `MACBOX_SHADER_CLEAN` | `0`, `1` | `1` | Shader IR cleanup, fast-math, flush-to-zero, native FP16, and early depth-stencil flags. |
 | `MACBOX_COALESCE_READ_MISSES` | `0`, `1` | `1` (on Metal) | Coalesce title-memory read-miss atomic marks in single-exit shaders into a single branch + atomic flush before `ret`, removing inner-loop atomics and branches while preserving miss learning. |
+| `MACBOX_HALVES_COALESCE` | `0`, `1` | `0` | Wave64 programs run as two 32-lane halves: consecutive hand-overs across the halves (ballots, lane values, lockstep branch conditions) whose stores read nothing the earlier barrier orders share one threadgroup barrier, and looped lockstep branches get their own slots so the barrier after their loads can go where another barrier already follows. Exact (checked over every order of a group's steps); changes translation, so the shader cache keys on it. |
 | `MACBOX_UAV_SIZE_LEVEL0` / `MACBOX_CODE_TABLE_LOADS` | `0`, `1` | `1` | Level-0 UAV size queries and code-table load handling. |
 | `MACBOX_SHADER_LOOP_LIMIT` | integer | default | Override translated shader loop iteration guard limit. |
+| `MACBOX_MSL_MAX_REDUCIBLE_BLOCKS` | integer, `0` = no limit | `16` | Only with `MACBOX_METAL_DIRECT_MSL=1`. Compute kernels whose control flow can't be emitted as structured MSL fall back to a chain of `if (_n == k)` steps; kernels with more basic blocks than this are built through DXIL and the IR converter instead. Higher keeps more kernels on Direct MSL but risks long step chains that raise register pressure and GPU time; lower sends more to DXIL. The default was measured on a single M5 Max workload; other Apple GPU families may want another value. |
 | `MACBOX_SKIP_PIPELINES` | comma-separated hashes | unset | Skip specific shader hashes for A/B debugging. |
 
 ### Input (Keyboard, Mouse & Gamepad)

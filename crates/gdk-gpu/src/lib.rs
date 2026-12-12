@@ -76,6 +76,13 @@ mod draw;
 pub mod dxgi;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
+// mac: `MACBOX_DRAIN_BEFORE` (default off): commit command buffer before named
+// compute programs' indirect dispatches, plus `MACBOX_DRAIN_BEFORE_LOG=1`.
+mod drain_before;
+// mac: `MACBOX_TEX_FOLLOW_MIN` and `MACBOX_TEX_SKIP_UNNAMED` (default off):
+// uploads and write watches that follow a texture's finest live view; its
+// rules are plain functions, tested everywhere.
+mod follow_mip;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
 // mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
@@ -144,6 +151,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub(crate) mod snap;
 #[cfg(any(windows, test))]
 mod copy_back_spans;
 #[cfg(any(windows, test))]
@@ -270,6 +279,13 @@ pub fn metal_poll_gamepad(slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, 
     metal::metal()?.poll_gamepad(slot)
 }
 
+/// Sets a native controller's motor levels. Returns whether the slot was last
+/// polled through GameController, even if the device has no haptic actuators.
+#[cfg(windows)]
+pub fn metal_rumble_gamepad(slot: usize, low: u16, high: u16) -> bool {
+    metal::metal().is_some_and(|metal| metal.rumble_gamepad(slot, low, high))
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {
@@ -359,9 +375,9 @@ pub use physical_runs::gpu_mode as physical_gpu_mode;
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
-    title_memory_aliased_many, title_memory_remapped, title_memory_written_pages,
-    writing as kernel_will_write,
+    Writing as KernelWrite, fault_tracking, native_arm64_wine, rosetta, stores_need_patching,
+    title_memory_aliased, title_memory_aliased_many, title_memory_remapped,
+    title_memory_written_pages, wine_darwin, writing as kernel_will_write,
 };
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up

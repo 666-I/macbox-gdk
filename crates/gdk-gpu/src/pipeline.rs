@@ -57,12 +57,20 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+#[cfg(any(windows, test))]
+pub(crate) mod cadence;
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    #[cfg(windows)]
+    cadence: Option<cadence::Cadence>,
+    /// Optional embedded shader name extracted only when `MACBOX_SNAP_DIR` is active.
+    #[cfg(any(windows, test))]
+    pub(crate) debug_name: Option<String>,
     #[cfg(windows)]
     full_hash: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
@@ -180,9 +188,27 @@ impl Shader {
     }
 
     fn with_hash(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Shader {
+        let hash = digest.to_hex()[..16].to_owned();
         Shader {
             stage,
-            hash: digest.to_hex()[..16].to_owned(),
+            #[cfg(windows)]
+            cadence: cadence::for_shader(stage, &hash, bytes),
+            hash,
+            #[cfg(any(windows, test))]
+            debug_name: {
+                #[cfg(windows)]
+                {
+                    if crate::snap::enabled() {
+                        crate::snap::extract_shader_name(bytes)
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            },
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
             size: bytes.len(),
@@ -221,6 +247,10 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: gdk_shader::emit::HostShader,
     pub(crate) used: Vec<gdk_shader::UsedResource>,
+    /// True when the native RDNA2 shader executes any formatted/typed buffer
+    /// load (`buffer_load_format_*` / `tbuffer_load_format_*`), which is the
+    /// only path that can sample a shadowed typed-buffer SRV.
+    pub(crate) reads_typed_buffer: bool,
 }
 
 #[cfg(windows)]
@@ -496,7 +526,7 @@ fn with_resources(
 ) -> Result<Translated, String> {
     use gdk_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let (used, reads_typed_buffer) = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => gdk_shader::native_programs(part.data)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -506,11 +536,23 @@ fn with_resources(
                     HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
                 )
             })
-            .map(|p| p.used)
-            .unwrap_or_default(),
-        None => Vec::new(),
+            .map(|p| {
+                let reads_typed = gdk_shader::gfx10::decode(&p.code)
+                    .map(|insts| {
+                        insts.iter().any(|i| {
+                            i.name().is_some_and(|n| {
+                                n.starts_with("buffer_load_format_")
+                                    || n.starts_with("tbuffer_load_format_")
+                            })
+                        })
+                    })
+                    .unwrap_or(true);
+                (p.used, reads_typed)
+            })
+            .unwrap_or((Vec::new(), false)),
+        None => (Vec::new(), false),
     };
-    Ok(Translated { host, used })
+    Ok(Translated { host, used, reads_typed_buffer })
 }
 
 #[cfg(windows)]
@@ -607,6 +649,8 @@ impl Shader {
         Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
+            cadence: self.cadence,
+            debug_name: self.debug_name.clone(),
             full_hash: self.full_hash,
             size: self.size,
             container: Mutex::new(Vec::new()),
@@ -666,16 +710,23 @@ pub(crate) fn translate_linked(
             // Metal's own count (`MeshOutputs::metal_bytes`, measured):
             // what D3DMetal refuses the pipeline for when it is over.
             let metal_bytes = outputs.map(|o| o.metal_bytes());
-            let ms_used = ms.translated()?.used.clone();
+            let ms_t = ms.translated()?;
+            let ms_used = ms_t.used.clone();
+            let ms_reads_typed = ms_t.reads_typed_buffer;
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
                 used: ms_used,
+                reads_typed_buffer: ms_reads_typed,
             });
             let pixel = match (ps, ps_host) {
-                (Some(p), Some(host)) => Some(p.with_translation(Translated {
-                    host,
-                    used: p.translated()?.used.clone(),
-                })),
+                (Some(p), Some(host)) => {
+                    let pt = p.translated()?;
+                    Some(p.with_translation(Translated {
+                        host,
+                        used: pt.used.clone(),
+                        reads_typed_buffer: pt.reads_typed_buffer,
+                    }))
+                }
                 _ => None,
             };
             tracing::info!(
@@ -748,6 +799,19 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Metal cadence is never applied to a builder or to graphics pipelines.
+#[cfg(windows)]
+pub(crate) fn compute_cadence(this: This) -> Option<cadence::Cadence> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder {
+        return None;
+    }
+    p.shaders.iter().find(|shader| shader.stage == "compute")?.cadence
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -773,6 +837,38 @@ pub(crate) fn stage_hash(this: This, stage: &str) -> Option<u64> {
     }
     let shader = pipeline(this).shaders.iter().find(|s| s.stage == stage)?;
     u64::from_str_radix(&shader.hash, 16).ok()
+}
+
+/// All `(stage, hash_u64)` pairs of `this` pipeline (works on both D3D12 and
+/// Metal without `feature = "diagnostics"`).
+#[cfg(windows)]
+pub(crate) fn all_stage_hashes(this: This) -> Vec<(&'static str, u64)> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    pipeline(this)
+        .shaders
+        .iter()
+        .filter_map(|s| u64::from_str_radix(&s.hash, 16).ok().map(|h| (s.stage, h)))
+        .collect()
+}
+
+/// Human-readable label of `this` pipeline's stages (`stage:name_or_hash`
+/// joined by `+`).
+#[cfg(windows)]
+pub(crate) fn stage_label(this: This) -> String {
+    if this.is_null() {
+        return "null".to_owned();
+    }
+    pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| {
+            let name = s.debug_name.as_deref().unwrap_or(s.hash.as_str());
+            format!("{}:{name}", s.stage)
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// The host pipeline of a title pipeline; `None` if it is skipped, one of its
@@ -1306,9 +1402,68 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+#[cfg(windows)]
+static METAL_UNFLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_FLUSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Flushes Metal binary archive shards and persists `prebuilt-metal-pipelines.txt`.
+/// With `force == false`, flushes every 256 newly prebuilt pipelines (blocking at 512+
+/// for backpressure so `metal-bridge.sh`'s 4096-entry `archive_pending` queue never drops).
+#[cfg(windows)]
+fn flush_metal_archives(force: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !force && std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1") {
+        // In `MACBOX_PREBUILD=1` mode, `metal-bridge.sh`'s parallel archive
+        // builder slots self-serialize full 200-pipeline shards automatically;
+        // skip mid-run force flushes so we don't stall workers or write tiny shards.
+        return;
+    }
+    let _guard = if force {
+        METAL_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        let n = METAL_UNFLUSHED.fetch_add(1, Relaxed) + 1;
+        if n < 256 {
+            return;
+        }
+        if n < 512 {
+            match METAL_FLUSH_LOCK.try_lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            }
+        } else {
+            METAL_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    if !force && METAL_UNFLUSHED.load(Relaxed) == 0 {
+        return;
+    }
+    METAL_UNFLUSHED.store(0, Relaxed);
+    if let Some(m) = crate::metal::metal_if_loaded() {
+        let s = m.archive_stats(true);
+        if force {
+            tracing::info!(
+                enabled = s.enabled,
+                hits = s.hits,
+                misses = s.misses,
+                shards_loaded = s.shards_loaded,
+                shards_written = s.shards_written,
+                add_failures = s.add_failures,
+                save_failures = s.save_failures,
+                rename_failures = s.rename_failures,
+                "metal binary archive flushed"
+            );
+        }
+    }
+    library::save_metal_prebuilt();
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    if crate::metal::on() {
+        flush_metal_archives(true);
+    }
     library::save(true);
 }
 
@@ -1373,6 +1528,25 @@ impl Prebuild {
         // Without the run's log lines per shader and pipeline: tens of
         // thousands of them would bury the pre-build's own report.
         let quiet = tracing::Dispatch::none();
+        if crate::metal::on() {
+            let made = tracing::dispatcher::with_default(&quiet, || {
+                metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+            });
+            return match made {
+                Some(p) => {
+                    p.release_now();
+                    #[cfg(feature = "diagnostics")]
+                    make::log_built(&key);
+                    library::note_prebuilt(key);
+                    flush_metal_archives(false);
+                    Ok(())
+                }
+                None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "Metal refuses it".into(),
+                }),
+            };
+        }
         let made = tracing::dispatcher::with_default(&quiet, || {
             host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
         });
@@ -1397,8 +1571,33 @@ impl Prebuild {
 /// Host pipelines made, and loaded from the library, since the start.
 #[cfg(windows)]
 pub fn pipeline_counts() -> (u64, u64) {
+    if crate::metal::on() {
+        let total: u64 = metal::made().into_iter().sum();
+        let hits = crate::metal::metal_if_loaded().map_or(0, |m| m.archive_stats(false).hits);
+        return (total.saturating_sub(hits), hits);
+    }
     use std::sync::atomic::Ordering::Relaxed;
     (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+}
+
+/// Summary of the Metal binary archive counters, if the Metal backend was used.
+#[cfg(windows)]
+pub fn metal_archive_summary() -> Option<String> {
+    if !crate::metal::on() {
+        return None;
+    }
+    let s = crate::metal::metal_if_loaded()?.archive_stats(false);
+    Some(format!(
+        "enabled={} hits={} misses={} shards_loaded={} shards_written={} failures=(add={},save={},rename={})",
+        s.enabled,
+        s.hits,
+        s.misses,
+        s.shards_loaded,
+        s.shards_written,
+        s.add_failures,
+        s.save_failures,
+        s.rename_failures,
+    ))
 }
 
 /// Whether a pre-build has put the title pipeline `key` in the library

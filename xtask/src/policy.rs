@@ -11,6 +11,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "swift",
     // Source patches applied to the Wine MacBox runs on (tools/macos/patches).
     "patch",
 ];
@@ -61,13 +62,7 @@ const FORBIDDEN_TEXT: &[(&str, &str)] = &[
 pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
-    let restricted = std::env::var_os("MACBOX_POLICY_TERMS")
-        .map(std::fs::read_to_string)
-        .transpose()
-        .context("reading MACBOX_POLICY_TERMS")?
-        .unwrap_or_default();
-    let terms: Vec<_> = restricted.lines().map(str::trim)
-        .filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+    let terms = restricted_terms()?;
     for path in &files {
         let content = if staged {
             let out = Command::new("git")
@@ -294,7 +289,20 @@ fn has_binary_patch(content: &[u8]) -> bool {
 }
 
 /// Longest run of characters that could be hex or base64 payload.
-fn longest_encoded_run(content: &[u8]) -> Option<usize> {
+/// The restricted identifiers in the file `MACBOX_POLICY_TERMS` names, one per
+/// line and lowercased; empty when the variable is unset. The inventory lives
+/// outside version control, so the checker never names what it looks for.
+pub(crate) fn restricted_terms() -> Result<Vec<String>> {
+    let restricted = std::env::var_os("MACBOX_POLICY_TERMS")
+        .map(std::fs::read_to_string)
+        .transpose()
+        .context("reading MACBOX_POLICY_TERMS")?
+        .unwrap_or_default();
+    Ok(restricted.lines().map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_lowercase).collect())
+}
+
+pub(crate) fn longest_encoded_run(content: &[u8]) -> Option<usize> {
     let is_payload = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
     content.split(|b| !is_payload(b)).map(<[u8]>::len).max()
 }
@@ -380,6 +388,7 @@ mod tests {
     #[test]
     fn accepts_source() {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
+        assert!(check("tools/macos/window-probe.swift", b"import CoreGraphics\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
         assert!(check("tools/macos/patches/x.patch", b"--- a/x.c\n+++ b/x.c\n").is_empty());

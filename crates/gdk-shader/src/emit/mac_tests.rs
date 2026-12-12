@@ -100,24 +100,10 @@ fn lowered_with(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, native).unwrap();
     lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: vec![],
         outputs,
-        prims: vec![],
-        mesh_stride: 0,
         atomic_locks,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        view_marks: false,
+        ..lower::Parts::for_test(native, &p, &st, &io, &res)
     })
     .unwrap()
 }
@@ -152,6 +138,8 @@ const EARLY: Mac = Mac {
     host_read_marks: false,
     read_marks_verify: false,
     coalesce_read_misses: false,
+    fast_fp: false,
+    mesh_exact: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -326,6 +314,8 @@ const WRITERS: Mac = Mac {
     host_read_marks: false,
     read_marks_verify: false,
     coalesce_read_misses: false,
+    fast_fp: false,
+    mesh_exact: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

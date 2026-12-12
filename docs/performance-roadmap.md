@@ -47,6 +47,7 @@ Measured on an Apple M4 Pro (24 GiB unified memory, `balanced` preset, warm shad
 ### Phase 2 — Attacking the `25.5 ms` GPU Compute Wall (Main FPS Push)
 - **2A. Run `--stats 3` per-pipeline GPU profiling:**
   - Use `tools/macos/profile-harness.sh --stats 3` to break open the `multi` compute bucket and rank the top 10 individual compute pipelines by GPU `ms/frame`, dispatch count, threadgroup size, and binary size.
+  - At `MACBOX_METAL_STATS>=2`, `gdk-gpu` logs `profile_id=<id> shader=<hash>` for every compute pipeline it builds through the bridge; the harness joins these to `gpu_hot/frame`, so the report's hot-pipeline table names the translated shader behind each id. Keep those hashes in local reports only (never in code, docs, or PRs).
 - **2B. Title-agnostic `gdk-shader` IR & lowering passes (`crates/gdk-shader/src/emit/`):**
   - Target the dominant patterns revealed by `--stats 3`:
     - **VGPR & spill reduction:** Tighter live-range / register pressure in `bitcode/opt.rs` and `lower.rs` (avoiding 2× register inflation in paired-wave / wave64 lowering).
@@ -133,6 +134,16 @@ MACBOX_DATA_DIR=/path/outside/repo/data \
 MACBOX_KEYS="25:Enter:0.6,40:Enter:0.6,55:Enter:0.6,70:Enter:0.6,90:Enter:0.6" \
   sh tools/macos/profile-harness.sh --stats 2 --duration 180 --out /tmp/macbox-bench
 ```
+
+To compare builds on fixed, repeatable scenes, keep each scene outside the repository as `<scene>/data.clean` (a save, copied over the data dir before every run) plus an optional `<scene>/keys` (a `MACBOX_KEYS` spec that walks the title from its menus into the world), then:
+
+```sh
+# 5. Windowed, stats 2, two runs per scene; one Markdown table per build
+sh tools/macos/bench-scenes.sh --scenes /path/outside/repo/scenes --data-dir /path/outside/repo/data \
+  --label base --out /tmp/macbox-bench -- --preset high /path/to/title.exe
+```
+
+Run each build the same way and compare the tables. Average FPS hides camera cuts and streaming, so also look at `worst ms` and `stalls >100ms`. Runs of one scene can disagree (one runs with a much slower GPU wall for the same draws+mesh), so compare only runs that agree with their repeats.
 
 **Acceptance criteria for merging a performance change:**
 - All unit, clippy, policy, and live `test-metal.sh` checks pass (`0` failures, `0` skips).
