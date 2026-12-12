@@ -1912,6 +1912,7 @@ static void set_mouse_captured_main(int on, const char *reason)
 }
 
 static void fps_overlay_toggle(void);
+static void fps_hud_cycle(void);
 
 static void install_mouse_monitor_main(void)
 {
@@ -1991,13 +1992,21 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         // The key left of 1 (` on ANSI, § / ^ on ISO keyboards; key codes 50
-        // and 10) or fn+F7 toggles the FPS HUD; swallowed so the title never
-        // sees it. Neither keyboard gamepad layout uses these keys.
+        // and 10) toggles the FPS HUD, while fn+F7 (key code 98) cycles its
+        // detail modes; swallowed so the title never sees them. Neither
+        // keyboard gamepad layout uses these keys.
         if (event.type == NSEventTypeKeyDown
-            && (event.keyCode == 50 || event.keyCode == 10 || event.keyCode == 98)
+            && (event.keyCode == 50 || event.keyCode == 10)
             && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption
                                         | NSEventModifierFlagControl | NSEventModifierFlagShift))) {
             if (!event.isARepeat) fps_overlay_toggle();
+            return nil;
+        }
+        if (event.type == NSEventTypeKeyDown
+            && event.keyCode == 98
+            && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                        | NSEventModifierFlagControl | NSEventModifierFlagShift))) {
+            if (!event.isARepeat) fps_hud_cycle();
             return nil;
         }
         if (!mouse_pad_enabled()) return event;
@@ -2237,10 +2246,10 @@ static NSString *const PRESENT_SOURCE = @
     "    uint row, ry, cnt;\n"
     "    if (gp.y < 7) {\n"
     "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
-    "    } else if (gp.y >= 10 && gp.y < 17) {\n"
+    "    } else if (gp.y >= 10 && gp.y < 17 && h.count1 > 0u) {\n"
     "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
-    "    } else if (gp.y >= 20 && gp.y < 27 && h.count2 > 0u) {\n"
-    "        row = 2u; ry = uint(gp.y - 20); cnt = h.count2;\n"
+    "    } else if (h.count2 > 0u && gp.y >= ((h.pad0 >= 2u) ? 10 : 20) && gp.y < ((h.pad0 >= 2u) ? 17 : 27)) {\n"
+    "        row = 2u; ry = uint(gp.y - ((h.pad0 >= 2u) ? 10 : 20)); cnt = h.count2;\n"
     "    } else {\n"
     "        return false;\n"
     "    }\n"
@@ -2308,6 +2317,37 @@ static void fps_overlay_toggle(void)
     int on = !fps_overlay_enabled();
     atomic_store(&fps_overlay_state, on);
     fprintf(stderr, "macbox_metal: fps overlay %s\n", on ? "on" : "off");
+}
+
+// HUD detail mode, cycled live by fn+F7:
+//   0 = full rows, standard font
+//   1 = full rows, half font
+//   2 = mini (just the fps digits), standard font
+//   3 = mini, half font
+static _Atomic int fps_hud_mode = 0;
+static void fps_hud_cycle(void)
+{
+    if (!fps_overlay_enabled()) {
+        atomic_store(&fps_overlay_state, 1);
+        atomic_store(&fps_hud_mode, 0);
+        fprintf(stderr, "macbox_metal: fps hud full\n");
+        return;
+    }
+    int mode = atomic_load(&fps_hud_mode);
+    if (mode == 0) {
+        atomic_store(&fps_hud_mode, 1);
+        fprintf(stderr, "macbox_metal: fps hud full small\n");
+    } else if (mode == 1) {
+        atomic_store(&fps_hud_mode, 2);
+        fprintf(stderr, "macbox_metal: fps hud mini\n");
+    } else if (mode == 2) {
+        atomic_store(&fps_hud_mode, 3);
+        fprintf(stderr, "macbox_metal: fps hud mini small\n");
+    } else {
+        atomic_store(&fps_overlay_state, 0);
+        atomic_store(&fps_hud_mode, 0);
+        fprintf(stderr, "macbox_metal: fps hud off\n");
+    }
 }
 
 static int present_stretch_enabled(void)
@@ -2548,6 +2588,9 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     int sys_pct = atomic_load_explicit(&hud_sys_pct, memory_order_relaxed);
 
     char row0[52], row1[64];
+    const int hud_mode = atomic_load_explicit(&fps_hud_mode, memory_order_relaxed);
+    const int mini = hud_mode >= 2;
+    const int small = hud_mode == 1 || hud_mode == 3;
     int fps_len = 8;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
@@ -2556,15 +2599,25 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         // Shown frames, and while frame generation interpolates, the title's
         // own ("real"); the time is the title's frame time.
         int interp = disp_fg && r > 0.0 && f > r * 1.15;
-        fps_len = snprintf(row0, sizeof(row0), "%.0f FPS", f);
-        if (fps_len < 0) fps_len = 6;
-        if (fps_len > 12) fps_len = 12;
-        if (interp)
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, " FG (%.0f real) | %4.1f ms", r, m);
-        else
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, " | %4.1f ms", m);
+        if (mini) {
+            fps_len = snprintf(row0, sizeof(row0), "%.0f", f);
+            if (fps_len < 0) fps_len = 2;
+        } else {
+            fps_len = snprintf(row0, sizeof(row0), "%.0f FPS", f);
+            if (fps_len < 0) fps_len = 6;
+            if (fps_len > 12) fps_len = 12;
+            if (interp)
+                snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, " FG (%.0f real) | %4.1f ms", r, m);
+            else
+                snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, " | %4.1f ms", m);
+        }
     } else {
-        snprintf(row0, sizeof(row0), "-- FPS | --.- ms");
+        if (mini) {
+            fps_len = snprintf(row0, sizeof(row0), "--");
+            if (fps_len < 0) fps_len = 2;
+        } else {
+            snprintf(row0, sizeof(row0), "-- FPS | --.- ms");
+        }
     }
 
     if (gpu >= 0 && ram_mb >= 0) {
@@ -2601,6 +2654,8 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
 
     memset(hud, 0, sizeof(*hud));
+    if (mini) row1[0] = '\0';
+    hud->pad0 = (uint32_t)hud_mode;
     uint32_t len0 = (uint32_t)strlen(row0);
     uint32_t len1 = (uint32_t)strlen(row1);
     if (len0 > 48) len0 = 48;
@@ -2636,8 +2691,10 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     if (len2 > max_len) max_len = len2;
     if (max_len < 1) max_len = 1;
     float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
+    if (small && sc > 1.0f) sc *= 0.5f;
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
-    float box_h = ((len2 > 0 ? 27.0f : 17.0f) + 6.0f) * sc;
+    float box_h = mini ? ((len2 > 0 ? 17.0f : 7.0f) + 6.0f) * sc
+                       : ((len2 > 0 ? 27.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
