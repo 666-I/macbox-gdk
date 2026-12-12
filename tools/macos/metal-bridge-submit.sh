@@ -82,7 +82,7 @@ static NTSTATUS submit(void *p)
             target_queue, 0,
             err_info ? [NSString stringWithFormat:@"submit#%llu%s", (unsigned long long)(last_serial + 1), use_compute ? ":compute" : ""] : nil);
         if (!use_compute && queue_order_event && queue_order_seq > 0) {
-            [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+            order_wait(commands, queue_order_seq);
         } else if (use_compute) {
             u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
             if (compute_event && c_ser > 0) {
@@ -368,7 +368,7 @@ static NTSTATUS submit(void *p)
                 u64 _pre_ser = last_serial + 1; \
                 id<MTLSharedEvent> _pre_ev = use_compute ? compute_order_event : queue_order_event; \
                 u64 _pre_qseq = _pre_ev ? (use_compute ? ++compute_order_seq : ++queue_order_seq) : 0; \
-                if (_pre_qseq > 0) [_pre_cb encodeSignalEvent:_pre_ev value:_pre_qseq]; \
+                if (_pre_qseq > 0) { if (_pre_ev == queue_order_event) order_signal(_pre_cb, _pre_qseq); else [_pre_cb encodeSignalEvent:_pre_ev value:_pre_qseq]; } \
                 double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
                 last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
@@ -376,7 +376,7 @@ static NTSTATUS submit(void *p)
                     if (done.status == MTLCommandBufferStatusError) { \
                         if (error_word) atomic_fetch_add(error_word, 1); \
                         report_error(done, _pre_ser); \
-                        if (_pre_qseq > 0) bump_shared_event(_pre_ev, _pre_qseq); \
+                        if (_pre_qseq > 0) { if (_pre_ev == queue_order_event) order_release(_pre_qseq); else bump_shared_event(_pre_ev, _pre_qseq); } \
                     } \
                     if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                         && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) { \
@@ -401,7 +401,7 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define WAIT_FOR_MFX_DEPS(cb) do { \
             if (queue_order_event && queue_order_seq > 0) { \
-                [(cb) encodeWaitForEvent:queue_order_event value:queue_order_seq]; \
+                order_wait((cb), queue_order_seq); \
             } \
             if (use_compute) { \
                 if (compute_event && last_compute_serial > 0) { \
@@ -2416,12 +2416,12 @@ static NTSTATUS submit(void *p)
                             WAIT_FOR_MFX_DEPS(mfx_cb);
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             u64 mfx_qseq = queue_order_event ? ++queue_order_seq : 0;
-                            if (mfx_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_qseq];
+                            if (mfx_qseq > 0) order_signal(mfx_cb, mfx_qseq);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     gpu_error(done.error);
-                                    if (mfx_qseq > 0) bump_shared_event(queue_order_event, mfx_qseq);
+                                    if (mfx_qseq > 0) order_release(mfx_qseq);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
                                         say_memory("a MetalFX temporal GPU error");
@@ -2590,12 +2590,12 @@ static NTSTATUS submit(void *p)
                             WAIT_FOR_MFX_DEPS(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
                             u64 mfx_sp_qseq = queue_order_event ? ++queue_order_seq : 0;
-                            if (mfx_sp_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_sp_qseq];
+                            if (mfx_sp_qseq > 0) order_signal(mfx_cb, mfx_sp_qseq);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     gpu_error(done.error);
-                                    if (mfx_sp_qseq > 0) bump_shared_event(queue_order_event, mfx_sp_qseq);
+                                    if (mfx_sp_qseq > 0) order_release(mfx_sp_qseq);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
@@ -2780,7 +2780,7 @@ static NTSTATUS submit(void *p)
                             WAIT_FOR_MFX_DEPS(mfx_cb);
                             [fg encodeToCommandBuffer:mfx_cb];
                             u64 mfx_fg_qseq = queue_order_event ? ++queue_order_seq : 0;
-                            if (mfx_fg_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_fg_qseq];
+                            if (mfx_fg_qseq > 0) order_signal(mfx_cb, mfx_fg_qseq);
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
                             fg.depthTexture = nil;
@@ -2792,7 +2792,7 @@ static NTSTATUS submit(void *p)
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     gpu_error(done.error);
-                                    if (mfx_fg_qseq > 0) bump_shared_event(queue_order_event, mfx_fg_qseq);
+                                    if (mfx_fg_qseq > 0) order_release(mfx_fg_qseq);
                                     static _Atomic u64 fg_err_said;
                                     if (atomic_fetch_add(&fg_err_said, 1) < 8) {
                                         say_memory("a MetalFX frame interpolator GPU error");
@@ -3267,7 +3267,7 @@ static NTSTATUS submit(void *p)
             [commands encodeSignalEvent:event value:serial];
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
-        if (qseq > 0) [commands encodeSignalEvent:queue_order_event value:qseq];
+        if (qseq > 0) order_signal(commands, qseq);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
             (void)scratch;
@@ -3282,7 +3282,7 @@ static NTSTATUS submit(void *p)
                 if (error_word) atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
                 bump_shared_event(use_compute ? compute_event : event, serial);
-                if (qseq > 0) bump_shared_event(queue_order_event, qseq);
+                if (qseq > 0) order_release(qseq);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
@@ -4837,7 +4837,7 @@ static NTSTATUS rt_build(void *p)
             u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
             cb = new_command_buffer(queue, 1, do_refit ? @"rt-tlas-refit" : @"rt-tlas-build");
             if (queue_order_event && queue_order_seq > 0) {
-                [cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                order_wait(cb, queue_order_seq);
             }
             if (rt_event && wait_val > 0 && rt_event.signaledValue < wait_val) {
                 [cb encodeWaitForEvent:rt_event value:wait_val];
@@ -4852,7 +4852,7 @@ static NTSTATUS rt_build(void *p)
             }
             [enc endEncoding];
             u64 rt_qseq = queue_order_event ? ++queue_order_seq : 0;
-            if (rt_qseq > 0) [cb encodeSignalEvent:queue_order_event value:rt_qseq];
+            if (rt_qseq > 0) order_signal(cb, rt_qseq);
             u64 tsig = 0;
             if (rt_tlas_event) {
                 tsig = atomic_fetch_add_explicit(&rt_tlas_event_val, 1, memory_order_acq_rel) + 1;
@@ -4862,7 +4862,7 @@ static NTSTATUS rt_build(void *p)
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (done.status == MTLCommandBufferStatusError) {
                     if (error_word) atomic_fetch_add(error_word, 1);
-                    if (rt_qseq > 0) bump_shared_event(queue_order_event, rt_qseq);
+                    if (rt_qseq > 0) order_release(rt_qseq);
                     if (tsig) bump_shared_event(rt_tlas_event, tsig);
                     gpu_error(done.error);
                     if (rt_err_info > 0) {
@@ -5404,7 +5404,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
+    bumped += (u64)order_release(queue_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_order_event, compute_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
