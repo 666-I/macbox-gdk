@@ -2843,8 +2843,9 @@ static void fg_idle_note(double report_s, u64 interp_shown)
     fprintf(stderr,
             "macbox_metal: MetalFX frame interpolation is on (MACBOX_METALFX_FG=1) but idle: in %.0f s of "
             "presented frames the title ran no FidelityFX temporal upscale, which is where interpolation takes "
-            "its depth and motion vectors, so no frame was interpolated; MACBOX_METALFX_FG=0 (--no-fg) skips "
-            "the idle FG bookkeeping\n",
+            "its depth and motion vectors, so no frame was interpolated; MACBOX_METALFX_FG_FLOW=1 estimates "
+            "motion from the presented frames instead, and MACBOX_METALFX_FG=0 (--no-fg) skips the idle FG "
+            "bookkeeping\n",
             idle_s);
 }
 
@@ -3464,6 +3465,269 @@ static id<MTLTexture> mfx_ensure_private_tex(
     return t;
 }
 
+// MACBOX_METALFX_FG_FLOW=1: a title that renders natively never runs the
+// FidelityFX temporal upscale, so frame interpolation gets no depth or motion
+// vectors from `K_TEMPORAL_UPSCALE`. Estimate motion from the previous and
+// current presented frames instead: block matching on luma over a grid at most
+// FG_FLOW_MAX_W columns wide, a bilinear expand to per-pixel vectors (current
+// to previous, in grid pixels) and a constant depth plane, written into the
+// same snapshot textures the upscale fills. Off by default, and never used once
+// a title has handed over vectors of its own.
+#define FG_FLOW_BLOCK 8u
+#define FG_FLOW_MAX_W 960u
+static id<MTLComputePipelineState> fg_flow_pso[2];
+static int fg_flow_pso_failed;
+static id<MTLTexture> fg_flow_blocks;
+static u64 fg_flow_bw, fg_flow_bh, fg_flow_bfmt, fg_flow_busage;
+static u64 fg_flow_frames;
+
+struct fg_flow_args {
+    uint32_t in_w, in_h, bw, bh;
+};
+
+static int fg_flow_enabled(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("MACBOX_METALFX_FG_FLOW");
+        mode = e && e[0] && strcmp(e, "0") != 0 && strcasecmp(e, "off") != 0 && strcasecmp(e, "false") != 0;
+    }
+    return mode;
+}
+
+static void fg_flow_dims(NSUInteger w, NSUInteger h, NSUInteger *in_w, NSUInteger *in_h)
+{
+    NSUInteger div = (w + FG_FLOW_MAX_W - 1) / FG_FLOW_MAX_W;
+    if (div == 0) div = 1;
+    *in_w = w / div ? w / div : 1;
+    *in_h = h / div ? h / div : 1;
+}
+
+static int fg_flow_pipelines(void)
+{
+    if (fg_flow_pso[0] && fg_flow_pso[1]) return 1;
+    if (fg_flow_pso_failed || !device) return 0;
+    static NSString *const src =
+        @"#include <metal_stdlib>\n"
+        @"using namespace metal;\n"
+        @"struct FgFlowArgs { uint in_w; uint in_h; uint bw; uint bh; };\n"
+        @"constexpr sampler ls(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+        @"static inline float luma(texture2d<float> t, float2 p, float2 inv) {\n"
+        @"    float3 c = max(t.sample(ls, p * inv, level(0.0f)).rgb, 0.0f);\n"
+        @"    c = c / (1.0f + c);\n"
+        @"    return dot(c, float3(0.299f, 0.587f, 0.114f));\n"
+        @"}\n"
+        @"// 4x4 box around a pixel centre: four bilinear taps on pixel corners,\n"
+        @"// each the mean of four pixels.\n"
+        @"static inline float luma_box(texture2d<float> t, float2 p, float2 inv) {\n"
+        @"    return 0.25f * (luma(t, p + float2(-0.5f, -0.5f), inv) + luma(t, p + float2(1.5f, -0.5f), inv)\n"
+        @"                  + luma(t, p + float2(-0.5f, 1.5f), inv) + luma(t, p + float2(1.5f, 1.5f), inv));\n"
+        @"}\n"
+        @"static inline float sad(texture2d<float> cur, texture2d<float> prev, float2 base, float2 d, float2 inv) {\n"
+        @"    float s = 0.0f;\n"
+        @"    for (int j = 0; j < 8; j++) {\n"
+        @"        for (int i = 0; i < 8; i++) {\n"
+        @"            float2 p = base + float2(float(i), float(j)) + 0.5f;\n"
+        @"            s += fabs(luma(cur, p, inv) - luma(prev, p + d, inv));\n"
+        @"        }\n"
+        @"    }\n"
+        @"    return s;\n"
+        @"}\n"
+        @"// Coarse cost: 4x4 box-filtered samples on a 4-pixel lattice over the\n"
+        @"// 16x16 window centred on the block, so the cost surface is smooth\n"
+        @"// enough for a 4-pixel search lattice and the window wide enough that\n"
+        @"// chance matches do not win.\n"
+        @"static inline float sad_coarse(texture2d<float> cur, texture2d<float> prev, float2 base, float2 d, float2 inv) {\n"
+        @"    float s = 0.0f;\n"
+        @"    for (int j = -4; j < 12; j += 4) {\n"
+        @"        for (int i = -4; i < 12; i += 4) {\n"
+        @"            float2 p = base + float2(float(i), float(j)) + 0.5f;\n"
+        @"            s += fabs(luma_box(cur, p, inv) - luma_box(prev, p + d, inv));\n"
+        @"        }\n"
+        @"    }\n"
+        @"    return s;\n"
+        @"}\n"
+        @"kernel void fg_flow_block(\n"
+        @"    texture2d<float> cur [[texture(0)]],\n"
+        @"    texture2d<float> prev [[texture(1)]],\n"
+        @"    texture2d<float, access::write> blocks [[texture(2)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.bw || gid.y >= a.bh) return;\n"
+        @"    float2 inv = 1.0f / float2(float(a.in_w), float(a.in_h));\n"
+        @"    float2 base = float2(gid) * 8.0f;\n"
+        @"    // Coarse search on a 4-pixel lattice, biased toward zero so flat or\n"
+        @"    // static regions stay still.\n"
+        @"    float best = sad_coarse(cur, prev, base, float2(0.0f), inv) * 0.95f;\n"
+        @"    float2 bd = float2(0.0f);\n"
+        @"    for (int y = -32; y <= 32; y += 4) {\n"
+        @"        for (int x = -32; x <= 32; x += 4) {\n"
+        @"            float s = sad_coarse(cur, prev, base, float2(float(x), float(y)), inv);\n"
+        @"            if (s < best) { best = s; bd = float2(float(x), float(y)); }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    // Refine to whole pixels around the coarse match with the full block.\n"
+        @"    float2 c = bd;\n"
+        @"    best = sad(cur, prev, base, c, inv) * (all(c == 0.0f) ? 0.95f : 1.0f);\n"
+        @"    for (int y = -3; y <= 3; y++) {\n"
+        @"        for (int x = -3; x <= 3; x++) {\n"
+        @"            float2 d = c + float2(float(x), float(y));\n"
+        @"            float s = sad(cur, prev, base, d, inv);\n"
+        @"            if (s < best) { best = s; bd = d; }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    blocks.write(float4(bd, 0.0f, 0.0f), gid);\n"
+        @"}\n"
+        @"kernel void fg_flow_expand(\n"
+        @"    texture2d<float> blocks [[texture(0)]],\n"
+        @"    texture2d<float, access::write> dst_d [[texture(1)]],\n"
+        @"    texture2d<float, access::write> dst_m [[texture(2)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.in_w || gid.y >= a.in_h) return;\n"
+        @"    float2 uv = (float2(gid) + 0.5f) / (float2(float(a.bw), float(a.bh)) * 8.0f);\n"
+        @"    float2 mv = blocks.sample(ls, uv, level(0.0f)).xy;\n"
+        @"    dst_d.write(float4(0.5f, 0.0f, 0.0f, 1.0f), gid);\n"
+        @"    dst_m.write(float4(mv, 0.0f, 0.0f), gid);\n"
+        @"}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+    NSString *names[2] = { @"fg_flow_block", @"fg_flow_expand" };
+    for (int i = 0; i < 2; i++) {
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
+        fg_flow_pso[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+    }
+    if (!fg_flow_pso[0] || !fg_flow_pso[1]) {
+        fg_flow_pso_failed = 1;
+        fprintf(stderr, "macbox_metal: fg_flow pipeline failed: %s\n",
+                err.localizedDescription.UTF8String ?: "?");
+        return 0;
+    }
+    return 1;
+}
+
+// Encodes the motion estimate of `cur` against `prev` into `dst_d` (R32Float)
+// and `dst_m` (RG16Float), both `in_w x in_h`. With `use_fence` the pass waits
+// on and updates the bridge fence like the other present-time passes.
+static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev,
+                          id<MTLTexture> dst_d, id<MTLTexture> dst_m,
+                          NSUInteger in_w, NSUInteger in_h, NSMutableArray *retain, int use_fence)
+{
+    if (!fg_flow_pipelines()) return 0;
+    NSUInteger bw = (in_w + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
+    NSUInteger bh = (in_h + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
+    id<MTLTexture> blocks = mfx_ensure_private_tex(
+        &fg_flow_blocks, &fg_flow_bw, &fg_flow_bh, &fg_flow_bfmt, &fg_flow_busage,
+        bw, bh, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, retain);
+    if (!blocks) return 0;
+    struct fg_flow_args fa = { (uint32_t)in_w, (uint32_t)in_h, (uint32_t)bw, (uint32_t)bh };
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (error_info_level() > 0) enc.label = @"fg-flow";
+    if (use_fence) [enc waitForFence:fence];
+    [enc setComputePipelineState:fg_flow_pso[0]];
+    [enc setTexture:cur atIndex:0];
+    [enc setTexture:prev atIndex:1];
+    [enc setTexture:blocks atIndex:2];
+    [enc setBytes:&fa length:sizeof(fa) atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [enc setComputePipelineState:fg_flow_pso[1]];
+    [enc setTexture:blocks atIndex:0];
+    [enc setTexture:dst_d atIndex:1];
+    [enc setTexture:dst_m atIndex:2];
+    [enc setBytes:&fa length:sizeof(fa) atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake((in_w + 15) / 16, (in_h + 15) / 16, 1)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    if (use_fence) [enc updateFence:fence];
+    [enc endEncoding];
+    if (retain) {
+        [retain addObject:cur];
+        [retain addObject:prev];
+        [retain addObject:blocks];
+    }
+    return 1;
+}
+
+// Called at the top of present(): when flow mode is on and the title gave no
+// snapshot, fills the snapshot from the presented frames so both FG paths
+// below run unchanged. The first frame (or one after a size change) has no
+// matching previous frame yet; its snapshot only lets the FG path seed one.
+static void fg_flow_prepare(id<MTLTexture> src)
+{
+    if (!mfx_fg_enabled || !mfx_fg_ok || !src || !fg_flow_enabled()) return;
+    if (atomic_load_explicit(&fg_snap_ever, memory_order_relaxed)
+        || atomic_load_explicit(&fg_snap_valid, memory_order_acquire)) return;
+    if ((src.usage & MTLTextureUsageShaderRead) == 0 || src.width < 64 || src.height < 64) return;
+    if (!fg_flow_pipelines()) return;
+    NSUInteger in_w, in_h;
+    fg_flow_dims(src.width, src.height, &in_w, &in_h);
+    pthread_mutex_lock(&submit_lock);
+    if (gpu_dead() || atomic_load_explicit(&fg_snap_ever, memory_order_relaxed)
+        || atomic_load_explicit(&fg_snap_valid, memory_order_acquire)) {
+        pthread_mutex_unlock(&submit_lock);
+        return;
+    }
+    NSMutableArray *retain = [NSMutableArray new];
+    id<MTLTexture> snap_d = mfx_ensure_private_tex(
+        &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
+        in_w, in_h, MTLPixelFormatR32Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, retain);
+    id<MTLTexture> snap_m = mfx_ensure_private_tex(
+        &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
+        in_w, in_h, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, retain);
+    if (!snap_d || !snap_m) {
+        pthread_mutex_unlock(&submit_lock);
+        return;
+    }
+    int prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+        && fg_prev_color != nil
+        && fg_prev_w == (u64)src.width && fg_prev_h == (u64)src.height
+        && fg_prev_fmt == (u64)src.pixelFormat
+        && (fg_prev_usage & (u64)MTLTextureUsageShaderRead) != 0;
+    if (prev_ok) {
+        id<MTLCommandBuffer> cb = new_command_buffer(queue, 1, @"fg-flow");
+        if (!cb) {
+            pthread_mutex_unlock(&submit_lock);
+            return;
+        }
+        if (queue_order_event && queue_order_seq > 0) {
+            [cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+        }
+        fg_flow_encode(cb, src, fg_prev_color, snap_d, snap_m, in_w, in_h, retain, 1);
+        u64 qseq = queue_order_event ? ++queue_order_seq : 0;
+        if (qseq > 0) [cb encodeSignalEvent:queue_order_event value:qseq];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)retain;
+            if (done.status == MTLCommandBufferStatusError) {
+                if (error_word) atomic_fetch_add(error_word, 1);
+                gpu_error(done.error);
+            }
+        }];
+        [cb commit];
+        if (++fg_flow_frames == 1) {
+            fprintf(stderr,
+                    "macbox_metal: frame interpolation is estimating motion from presented frames "
+                    "(MACBOX_METALFX_FG_FLOW=1, mv/depth=%lux%lu, world=%lux%lu)\n",
+                    (unsigned long)in_w, (unsigned long)in_h,
+                    (unsigned long)src.width, (unsigned long)src.height);
+        }
+    }
+    fg_snap_w = in_w;
+    fg_snap_h = in_h;
+    fg_snap_mv_sx = 1.0f;
+    fg_snap_mv_sy = 1.0f;
+    fg_snap_near = 0.1f;
+    fg_snap_far = 1000.0f;
+    fg_snap_fov = 60.0f;
+    fg_snap_dt = 0.0f;
+    fg_snap_depth_rev = 1;
+    fg_snap_reset = prev_ok ? 0 : 1;
+    atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
+    pthread_mutex_unlock(&submit_lock);
+}
+
 #if MACBOX_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))
 static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
@@ -3861,6 +4125,7 @@ static NTSTATUS present(void *p)
             ema_us = (ema_us == 0) ? dt_us : (ema_us * 3 + dt_us) / 4;
             atomic_store_explicit(&fg_present_ema_us, ema_us, memory_order_relaxed);
         }
+        if (__builtin_expect(mfx_fg_enabled, 0) && a->texture && !(a->refit & 1ull)) fg_flow_prepare(OBJ(a->texture));
 #if MACBOX_HAVE_MFX_FG
         if (@available(macOS 26.0, *)) {
             if (async_present_enabled() && mfx_fg_enabled && mfx_fg_ok && a->texture

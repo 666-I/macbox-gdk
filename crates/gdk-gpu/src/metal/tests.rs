@@ -5605,3 +5605,13 @@ fn bridge_host_memory_returns_macos_counts() {
     assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
     assert!(swap.is_some(), "expected vm.swapusage");
 }
+
+#[test]
+fn fg_flow_recovers_a_known_shift() {
+    let Some(m) = bridge("fg_flow_recovers_a_known_shift") else { return };
+    for (dx, dy) in [(0i64, 0i64), (7, -5), (-18, 11)] {
+        let (mx, my, good) = m.fg_flow_probe(dx, dy).expect("bridge fg_flow_probe");
+        assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of interior vectors match, mean ({mx}, {my})");
+        assert!((mx + dx as f32).abs() < 0.5 && (my + dy as f32).abs() < 0.5, "shift ({dx}, {dy}): mean vector ({mx}, {my})");
+    }
+}

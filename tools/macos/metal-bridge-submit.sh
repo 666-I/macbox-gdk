@@ -5564,6 +5564,103 @@ static NTSTATUS host_memory(void *p)
     return 0;
 }
 
+// Test entry: runs the MACBOX_METALFX_FG_FLOW motion estimate on a synthetic
+// pattern moved by (`shift_x`, `shift_y`) and reports the mean vector over the
+// interior and the share of interior pixels within one pixel of the expected
+// current-to-previous vector (-shift).
+struct fg_flow_probe_args {
+    int64_t shift_x, shift_y;
+    u64 ok;
+    float mv_x, mv_y, good, _pad;
+};
+
+static float half_to_float(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu, f;
+    if (exp == 0) {
+        float v = ldexpf((float)man, -24);
+        return sign ? -v : v;
+    }
+    if (exp == 31) f = sign | 0x7f800000u | (man << 13);
+    else f = sign | ((exp + 112u) << 23) | (man << 13);
+    float out;
+    memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+static NTSTATUS fg_flow_probe(void *p)
+{
+    struct fg_flow_probe_args *a = p;
+    a->ok = 0;
+    @autoreleasepool {
+        if (!device || !queue || !fg_flow_pipelines()) return 0;
+        const NSUInteger w = 512, h = 256;
+        NSUInteger in_w, in_h;
+        fg_flow_dims(w, h, &in_w, &in_h);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> prev = [device newTextureWithDescriptor:td];
+        id<MTLTexture> cur = [device newTextureWithDescriptor:td];
+        td.pixelFormat = MTLPixelFormatR32Float;
+        td.width = in_w;
+        td.height = in_h;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> dst_d = [device newTextureWithDescriptor:td];
+        td.pixelFormat = MTLPixelFormatRG16Float;
+        id<MTLTexture> dst_m = [device newTextureWithDescriptor:td];
+        if (!prev || !cur || !dst_d || !dst_m) return 0;
+        uint32_t *px = malloc(w * h * 4);
+        if (!px) return 0;
+        for (int pass = 0; pass < 2; pass++) {
+            int64_t sx = pass ? a->shift_x : 0, sy = pass ? a->shift_y : 0;
+            for (NSUInteger y = 0; y < h; y++) {
+                for (NSUInteger x = 0; x < w; x++) {
+                    int64_t ox = (int64_t)x - sx, oy = (int64_t)y - sy;
+                    uint32_t k = (uint32_t)((ox >> 2) * 73856093) ^ (uint32_t)((oy >> 2) * 19349663);
+                    k ^= k >> 13;
+                    k *= 0x5bd1e995u;
+                    k ^= k >> 15;
+                    uint32_t v = k & 0xffu;
+                    px[y * w + x] = v | (v << 8) | (v << 16) | 0xff000000u;
+                }
+            }
+            [(pass ? cur : prev) replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * 4];
+        }
+        free(px);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb || !fg_flow_encode(cb, cur, prev, dst_d, dst_m, in_w, in_h, nil, 0)) return 0;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+        uint16_t *mv = malloc(in_w * in_h * 4);
+        if (!mv) return 0;
+        [dst_m getBytes:mv bytesPerRow:in_w * 4 fromRegion:MTLRegionMake2D(0, 0, in_w, in_h) mipmapLevel:0];
+        double sum_x = 0.0, sum_y = 0.0;
+        u64 n = 0, good = 0;
+        for (NSUInteger y = 48; y + 48 < in_h; y++) {
+            for (NSUInteger x = 48; x + 48 < in_w; x++) {
+                float vx = half_to_float(mv[(y * in_w + x) * 2]);
+                float vy = half_to_float(mv[(y * in_w + x) * 2 + 1]);
+                sum_x += vx;
+                sum_y += vy;
+                n++;
+                if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+            }
+        }
+        free(mv);
+        if (!n) return 0;
+        a->mv_x = (float)(sum_x / (double)n);
+        a->mv_y = (float)(sum_y / (double)n);
+        a->good = (float)good / (float)n;
+        a->ok = 1;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -5595,5 +5692,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bridge_vm_remap,
     vm_detach,
     host_memory,
+    fg_flow_probe,
 };
 OBJC

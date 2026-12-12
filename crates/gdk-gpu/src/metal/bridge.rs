@@ -59,6 +59,8 @@ pub(crate) enum Call {
     VmRemap = 27,
     VmDetach = 28,
     HostMemory = 29,
+    #[cfg(test)]
+    FgFlowProbe = 30,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -105,6 +107,21 @@ pub(crate) struct HostMemoryArgs {
     pub(crate) compressor: u64,
     pub(crate) has_swap: u64,
     pub(crate) swap: u64,
+}
+
+/// Runs the frame-interpolation motion estimate on a synthetic pattern moved
+/// by (`shift_x`, `shift_y`) (`fg_flow_probe`).
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct FgFlowProbeArgs {
+    pub(crate) shift_x: i64,
+    pub(crate) shift_y: i64,
+    pub(crate) ok: u64,
+    pub(crate) mv_x: f32,
+    pub(crate) mv_y: f32,
+    pub(crate) good: f32,
+    pub(crate) pad: f32,
 }
 
 /// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of
