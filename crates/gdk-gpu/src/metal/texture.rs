@@ -4658,32 +4658,39 @@ impl MetalTexture {
         // Coalesce needed tiled spans; when inside a direct Metal physical
         // reservation with no unmapped pages in those spans, read/detile
         // directly from title memory with zero `TILED` scratch copy.
-        let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
-        for &(sub, ref band) in &plan {
-            let (a, b) = match band {
-                Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
-                None => span(sub),
-            };
-            if a < b {
-                raw_spans.push((a, b));
+        let direct_without_holes = in_direct_res && st.unmapped.is_empty();
+        let merged_spans = if direct_without_holes {
+            // The whole reservation can be read directly, so no tiled-span
+            // list is used on this path.
+            Vec::new()
+        } else {
+            let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
+            for &(sub, ref band) in &plan {
+                let (a, b) = match band {
+                    Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
+                    None => span(sub),
+                };
+                if a < b {
+                    raw_spans.push((a, b));
+                }
             }
-        }
-        raw_spans.sort_unstable();
-        let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
-        for (a, b) in raw_spans {
-            match merged_spans.last_mut() {
-                Some((_, end)) if a <= *end => *end = (*end).max(b),
-                _ => merged_spans.push((a, b)),
+            raw_spans.sort_unstable();
+            let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+            for (a, b) in raw_spans {
+                match merged_spans.last_mut() {
+                    Some((_, end)) if a <= *end => *end = (*end).max(b),
+                    _ => merged_spans.push((a, b)),
+                }
             }
-        }
-        let use_direct = in_direct_res
-            && (st.unmapped.is_empty()
-                || merged_spans.iter().all(|&(a, b)| {
-                    st.unmapped
-                        .range((memory + a) / page..(memory + b).div_ceil(page))
-                        .next()
-                        .is_none()
-                }));
+            merged_spans
+        };
+        let use_direct = direct_without_holes
+            || (in_direct_res && merged_spans.iter().all(|&(a, b)| {
+                st.unmapped
+                    .range((memory + a) / page..(memory + b).div_ceil(page))
+                    .next()
+                    .is_none()
+            }));
         let tiled: &[u8] = if use_direct {
             // SAFETY: `with_metal_physical_read` holds a shared lock over a live
             // committed direct-mapped Metal physical reservation covering `[memory, memory + len)`.
