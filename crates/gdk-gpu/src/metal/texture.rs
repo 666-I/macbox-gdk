@@ -99,6 +99,9 @@ pub(crate) struct MetalTexture {
     pub(crate) target: bool,
     /// Set if an aliased resource later uses this texture as a GPU target/UAV.
     gpu_written: AtomicBool,
+    /// When the GPU last wrote it, or could have (made as a target, a view
+    /// that writes it), in [`write_order`]; 0: not known to.
+    gpu_order: AtomicU64,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
@@ -2769,6 +2772,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         samples,
         target,
         gpu_written: AtomicBool::new(target),
+        gpu_order: AtomicU64::new(if target { write_order() } else { 0 }),
         usage,
         memory,
         layout,
@@ -2827,13 +2831,36 @@ impl MetalTexture {
     fn pinned(&self) -> bool {
         self.target || self.gpu_written.load(Ordering::Relaxed)
     }
+
+    /// Whether the GPU wrote it (a target, or written through a view or a
+    /// copy): its Metal copy, not title memory, holds its contents.
+    pub(crate) fn gpu_written(&self) -> bool {
+        self.pinned()
+    }
+
+    /// When the GPU last wrote it, in [`write_order`] (0: not known to).
+    pub(crate) fn gpu_order(&self) -> u64 {
+        self.gpu_order.load(Ordering::Acquire)
+    }
+
+    fn gpu_writes(&self) {
+        self.gpu_written.store(true, Ordering::Relaxed);
+        self.gpu_order.store(write_order(), Ordering::Release);
+    }
+}
+
+/// The next step in the order of GPU writes to textures and CPU writes to
+/// their memory, which tells which of the two holds the newer contents.
+pub(crate) fn write_order() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::AcqRel)
 }
 
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &Arc<MetalTexture>) {
     found_skipped(t, crate::follow_mip::Found::Uav);
     follow_gpu_written(t);
-    t.gpu_written.store(true, Ordering::Relaxed);
+    t.gpu_writes();
     t.touch(crate::frame::current());
 }
 
@@ -2841,7 +2868,7 @@ pub(crate) fn note_unordered(t: &Arc<MetalTexture>) {
 pub(crate) fn note_target(t: &Arc<MetalTexture>) {
     found_skipped(t, crate::follow_mip::Found::Target);
     follow_gpu_written(t);
-    t.gpu_written.store(true, Ordering::Relaxed);
+    t.gpu_writes();
     t.touch(crate::frame::current());
 }
 
@@ -3647,6 +3674,7 @@ impl MetalTexture {
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
+                        gpu_order: AtomicU64::new(write_order()),
                         usage: 1 | 2 | 0x10,
                         memory: 0,
                         layout: None,
@@ -4126,7 +4154,7 @@ impl MetalTexture {
         found_skipped(self, crate::follow_mip::Found::Copy);
         follow_gpu_written(self);
         self.written.store(crate::frame::current(), Ordering::Relaxed);
-        self.gpu_written.store(true, Ordering::Relaxed);
+        self.gpu_writes();
         self.tried.store(true, Ordering::Relaxed);
     }
 
