@@ -957,6 +957,191 @@ fn indirect_rectangle_lists_expand_every_record() {
 }
 
 #[cfg(macbox_dxc_metal)]
+const DRAW_COLOUR_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-vs.dxil"));
+#[cfg(macbox_dxc_metal)]
+const DRAW_COLOUR_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-colour-ps.dxil"));
+
+/// The GPU's indirect rectangle expansion against the CPU's
+/// (`primitive::expand_rects`, the reference for direct draws): 16
+/// rectangles in two records, the right angle at each corner in turn and
+/// both windings, with a float2 position, a colour in each element kind
+/// the kernel converts (f16, unorm and snorm of 16 and 8 bits, the most
+/// negative snorms, colours that leave the normalized range at the fourth
+/// corner) and an integer it does not (the fourth corner keeps `va`'s). Each is drawn once
+/// expanded on the GPU, plain and through reversed 16-bit indices, and once
+/// as the triangles the CPU expands from the same corners; the colour is
+/// interpolated into a 32-bit float target, which must match bit for bit
+/// (an f16 fourth corner exactly between two halves rounds to the even one
+/// on both).
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn indirect_rectangle_expansion_matches_the_cpu_reference() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "indirect_rectangle_expansion_matches_the_cpu_reference";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let vertex = with_root_signature(DRAW_COLOUR_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_COLOUR_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA32_FLOAT: u64 = 125;
+    const R32G32_FLOAT: u32 = 16;
+    const TRIANGLE: u64 = 3;
+    const STRIDE: usize = 20;
+    const R32_UINT: u32 = 42;
+    const RECTS: usize = 16;
+    const SIZE: usize = 64;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let mut seed = 0x2545_f491_u32;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    // Rectangle r fills the 12x12 pixels at the centre of cell (r % 4, r / 4).
+    let mut corners = vec![[0.0f32; 2]; RECTS * 3];
+    for r in 0..RECTS {
+        let at = |dx: usize, dy: usize| {
+            let px = [(r % 4 * 16 + 2 + dx) as f32, (r / 4 * 16 + 2 + dy) as f32];
+            px.map(|p| p / 32.0 - 1.0)
+        };
+        let (along_x, along_y) = (at(12, 0), at(0, 12));
+        let mut three = if r % 2 == 0 { [at(0, 0), along_x, along_y] } else { [at(0, 0), along_y, along_x] };
+        three.rotate_right(r % 3);
+        corners[r * 3..r * 3 + 3].copy_from_slice(&three);
+    }
+    // DXGI format, bytes per colour.
+    let kinds: [(u32, usize); 5] = [(10, 8), (11, 8), (13, 8), (28, 4), (31, 4)];
+    let mut wrong = Vec::new();
+    for (format, bytes) in kinds {
+        let mut position = VertexInput { format: 29, ..Default::default() };
+        position.name[..9].copy_from_slice(b"position0");
+        let mut colour = VertexInput { format: format::vertex(format).expect("a vertex format"), offset: 8, ..Default::default() };
+        colour.name[..7].copy_from_slice(b"colour0");
+        let mut id = VertexInput { format: format::vertex(R32_UINT).expect("a vertex format"), offset: 16, ..Default::default() };
+        id.name[..3].copy_from_slice(b"id0");
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position, colour, id]) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let mut corner_bytes = vec![0u8; RECTS * 3 * STRIDE];
+        for (v, xy) in corner_bytes.chunks_mut(STRIDE).zip(&corners) {
+            v[..4].copy_from_slice(&xy[0].to_le_bytes());
+            v[4..8].copy_from_slice(&xy[1].to_le_bytes());
+            for c in v[8..8 + bytes].chunks_mut(if format == 10 { 2 } else { 1 }) {
+                if format == 10 {
+                    // Halves from 1/8 to 4, either sign: no infinities or NaNs.
+                    let r = random();
+                    let half = (r & 0x8000) as u16 | ((12 + (r >> 16) % 5) as u16) << 10 | (r & 0x3ff) as u16;
+                    c.copy_from_slice(&half.to_le_bytes());
+                } else {
+                    c[0] = random() as u8;
+                }
+            }
+            v[16..20].copy_from_slice(&(random() % 256).to_le_bytes());
+        }
+        // The most negative snorm, which reads as -1 like the one above it.
+        for v in corner_bytes.chunks_mut(STRIDE * 4) {
+            v[8..10].copy_from_slice(if bytes == 8 { &[0x00, 0x80] } else { &[0x80, 0x80] });
+        }
+        let (n, code) = crate::primitive::rect_element_spec(format).expect("a rectangle element");
+        let (pn, pcode) = crate::primitive::rect_element_spec(R32G32_FLOAT).expect("a rectangle element");
+        let elements = [u64::from(pcode) << 32 | u64::from(pn) << 40, 8 | u64::from(code) << 32 | u64::from(n) << 40];
+        let memory = Memory::new(1 << 16);
+        let bytes_at = memory.bytes();
+        bytes_at[..corner_bytes.len()].copy_from_slice(&corner_bytes);
+        // Indices 0x2000: the corners backwards, rectangle by rectangle and within each.
+        let count = RECTS * 3;
+        for i in 0..count {
+            bytes_at[0x2000 + i * 2..0x2002 + i * 2].copy_from_slice(&((count - 1 - i) as u16).to_le_bytes());
+        }
+        let mut put = |at: usize, words: &[u32]| {
+            for (i, v) in words.iter().enumerate() {
+                bytes_at[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let half = (count / 2) as u32;
+        put(0x3000, &[half, 1, 0, 0, half, 1, half, 0]);
+        put(0x3100, &[half, 1, 0, 0, 0, half, 1, half, 0, 0]);
+        let w = m.wrap(memory.at, memory.len).expect("wrap");
+        let draw = |s: &mut Stream| {
+            let target = m
+                .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: SIZE as u64, height: SIZE as u64, usage: 1 | 4, storage: 0, ..Default::default() })
+                .expect("target");
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (SIZE as u32, SIZE as u32), 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE as u32, SIZE as u32]]);
+            target
+        };
+        let finish = |mut s: Stream, target: Object| {
+            s.end_pass();
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            let mut pixels = vec![0u8; SIZE * SIZE * 16];
+            m.texture_region(target.handle, false, (SIZE as u32, SIZE as u32), pixels.as_mut_ptr(), SIZE * 16);
+            m.release(target.handle);
+            pixels
+        };
+        for indexed in [false, true] {
+            // The CPU's: the corners as the draw fetches them, expanded at 0x4000.
+            let mut gathered = corner_bytes.clone();
+            if indexed {
+                for (i, v) in gathered.chunks_mut(STRIDE).enumerate() {
+                    let from = (count - 1 - i) * STRIDE;
+                    v.copy_from_slice(&corner_bytes[from..from + STRIDE]);
+                }
+            }
+            let expanded = &mut memory.bytes()[0x4000..0x4000 + RECTS * 6 * STRIDE];
+            let elements_cpu = [(0, R32G32_FLOAT), (8, format), (16, R32_UINT)];
+            crate::primitive::expand_rects(&gathered, expanded, STRIDE, &elements_cpu);
+            let mut s = Stream::default();
+            let target = draw(&mut s);
+            s.vertex_buffers(&[(0, w.handle, 0x4000, STRIDE as u32)]);
+            s.draw(TRIANGLE, 0, (RECTS * 6) as u32, 1, 0);
+            let want = finish(s, target);
+            let mut s = Stream::default();
+            let target = draw(&mut s);
+            s.vertex_buffers(&[(0, w.handle, 0, STRIDE as u32)]);
+            let index = indexed.then_some((w.handle, 0x2000, false));
+            s.expand_rects_indirect(0, w.handle, 0, STRIDE as u32, count as u32, (RECTS / 2) as u32, 2, index, &elements);
+            if indexed {
+                let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x2000) };
+                s.indirect(what, (w.handle, 0x3100), 20, 2, None, 1 << 20);
+            } else {
+                s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0x3000), 16, 2, None, 1 << 20);
+            }
+            let got = finish(s, target);
+            let covered = want.chunks(16).filter(|p| p.iter().any(|&b| b != 0)).count();
+            assert!(covered >= RECTS * 12 * 12, "format {format}: the CPU's rectangles cover only {covered} pixels");
+            let differ: Vec<usize> = (0..SIZE * SIZE).filter(|&i| want[i * 16..i * 16 + 16] != got[i * 16..i * 16 + 16]).collect();
+            if let Some(&first) = differ.first() {
+                let texel = |p: &[u8]| -> Vec<f32> { p[first * 16..first * 16 + 16].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+                wrong.push(format!(
+                    "format {format}, indexed {indexed}: {} pixels differ, the first ({}, {}) {:?} instead of {:?}",
+                    differ.len(),
+                    first % SIZE,
+                    first / SIZE,
+                    texel(&got),
+                    texel(&want)
+                ));
+            }
+        }
+        m.release(w.handle);
+        m.release(pipeline.handle);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(macbox_dxc_metal)]
 const DRAW_RECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-rect.dxil"));
 
 /// Rectangle lists as the backend draws them: draw-test.hlsl's vs_rect with
