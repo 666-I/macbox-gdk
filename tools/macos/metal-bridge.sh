@@ -3479,12 +3479,17 @@ static id<MTLTexture> mfx_ensure_private_tex(
 static id<MTLComputePipelineState> fg_flow_pso[FG_FLOW_NPSO];
 static int fg_flow_pso_failed;
 #define FG_FLOW_NBLK 3
-static id<MTLTexture> fg_flow_blocks[FG_FLOW_NBLK]; // block vectors, see fg_flow_encode
-static u64 fg_flow_bw[FG_FLOW_NBLK], fg_flow_bh[FG_FLOW_NBLK], fg_flow_bfmt[FG_FLOW_NBLK], fg_flow_busage[FG_FLOW_NBLK];
-static id<MTLTexture> fg_flow_coarse;
-static u64 fg_flow_cw, fg_flow_ch, fg_flow_cfmt, fg_flow_cusage;
-static id<MTLTexture> fg_flow_lum[4]; // grid-size cur, prev; half-size cur, prev
-static u64 fg_flow_lw[4], fg_flow_lh[4], fg_flow_lfmt[4], fg_flow_lusage[4];
+// Working textures of one motion estimate. The live pass uses `fg_flow_live`;
+// the test entry brings its own so it can never disturb an in-flight frame.
+struct fg_flow_scratch {
+    id<MTLTexture> blocks[FG_FLOW_NBLK]; // block vectors, see fg_flow_encode
+    u64 bw[FG_FLOW_NBLK], bh[FG_FLOW_NBLK], bfmt[FG_FLOW_NBLK], busage[FG_FLOW_NBLK];
+    id<MTLTexture> coarse;
+    u64 cw, ch, cfmt, cusage;
+    id<MTLTexture> lum[4]; // grid-size cur, prev; half-size cur, prev
+    u64 lw[4], lh[4], lfmt[4], lusage[4];
+};
+static struct fg_flow_scratch fg_flow_live;
 static u64 fg_flow_frames;
 
 struct fg_flow_args {
@@ -3882,10 +3887,13 @@ static void fg_flow_dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipe
 // Encodes the motion estimate of `cur` against `prev` into `dst_d` (R32Float)
 // and `dst_m` (RG16Float), both `in_w x in_h`. With `use_fence` the pass waits
 // on and updates the bridge fence like the other present-time passes.
-static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev,
-                          id<MTLTexture> dst_d, id<MTLTexture> dst_m,
-                          NSUInteger in_w, NSUInteger in_h, NSMutableArray *retain, int use_fence)
+// Returns 0, with nothing encoded, when the pass cannot be built.
+static int fg_flow_encode_with(struct fg_flow_scratch *sc, id<MTLCommandBuffer> cb,
+                               id<MTLTexture> cur, id<MTLTexture> prev,
+                               id<MTLTexture> dst_d, id<MTLTexture> dst_m,
+                               NSUInteger in_w, NSUInteger in_h, NSMutableArray *retain, int use_fence)
 {
+    if (!cb || !cur || !prev || !dst_d || !dst_m) return 0;
     if (!fg_flow_pipelines() || in_w < 16 || in_h < 16) return 0;
     NSUInteger w2 = in_w / 2, h2 = in_h / 2;
     NSUInteger bw = (in_w + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK, bh = (in_h + FG_FLOW_BLOCK - 1) / FG_FLOW_BLOCK;
@@ -3893,17 +3901,17 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> lum[4];
     for (int i = 0; i < 4; i++) {
-        lum[i] = mfx_ensure_private_tex(&fg_flow_lum[i], &fg_flow_lw[i], &fg_flow_lh[i], &fg_flow_lfmt[i],
-                                        &fg_flow_lusage[i], i < 2 ? in_w : w2, i < 2 ? in_h : h2,
+        lum[i] = mfx_ensure_private_tex(&sc->lum[i], &sc->lw[i], &sc->lh[i], &sc->lfmt[i],
+                                        &sc->lusage[i], i < 2 ? in_w : w2, i < 2 ? in_h : h2,
                                         MTLPixelFormatR16Float, rw, retain);
         if (!lum[i]) return 0;
     }
-    id<MTLTexture> coarse = mfx_ensure_private_tex(&fg_flow_coarse, &fg_flow_cw, &fg_flow_ch, &fg_flow_cfmt,
-                                                   &fg_flow_cusage, cbw, cbh, MTLPixelFormatRG16Float, rw, retain);
+    id<MTLTexture> coarse = mfx_ensure_private_tex(&sc->coarse, &sc->cw, &sc->ch, &sc->cfmt,
+                                                   &sc->cusage, cbw, cbh, MTLPixelFormatRG16Float, rw, retain);
     id<MTLTexture> blocks[FG_FLOW_NBLK];
     for (int i = 0; i < FG_FLOW_NBLK; i++) {
-        blocks[i] = mfx_ensure_private_tex(&fg_flow_blocks[i], &fg_flow_bw[i], &fg_flow_bh[i], &fg_flow_bfmt[i],
-                                           &fg_flow_busage[i], bw, bh, MTLPixelFormatRGBA16Float, rw, retain);
+        blocks[i] = mfx_ensure_private_tex(&sc->blocks[i], &sc->bw[i], &sc->bh[i], &sc->bfmt[i],
+                                           &sc->busage[i], bw, bh, MTLPixelFormatRGBA16Float, rw, retain);
         if (!blocks[i]) return 0;
     }
     if (!coarse) return 0;
@@ -3919,6 +3927,7 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     fa.cbh = (uint32_t)cbh;
     fa.div = (float)cur.width / (float)in_w;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) return 0;
     if (error_info_level() > 0) enc.label = @"fg-flow";
     if (use_fence) [enc waitForFence:fence];
     [enc setBytes:&fa length:sizeof(fa) atIndex:0];
@@ -3992,6 +4001,29 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
         for (int i = 0; i < FG_FLOW_NBLK; i++) [retain addObject:blocks[i]];
     }
     return 1;
+}
+
+static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev,
+                          id<MTLTexture> dst_d, id<MTLTexture> dst_m,
+                          NSUInteger in_w, NSUInteger in_h, NSMutableArray *retain, int use_fence)
+{
+    return fg_flow_encode_with(&fg_flow_live, cb, cur, prev, dst_d, dst_m, in_w, in_h, retain, use_fence);
+}
+
+// Drops the working textures of a scratch set that is not the live one, once
+// the command buffer that used them has completed.
+static void fg_flow_scratch_free(struct fg_flow_scratch *sc)
+{
+    for (int i = 0; i < FG_FLOW_NBLK; i++) {
+        if (sc->blocks[i]) unmake_resident(sc->blocks[i]);
+        sc->blocks[i] = nil;
+    }
+    if (sc->coarse) unmake_resident(sc->coarse);
+    sc->coarse = nil;
+    for (int i = 0; i < 4; i++) {
+        if (sc->lum[i]) unmake_resident(sc->lum[i]);
+        sc->lum[i] = nil;
+    }
 }
 
 // GPU time of the motion pass, reported every 120 passes.

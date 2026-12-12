@@ -5598,12 +5598,11 @@ static float half_to_float(uint16_t h)
     return out;
 }
 
-static NTSTATUS fg_flow_probe(void *p)
+static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scratch *sc)
 {
-    struct fg_flow_probe_args *a = p;
     a->ok = 0;
     @autoreleasepool {
-        if (!device || !queue || !fg_flow_pipelines()) return 0;
+        if (!device || !queue || !fg_flow_pipelines()) return;
         const NSUInteger w = 512, h = 256;
         NSUInteger in_w, in_h;
         fg_flow_dims(w, h, &in_w, &in_h);
@@ -5622,9 +5621,9 @@ static NTSTATUS fg_flow_probe(void *p)
         id<MTLTexture> dst_d = [device newTextureWithDescriptor:td];
         td.pixelFormat = MTLPixelFormatRG16Float;
         id<MTLTexture> dst_m = [device newTextureWithDescriptor:td];
-        if (!prev || !cur || !dst_d || !dst_m) return 0;
+        if (!prev || !cur || !dst_d || !dst_m) return;
         uint32_t *px = malloc(w * h * 4);
-        if (!px) return 0;
+        if (!px) return;
         const int64_t sq_x = 160, sq_y = 70, sq_w = 128, sq_h = 112;
         const NSUInteger patch_x = 256, patch_y = 112;
         for (int pass = 0; pass < 2; pass++) {
@@ -5654,12 +5653,12 @@ static NTSTATUS fg_flow_probe(void *p)
         }
         free(px);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        if (!cb || !fg_flow_encode(cb, cur, prev, dst_d, dst_m, in_w, in_h, nil, 0)) return 0;
+        if (!cb || !fg_flow_encode_with(sc, cb, cur, prev, dst_d, dst_m, in_w, in_h, nil, 0)) return;
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+        if (cb.status != MTLCommandBufferStatusCompleted) return;
         uint16_t *mv = malloc(in_w * in_h * 4);
-        if (!mv) return 0;
+        if (!mv) return;
         [dst_m getBytes:mv bytesPerRow:in_w * 4 fromRegion:MTLRegionMake2D(0, 0, in_w, in_h) mipmapLevel:0];
         double sum_x = 0.0, sum_y = 0.0;
         u64 n = 0, good = 0, bg_n = 0, bg_good = 0, wake_n = 0, wake_good = 0;
@@ -5713,7 +5712,7 @@ static NTSTATUS fg_flow_probe(void *p)
             }
         }
         free(mv);
-        if (!n || (a->mode == 1 && (!bg_n || !wake_n))) return 0;
+        if (!n || (a->mode == 1 && (!bg_n || !wake_n))) return;
         a->mv_x = (float)(sum_x / (double)n);
         a->mv_y = (float)(sum_y / (double)n);
         a->good = (float)good / (float)n;
@@ -5721,6 +5720,15 @@ static NTSTATUS fg_flow_probe(void *p)
         a->wake_good = wake_n ? (float)wake_good / (float)wake_n : 0.0f;
         a->ok = 1;
     }
+}
+
+// The probe renders with working textures of its own, so it never touches the
+// live pass's.
+static NTSTATUS fg_flow_probe(void *p)
+{
+    struct fg_flow_scratch sc = {0};
+    fg_flow_probe_run(p, &sc);
+    fg_flow_scratch_free(&sc);
     return 0;
 }
 
