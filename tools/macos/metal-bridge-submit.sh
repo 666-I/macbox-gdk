@@ -5565,13 +5565,23 @@ static NTSTATUS host_memory(void *p)
 }
 
 // Test entry: runs the MACBOX_METALFX_FG_FLOW motion estimate on a synthetic
-// pattern moved by (`shift_x`, `shift_y`) and reports the mean vector over the
-// interior and the share of interior pixels within one pixel of the expected
-// current-to-previous vector (-shift).
+// scene and reports how well the expected current-to-previous vectors are
+// recovered. `mode` 0 moves a whole pattern by (`shift_x`, `shift_y`): `mv_*`
+// is the mean vector over the interior and `good` the share of interior pixels
+// within one pixel of -shift. `mode` 1 moves a textured square over a still
+// textured background: `mv_*` and `good` describe the square interior (should
+// be -shift), `bg_good` the share of background pixels clear of the square that
+// stay within half a pixel of zero, and `wake_good` the share of the pixels the
+// square uncovered (background, no match in the previous frame) within one
+// pixel of zero. `mode` 2 moves the whole pattern like mode 0 but fills a 16x16
+// patch (two by two blocks) with fresh noise in each frame, so the patch has no
+// true match: `mv_*` and `good` describe the patch, whose vectors should follow
+// the surrounding motion (-shift) rather than the random best match.
 struct fg_flow_probe_args {
     int64_t shift_x, shift_y;
-    u64 ok;
-    float mv_x, mv_y, good, _pad;
+    u64 mode, ok;
+    float mv_x, mv_y, good, bg_good, wake_good;
+    float _pad[3];
 };
 
 static float half_to_float(uint16_t h)
@@ -5588,12 +5598,11 @@ static float half_to_float(uint16_t h)
     return out;
 }
 
-static NTSTATUS fg_flow_probe(void *p)
+static void fg_flow_probe_run(struct fg_flow_probe_args *a, struct fg_flow_scratch *sc)
 {
-    struct fg_flow_probe_args *a = p;
     a->ok = 0;
     @autoreleasepool {
-        if (!device || !queue || !fg_flow_pipelines()) return 0;
+        if (!device || !queue || !fg_flow_pipelines()) return;
         const NSUInteger w = 512, h = 256;
         NSUInteger in_w, in_h;
         fg_flow_dims(w, h, &in_w, &in_h);
@@ -5612,15 +5621,27 @@ static NTSTATUS fg_flow_probe(void *p)
         id<MTLTexture> dst_d = [device newTextureWithDescriptor:td];
         td.pixelFormat = MTLPixelFormatRG16Float;
         id<MTLTexture> dst_m = [device newTextureWithDescriptor:td];
-        if (!prev || !cur || !dst_d || !dst_m) return 0;
+        if (!prev || !cur || !dst_d || !dst_m) return;
         uint32_t *px = malloc(w * h * 4);
-        if (!px) return 0;
+        if (!px) return;
+        const int64_t sq_x = 160, sq_y = 70, sq_w = 128, sq_h = 112;
+        const NSUInteger patch_x = 256, patch_y = 112;
         for (int pass = 0; pass < 2; pass++) {
             int64_t sx = pass ? a->shift_x : 0, sy = pass ? a->shift_y : 0;
             for (NSUInteger y = 0; y < h; y++) {
                 for (NSUInteger x = 0; x < w; x++) {
                     int64_t ox = (int64_t)x - sx, oy = (int64_t)y - sy;
-                    uint32_t k = (uint32_t)((ox >> 2) * 73856093) ^ (uint32_t)((oy >> 2) * 19349663);
+                    uint32_t seed = 0u;
+                    if (a->mode == 2 && x >= patch_x && x < patch_x + 16 && y >= patch_y && y < patch_y + 16) {
+                        // Fresh per-pixel noise at the same place in both frames.
+                        ox = (int64_t)(x * 4u), oy = (int64_t)(y * 4u);
+                        seed = 1u + (uint32_t)pass;
+                    } else if (a->mode == 1) {
+                        // Only the square moves; the background stays put.
+                        seed = ox >= sq_x && ox < sq_x + sq_w && oy >= sq_y && oy < sq_y + sq_h;
+                        if (!seed) ox = (int64_t)x, oy = (int64_t)y;
+                    }
+                    uint32_t k = ((uint32_t)(ox >> 2) * 73856093u) ^ ((uint32_t)(oy >> 2) * 19349663u) ^ (seed * 0x9e3779b9u);
                     k ^= k >> 13;
                     k *= 0x5bd1e995u;
                     k ^= k >> 15;
@@ -5632,32 +5653,82 @@ static NTSTATUS fg_flow_probe(void *p)
         }
         free(px);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        if (!cb || !fg_flow_encode(cb, cur, prev, dst_d, dst_m, in_w, in_h, nil, 0)) return 0;
+        if (!cb || !fg_flow_encode_with(sc, cb, cur, prev, dst_d, dst_m, in_w, in_h, nil, 0)) return;
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+        if (cb.status != MTLCommandBufferStatusCompleted) return;
         uint16_t *mv = malloc(in_w * in_h * 4);
-        if (!mv) return 0;
+        if (!mv) return;
         [dst_m getBytes:mv bytesPerRow:in_w * 4 fromRegion:MTLRegionMake2D(0, 0, in_w, in_h) mipmapLevel:0];
         double sum_x = 0.0, sum_y = 0.0;
-        u64 n = 0, good = 0;
+        u64 n = 0, good = 0, bg_n = 0, bg_good = 0, wake_n = 0, wake_good = 0;
+        // Rectangles of the square in the previous and current frame.
+        int64_t px0 = sq_x, py0 = sq_y, cx0 = sq_x + a->shift_x, cy0 = sq_y + a->shift_y;
         for (NSUInteger y = 48; y + 48 < in_h; y++) {
             for (NSUInteger x = 48; x + 48 < in_w; x++) {
                 float vx = half_to_float(mv[(y * in_w + x) * 2]);
                 float vy = half_to_float(mv[(y * in_w + x) * 2 + 1]);
-                sum_x += vx;
-                sum_y += vy;
-                n++;
-                if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+                int64_t ix = (int64_t)x, iy = (int64_t)y;
+                if (a->mode == 2) {
+                    if (x < patch_x || x >= patch_x + 16 || y < patch_y || y >= patch_y + 16) continue;
+                    sum_x += vx;
+                    sum_y += vy;
+                    n++;
+                    if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+                    continue;
+                }
+                if (a->mode == 0) {
+                    sum_x += vx;
+                    sum_y += vy;
+                    n++;
+                    if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+                    continue;
+                }
+                // Margin 16 keeps the square estimate off the 8 pixel blocks
+                // that straddle its edge; 24 keeps the background clear of
+                // the bilinear spread of the square's vectors.
+                int64_t lx = (px0 > cx0 ? px0 : cx0) + 16, hx = (px0 < cx0 ? px0 : cx0) + sq_w - 16;
+                int64_t ly = (py0 > cy0 ? py0 : cy0) + 16, hy = (py0 < cy0 ? py0 : cy0) + sq_h - 16;
+                if (ix >= lx && ix < hx && iy >= ly && iy < hy) {
+                    sum_x += vx;
+                    sum_y += vy;
+                    n++;
+                    if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+                    continue;
+                }
+                int in_prev = ix >= px0 && ix < px0 + sq_w && iy >= py0 && iy < py0 + sq_h;
+                int near_cur = ix >= cx0 - 2 && ix < cx0 + sq_w + 2 && iy >= cy0 - 2 && iy < cy0 + sq_h + 2;
+                if (in_prev && !near_cur) {
+                    wake_n++;
+                    if (fabsf(vx) <= 1.0f && fabsf(vy) <= 1.0f) wake_good++;
+                    continue;
+                }
+                int far = (ix < (px0 < cx0 ? px0 : cx0) - 24 || ix >= (px0 > cx0 ? px0 : cx0) + sq_w + 24
+                           || iy < (py0 < cy0 ? py0 : cy0) - 24 || iy >= (py0 > cy0 ? py0 : cy0) + sq_h + 24);
+                if (far) {
+                    bg_n++;
+                    if (fabsf(vx) <= 0.5f && fabsf(vy) <= 0.5f) bg_good++;
+                }
             }
         }
         free(mv);
-        if (!n) return 0;
+        if (!n || (a->mode == 1 && (!bg_n || !wake_n))) return;
         a->mv_x = (float)(sum_x / (double)n);
         a->mv_y = (float)(sum_y / (double)n);
         a->good = (float)good / (float)n;
+        a->bg_good = bg_n ? (float)bg_good / (float)bg_n : 0.0f;
+        a->wake_good = wake_n ? (float)wake_good / (float)wake_n : 0.0f;
         a->ok = 1;
     }
+}
+
+// The probe renders with working textures of its own, so it never touches the
+// live pass's.
+static NTSTATUS fg_flow_probe(void *p)
+{
+    struct fg_flow_scratch sc = {0};
+    fg_flow_probe_run(p, &sc);
+    fg_flow_scratch_free(&sc);
     return 0;
 }
 

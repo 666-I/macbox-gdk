@@ -5646,5 +5646,30 @@ fn fg_down_filters_to_the_box_average() {
         assert_eq!(got, want, "world {world:?} for drawable {target:?}");
         // A single unfiltered tap would differ from the average by about 70 levels on noise.
         assert!(err <= 2.0, "world {world:?} for drawable {target:?}: {err} levels from the box average");
+fn fg_flow_keeps_a_still_background_around_a_moving_square() {
+    let Some(m) = bridge("fg_flow_keeps_a_still_background_around_a_moving_square") else { return };
+    for (dx, dy) in [(20i64, -12i64), (-14, 9)] {
+        let r = m.fg_flow_probe_square(dx, dy).expect("bridge fg_flow_probe");
+        eprintln!("fg flow square shift ({dx}, {dy}): {r:?}, wake still {:.3}", r.wake_good);
+        assert!(r.square_good > 0.9, "shift ({dx}, {dy}): only {} of square vectors match, mean {:?}", r.square_good, r.mean);
+        assert!(
+            (r.mean.0 + dx as f32).abs() < 0.5 && (r.mean.1 + dy as f32).abs() < 0.5,
+            "shift ({dx}, {dy}): square mean vector {:?}",
+            r.mean
+        );
+        assert!(r.background_good > 0.95, "shift ({dx}, {dy}): background moved, {} still", r.background_good);
+        // The uncovered wake has no match in the previous frame; its vectors
+        // must not smear the square's motion into it.
+        assert!(r.wake_good > 0.45, "shift ({dx}, {dy}): wake smeared, only {} still", r.wake_good);
+    }
+}
+
+#[test]
+fn fg_flow_replaces_outlier_vectors_in_an_unmatched_patch() {
+    let Some(m) = bridge("fg_flow_replaces_outlier_vectors_in_an_unmatched_patch") else { return };
+    for (dx, dy) in [(7i64, -5i64), (-18, 11)] {
+        let (mx, my, good) = m.fg_flow_probe_noise_patch(dx, dy).expect("bridge fg_flow_probe");
+        eprintln!("fg flow noise patch shift ({dx}, {dy}): good {good:.3}, mean ({mx}, {my})");
+        assert!(good > 0.9, "shift ({dx}, {dy}): only {good} of patch vectors follow the surroundings, mean ({mx}, {my})");
     }
 }
