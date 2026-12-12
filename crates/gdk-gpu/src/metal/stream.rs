@@ -371,6 +371,11 @@ impl Stream {
         at
     }
 
+    /// Header flag for `Kind::Upload` / `Kind::Download`: the copy moves the
+    /// stencil plane of a combined depth-stencil texture
+    /// (`metal-bridge.sh::K_COPY_STENCIL_PLANE`).
+    pub(crate) const COPY_STENCIL_PLANE_BIT: u64 = 1u64 << 32;
+
     /// Header flags for `Kind::Dispatch` (upper 32 bits):
     /// - `DISPATCH_NO_IMP_BARRIER_BIT`: wave planner proved this direct dispatch
     ///   has no hazard with earlier dispatches in the active compute wave.
@@ -1056,6 +1061,15 @@ impl Stream {
             Kind::Download,
             &[texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2], buffer, offset, row, image],
         );
+    }
+
+    /// Makes the [`Stream::upload`] or [`Stream::download`] just recorded
+    /// move the stencil plane of its combined depth-stencil texture (one byte
+    /// a texel) rather than the depth plane.
+    pub(crate) fn stencil_plane(&mut self) {
+        let header = &mut self.words[self.last_op - 1];
+        debug_assert!(matches!(*header & 0xffff, k if k == Kind::Upload as u64 || k == Kind::Download as u64));
+        *header |= Self::COPY_STENCIL_PLANE_BIT;
     }
 
     /// Commands recorded.

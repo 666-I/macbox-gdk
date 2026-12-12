@@ -5118,15 +5118,15 @@ static int use_binary_archive(int kind)
         && read_archives_by_kind[kind].count > 0;
 }
 
-// The blit option that moves a combined depth-stencil texture's depth plane
-// to or from a buffer (Metal refuses such a blit without one); none for any
-// other texture.
-static MTLBlitOption depth_plane_option(id<MTLTexture> t)
+// The blit option that moves a combined depth-stencil texture's depth
+// plane, or its stencil plane, to or from a buffer (Metal refuses such a
+// blit without one); none for any other texture.
+static MTLBlitOption plane_option(id<MTLTexture> t, int stencil)
 {
     switch (t.pixelFormat) {
     case MTLPixelFormatDepth32Float_Stencil8:
     case MTLPixelFormatDepth24Unorm_Stencil8:
-        return MTLBlitOptionDepthFromDepthStencil;
+        return stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
     default:
         return MTLBlitOptionNone;
     }
@@ -6186,6 +6186,9 @@ static const u64 K_BARRIER_NO_COMPUTE = 1ull << 35;
 static const u64 K_BARRIER_NO_RENDER = 1ull << 36;
 static const u64 K_BARRIER_RENDER_FRAG_ONLY = 1ull << 37;
 static const u64 K_BARRIER_TYPED_TEX = 1ull << 38;
+// K_UPLOAD / K_DOWNLOAD: the copy moves the stencil plane of a combined
+// depth-stencil texture (D3D12 subresource plane 1), not its depth plane.
+static const u64 K_COPY_STENCIL_PLANE = 1ull << 32;
 static const u64 K_DISPATCH_NO_IMP_BARRIER = 1ull << 32;
 static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
 static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
