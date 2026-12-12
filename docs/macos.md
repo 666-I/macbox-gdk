@@ -124,6 +124,67 @@ When no physical controller is connected, keyboard + mouse drive a virtual Xbox 
 - **Shoulders:** `Scroll Up` / `Q` (LB), `Scroll Down` / `E` (RB)
 - **Buttons:** `Space` / `Enter` (A), `Esc` / `Backspace` (B), `X` (X), `Y` (Y), `F` / `H` (LS / RS), `Tab` (Menu), `V` (View), Arrow keys (D-pad)
 
+## Scripted Gameplay Benchmarks
+
+Use `tools/macos/play-bench.sh` to replay input and benchmark a title on the native
+Metal backend. Pass an explicit executable path and any `macbox.sh run` options
+after `--`.
+
+```sh
+tools/macos/play-bench.sh --out /tmp/macbox-play-example \
+  --scenario tools/macos/scenarios/roam-forward.txt --loop \
+  --menu-presses 5 --menu-gap 4 --warmup 10 --duration 30 \
+  -- --mute /path/to/title.exe
+```
+
+The runner starts `macbox.sh run` with info logging by default and waits up to
+180 seconds for the first `metal frame summary`. Set `--ready-line` to a literal
+substring of the desired startup log line, and use `--ready-timeout` to allow for
+a slow build or cold start. After readiness, the runner presses `--menu-key`
+(`Enter` by default) five times at four-second intervals. Adjust
+`--menu-presses` and `--menu-gap` for the starting menu, or use
+`--menu-presses 0` to skip the phase.
+
+The scenario starts after the menu phase and continues through warm-up and
+measurement. Scenario entries use `seconds:key[:hold]`, one per line or
+comma-separated. The sample `menu-confirm.txt` sends two confirmation presses.
+`roam-forward.txt` uses the left stick to move and the right stick to turn.
+`--loop` repeats the sequence after the last key is released. For exploratory
+runs, `--seed N` adds repeatable left- and right-stick holds after the scripted
+pass, or between passes when looping. Retries replay the same schedule. Use
+the same saved starting state when comparing runs.
+
+For unattended roaming or driving, add `--stuck-recover` to sample the largest visible window
+owned by the current launch whose owner name matches `--window-owner` (case-insensitive substring,
+default `wine`). During warm-up and measurement, the runner captures the window
+every `--stuck-interval` seconds (default 4) and compares the mean absolute
+luma difference between consecutive captures downscaled to 64×36. Two
+consecutive differences below `--stuck-threshold` (default 2.0 on a 0–255 scale)
+pause the scenario for a 1.5-second `S` hold and a one-second turn, alternating
+`A` and `D` on successive recoveries. The scenario then resumes where it paused.
+
+On macOS, grant the terminal app Screen Recording permission in System Settings
+under Privacy & Security. If capture is unavailable, the runner warns and
+continues. Each attempt writes the difference series to `attempt-N.stuck.csv`.
+The successful run's summary includes the recovery count and mean difference.
+The output directory's `tmp/` holds at most the two most recent captures.
+Keep the output directory outside the source tree when enabling recovery.
+
+An early launcher exit, an unhandled exception in the log, or 20 seconds
+without a `metal frame summary` after readiness fails the attempt.
+`--freeze-timeout` changes the frame watchdog, and `--retries` sets the number
+of additional attempts (one by default). The runner returns a nonzero status
+if all attempts fail. Use a duration long enough for at least two frame
+summaries, which normally arrive about every five seconds.
+
+Each attempt keeps its full combined output in `attempt-N.log` and, once
+measurement starts, saves the measurement window in `attempt-N.measure.log`.
+On success, the runner prints statistics when `bench-summary.sh` is available.
+It skips the first batch of each metric because it can include warm-up frames.
+Without the summary tool, it prints the measurement log path.
+`--out` takes a new directory. If omitted, the runner prints the temporary
+directory where it saved the logs.
+
 ## Running Tests Under Wine
 
 ```bash
