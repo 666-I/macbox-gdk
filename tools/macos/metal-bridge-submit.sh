@@ -124,6 +124,9 @@ static NTSTATUS submit(void *p)
         u64 cur_vb_buf[32] = {0}, cur_vb_off[32] = {0}, cur_vb_str[32] = {0};
         uint8_t cur_vb_set[32] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        // `typed_read_inval_pending` outlives the compute encoder: the fence
+        // between encoders orders the work but does not invalidate the texture
+        // cache that typed-buffer views read through.
         int compute_dirty = 0, typed_read_inval_pending = 0, buf_wrote_since_tex_bar = 0, render_dirty = 0, rect_expanded_next = 0, in_shadow_sync = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
         // - default (`0`): full `MTLDispatchTypeConcurrent` (only explicit
@@ -290,7 +293,7 @@ static NTSTATUS submit(void *p)
         struct metal_barrier_batch rbar_clean = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; typed_read_inval_pending = 0; buf_wrote_since_tex_bar = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define FLUSH_TYPED_READ_INVAL(hdr) do { \
             if (__builtin_expect(typed_read_inval_pending, 0) && compute \
                 && (!((hdr) & K_DISPATCH_HAS_WRITE_MASK) || ((hdr) & K_DISPATCH_READ_TYPED))) { \
