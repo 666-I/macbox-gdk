@@ -113,6 +113,50 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 ## Unattended Benchmarks
 
+Use `tools/macos/play-bench.sh` to replay input and benchmark a title on the native
+Metal backend. Pass an explicit executable path and any `macbox.sh run` options
+after `--`.
+
+```sh
+tools/macos/play-bench.sh --out /tmp/macbox-play-example \
+  --scenario tools/macos/scenarios/roam-forward.txt --loop \
+  --menu-presses 5 --menu-gap 4 --warmup 10 --duration 30 \
+  -- --mute /path/to/title.exe
+```
+
+The runner starts `macbox.sh run` with info logging by default and waits up to
+180 seconds for the first `metal frame summary`. Set `--ready-line` to a literal
+substring of the desired startup log line, and use `--ready-timeout` to allow for
+a slow build or cold start. After readiness, the runner presses `--menu-key`
+(`Enter` by default) five times at four-second intervals. Adjust
+`--menu-presses` and `--menu-gap` for the starting menu, or use
+`--menu-presses 0` to skip the phase.
+
+The scenario starts after the menu phase and continues through warm-up and
+measurement. Scenario entries use `seconds:key[:hold]`, one per line or
+comma-separated. The sample `menu-confirm.txt` sends two confirmation presses.
+`roam-forward.txt` uses the left stick to move and the right stick to turn.
+`--loop` repeats the sequence after the last key is released. For exploratory
+runs, `--seed N` adds repeatable left- and right-stick holds after the scripted
+pass, or between passes when looping. Retries replay the same schedule. Use
+the same saved starting state when comparing runs.
+
+An early launcher exit, an unhandled exception in the log, or 20 seconds
+without a `metal frame summary` after readiness fails the attempt.
+`--freeze-timeout` changes the frame watchdog, and `--retries` sets the number
+of additional attempts (one by default). The runner returns a nonzero status
+if all attempts fail. Use a duration long enough for at least two frame
+summaries, which normally arrive about every five seconds.
+
+Each attempt keeps its full combined output in `attempt-N.log` and, once
+measurement starts, saves the measurement window in `attempt-N.measure.log`.
+On success, the runner prints `bench-summary.sh` output from that window and
+skips the first batch of each metric because it can include warm-up frames.
+`--out` takes a new directory. If omitted, the runner prints the temporary
+directory where it saved the logs.
+
+### Direct input scripting
+
 Script menu navigation and movement with `MACBOX_KEYS`. Each comma-separated entry uses
 `seconds:key:hold`, measured in seconds from the first input poll. Omit `hold` for a
 0.2 second press. Keys can be letters, digits, `Enter`, `Esc`, `Tab`, `Back`, or the arrow
@@ -129,7 +173,7 @@ Put one entry per line or use commas. The file schedule is added to any inline s
 MacBox checks the file every 100 ms while polling input and restarts its schedule when it
 detects a change. Replace the file to send another sequence during a run.
 
-The harness enables info logging and writes combined output to `run.log`. Adjust the
+The profile harness enables info logging and writes combined output to `run.log`. Adjust the
 input timing for the scene and reuse the saved starting state and sequence across runs.
 Summarise a finished log with:
 
