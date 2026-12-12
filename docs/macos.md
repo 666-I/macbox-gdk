@@ -141,6 +141,22 @@ runs, `--seed N` adds repeatable left- and right-stick holds after the scripted
 pass, or between passes when looping. Retries replay the same schedule. Use
 the same saved starting state when comparing runs.
 
+For unattended roaming or driving, add `--stuck-recover` to sample the largest
+window whose owner matches `--window-owner` (case-insensitive substring,
+default `wine`). During warm-up and measurement, the runner captures the window
+every `--stuck-interval` seconds (default 4) and compares the mean absolute
+luma difference between consecutive captures downscaled to 64×36. Two
+consecutive differences below `--stuck-threshold` (default 2.0 on a 0–255 scale)
+pause the scenario for a 1.5-second `S` hold and a one-second turn, alternating
+`A` and `D` on successive recoveries. The scenario then resumes where it paused.
+
+On macOS, grant the terminal app Screen Recording permission in System Settings
+under Privacy & Security. If capture is unavailable, the runner warns and
+continues. Each attempt writes the difference series to `attempt-N.stuck.csv`.
+The successful run's summary includes the recovery count and mean difference.
+The output directory's `tmp/` holds at most the two most recent captures.
+Keep the output directory outside the source tree when enabling recovery.
+
 An early launcher exit, an unhandled exception in the log, or 20 seconds
 without a `metal frame summary` after readiness fails the attempt.
 `--freeze-timeout` changes the frame watchdog, and `--retries` sets the number
