@@ -672,6 +672,44 @@ fn compute_spills_beside_a_descriptor_word_read_back() {
 }
 
 #[test]
+fn an_aligned_dynamic_constant_buffer_read_uses_one_row() {
+    let layout = vec![root(RootType::Descriptor, 0, 0)];
+    let used = vec![UsedResource {
+        kind: ResourceType::Cbv,
+        root: RootType::Descriptor,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 2,
+        user_data: 0,
+        slot: 0,
+    }];
+    for offset in [0, 4] {
+        let words = [
+            0xBE82_03C1, // s_mov_b32 s2, -1
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0x3402_0084, // v_lshlrev_b32 v1, 4, v0
+            0xE038_1000 | offset,
+            0x8000_0401, // buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xD834_0000, 0x0000_0400, // ds_write_b32 v0, v4
+            0xD834_0004, 0x0000_0500, // ds_write_b32 v0, v5 offset:4
+            0xD834_0008, 0x0000_0600, // ds_write_b32 v0, v6 offset:8
+            0xD834_000C, 0x0000_0700, // ds_write_b32 v0, v7 offset:12
+            S_ENDPGM,
+        ];
+        let shader = lower_with(&words, layout.clone(), used.clone()).unwrap();
+        let (msl, _) = shader.msl.expect("the synthetic shader emits MSL");
+        let row_loads = msl.matches("reinterpret_cast<constant uint4*>").count();
+        if offset == 0 {
+            assert_eq!(row_loads, 1, "{msl}");
+        } else {
+            assert!(row_loads >= 2, "a read spanning two rows needs both: {msl}");
+        }
+    }
+}
+
+#[test]
 fn waterfall_loops_over_per_lane_descriptors_sample_with_each_lanes_own() {
     use crate::resource::tests::{
         WATERFALL_FETCHED_WAVE32, WATERFALL_FETCHED_WAVE64, WATERFALL_PICKED_WAVE32,

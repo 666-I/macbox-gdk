@@ -416,10 +416,18 @@ impl Lower<'_> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            // Up to four dwords from a row-aligned byte address stay in that
+            // row, even at the last 16-byte row of the 32-bit address space.
+            let row = (count > 1 && self.s.m.known_low_zeros(byte) >= 4)
+                .then(|| self.cbuffer_row(h, byte));
             for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+                let x = if let Some(row) = row {
+                    self.s.m.extract(self.cur, row, k)
+                } else {
+                    let four = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, byte, four);
+                    self.cbuffer_dword(h, a)
+                };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
