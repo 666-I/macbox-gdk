@@ -4105,6 +4105,173 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// GameInput serializes the bridge's input and output calls. Keep the controller
+// returned by the last poll so rumble cannot pick a different device from a
+// fresh enumeration. Core Haptics runs on its own queue so starting an engine
+// or updating a player cannot block input.
+enum { GAMEPAD_SLOTS = 4 };
+static GCController *gamepad_slots[GAMEPAD_SLOTS];
+
+struct gamepad_motor {
+    CHHapticEngine *__strong engine;
+    id<CHHapticPatternPlayer> __strong player;
+    NSTimeInterval start_time;
+    u64 speed;
+};
+static struct gamepad_motor gamepad_motors[GAMEPAD_SLOTS][2];
+
+static dispatch_queue_t gamepad_haptics_queue(void)
+{
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{
+        // Each block drains its own autorelease pool: rumble can arrive every
+        // frame, and a queue that never idles would keep Core Haptics' objects.
+        queue = dispatch_queue_create("macbox.gamepad.haptics", DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
+    });
+    return queue;
+}
+
+static void stop_gamepad_motor(struct gamepad_motor *motor)
+{
+    CHHapticEngine *engine = motor->engine;
+    motor->player = nil;
+    motor->engine = nil;
+    motor->speed = 0;
+    [engine stopWithCompletionHandler:nil];
+}
+
+static const NSTimeInterval gamepad_rumble_duration = 30.0;
+
+static BOOL play_gamepad_motor(struct gamepad_motor *motor, BOOL start)
+{
+    if (start) {
+        // Schedule the initial level with the start to avoid a full-power pulse.
+        motor->start_time = motor->engine.currentTime + 0.01;
+        if (![motor->player startAtTime:motor->start_time error:nil]) return NO;
+    }
+    NSTimeInterval time = motor->start_time > motor->engine.currentTime
+        ? motor->start_time : CHHapticTimeImmediate;
+    CHHapticDynamicParameter *level = [[CHHapticDynamicParameter alloc]
+        initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+        value:(float)motor->speed / UINT16_MAX relativeTime:0];
+    return [motor->player sendParameters:@[level] atTime:time error:nil];
+}
+
+static void renew_gamepad_motor(struct gamepad_motor *motor)
+{
+    // Controller engines can reject advanced players. Renew the standard
+    // player's finite pattern while the game is still requesting vibration.
+    __weak id<CHHapticPatternPlayer> player = motor->player;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (gamepad_rumble_duration - 1) * NSEC_PER_SEC),
+                   gamepad_haptics_queue(), ^{ @autoreleasepool {
+        if (!motor->player || motor->player != player) return;
+        if (play_gamepad_motor(motor, YES))
+            renew_gamepad_motor(motor);
+        else
+            stop_gamepad_motor(motor);
+    } });
+}
+
+static void set_gamepad_motor(struct gamepad_motor *motor, GCDeviceHaptics *haptics,
+                              GCHapticsLocality locality, u64 speed)
+{
+    if (speed == motor->speed) return;
+    if (!speed) {
+        if (![motor->player cancelAndReturnError:nil])
+            stop_gamepad_motor(motor);
+        motor->player = nil;
+        motor->speed = 0;
+        return;
+    }
+
+    if (!motor->engine) {
+        CHHapticEngine *engine = [haptics createEngineWithLocality:locality];
+        if (!engine) return;
+        engine.playsHapticsOnly = YES;
+        engine.autoShutdownEnabled = YES;
+        __weak CHHapticEngine *weak_engine = engine;
+        void (^invalidate)(void) = ^{
+            dispatch_async(gamepad_haptics_queue(), ^{
+                CHHapticEngine *invalidated = weak_engine;
+                if (invalidated && motor->engine == invalidated) {
+                    motor->player = nil;
+                    motor->engine = nil;
+                    motor->speed = 0;
+                }
+            });
+        };
+        engine.resetHandler = invalidate;
+        engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) { invalidate(); };
+        motor->engine = engine;
+    }
+
+    BOOL start = !motor->player;
+    if (start) {
+        CHHapticEventParameter *intensity = [[CHHapticEventParameter alloc]
+            initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
+        CHHapticEvent *event = [[CHHapticEvent alloc]
+            initWithEventType:CHHapticEventTypeHapticContinuous
+            parameters:@[intensity] relativeTime:0 duration:gamepad_rumble_duration];
+        CHHapticPattern *pattern = [[CHHapticPattern alloc]
+            initWithEvents:@[event] parameters:@[] error:nil];
+        if (pattern && [motor->engine startAndReturnError:nil]) {
+            motor->player = [motor->engine createPlayerWithPattern:pattern error:nil];
+        }
+    }
+
+    motor->speed = speed;
+    if (play_gamepad_motor(motor, start)) {
+        if (start) renew_gamepad_motor(motor);
+    } else {
+        stop_gamepad_motor(motor);
+    }
+}
+
+struct rumble_gamepad_args { u64 slot, low, high, native; };
+// The last speeds sent to each slot's controller: titles set rumble every
+// frame, and unchanged speeds need no work on the haptics queue.
+static GCController *__weak gamepad_rumble_for[GAMEPAD_SLOTS];
+static u64 gamepad_rumble_sent[GAMEPAD_SLOTS][2];
+static double gamepad_rumble_at[GAMEPAD_SLOTS];
+static NTSTATUS rumble_gamepad(void *p)
+{
+    struct rumble_gamepad_args *a = p;
+    const u64 slot = a->slot, low = a->low, high = a->high;
+    a->native = 0;
+    if (slot >= GAMEPAD_SLOTS) return 0;
+    @autoreleasepool {
+        GCController *controller = gamepad_slots[slot];
+        if (!controller) return 0;
+        // Even a native pad without supported haptics owns its slot.
+        a->native = 1;
+        // Resent twice a second anyway, so a motor whose engine Core Haptics
+        // stopped (reset, interruption) starts again at the same speed.
+        const double now = CACurrentMediaTime();
+        if (gamepad_rumble_for[slot] == controller && now - gamepad_rumble_at[slot] < 0.5
+            && gamepad_rumble_sent[slot][0] == low && gamepad_rumble_sent[slot][1] == high) return 0;
+        gamepad_rumble_for[slot] = controller;
+        gamepad_rumble_at[slot] = now;
+        gamepad_rumble_sent[slot][0] = low;
+        gamepad_rumble_sent[slot][1] = high;
+        dispatch_async(gamepad_haptics_queue(), ^{
+            GCDeviceHaptics *haptics = controller.haptics;
+            if (!haptics) return;
+            struct gamepad_motor *motors = gamepad_motors[slot];
+            NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
+            if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
+                [localities containsObject:GCHapticsLocalityRightHandle]) {
+                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityLeftHandle, low);
+                set_gamepad_motor(&motors[1], haptics, GCHapticsLocalityRightHandle, high);
+            } else {
+                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityDefault, MAX(low, high));
+            }
+        });
+    }
+    return 0;
+}
+
+
 // Polls native macOS GameController.framework (DualShock 4, DualSense, Xbox)
 // over Bluetooth or USB for slot `a->slot`.
 struct poll_gamepad_args {
@@ -4128,11 +4295,13 @@ static NTSTATUS poll_gamepad(void *p)
         }
         NSArray<GCController *> *list = [GCController controllers];
         u64 idx = 0;
+        GCController *matched = nil;
         NSString *matched_name = nil;
         for (GCController *ctrl in list) {
             GCExtendedGamepad *gp = ctrl.extendedGamepad;
             if (!gp) continue;
             if (idx++ != a->slot) continue;
+            matched = ctrl;
             matched_name = ctrl.vendorName ?: ctrl.productCategory ?: @"controller";
             u64 b = 0;
             if (gp.buttonMenu.pressed) b |= 0x1;
@@ -4163,6 +4332,16 @@ static NTSTATUS poll_gamepad(void *p)
             a->ry = (double)gp.rightThumbstick.yAxis.value;
             a->connected = 1;
             break;
+        }
+        const u64 slot = a->slot;
+        if (slot < GAMEPAD_SLOTS && gamepad_slots[slot] != matched) {
+            if (gamepad_slots[slot]) {
+                dispatch_async(gamepad_haptics_queue(), ^{
+                    stop_gamepad_motor(&gamepad_motors[slot][0]);
+                    stop_gamepad_motor(&gamepad_motors[slot][1]);
+                });
+            }
+            gamepad_slots[slot] = matched;
         }
         if (a->slot < 32) {
             uint32_t bit = 1u << (uint32_t)a->slot;
@@ -5599,5 +5778,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bridge_vm_remap,
     vm_detach,
     host_memory,
+    rumble_gamepad,
 };
 OBJC

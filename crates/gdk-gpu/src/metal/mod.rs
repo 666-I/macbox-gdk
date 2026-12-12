@@ -36,6 +36,11 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+/// Boost native motor levels by 25% within Core Haptics' intensity range.
+fn native_rumble_speed(speed: u16) -> u64 {
+    (u64::from(speed) * 5 / 4).min(u64::from(u16::MAX))
+}
+
 /// Whether `MACBOX_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -474,6 +479,18 @@ impl Metal {
 
     /// Polls a native macOS GameController.framework controller (DualShock 4,
     /// DualSense, Xbox) at `slot`, returning `(buttons, lt, rt, lx, ly, rx, ry)`.
+    pub(crate) fn rumble_gamepad(&self, slot: usize, low: u16, high: u16) -> bool {
+        let mut a = bridge::RumbleGamepadArgs {
+            slot: slot as u64,
+            low: native_rumble_speed(low),
+            high: native_rumble_speed(high),
+            native: 0,
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::RumbleGamepad, &mut a) };
+        a.native != 0
+    }
+
     pub(crate) fn poll_gamepad(&self, slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
         let mut a = bridge::PollGamepadArgs {
             slot: slot as u64,
