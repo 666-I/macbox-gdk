@@ -354,7 +354,10 @@ pub(crate) struct Recording {
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
-    colors: Vec<Option<RtvRecord>>,
+    colors: [Option<RtvRecord>; 8],
+    // Only OMSetRenderTargets changes these copied descriptors. Revalidate
+    // the open pass once per bind, rather than rebuilding its key per draw.
+    targets_dirty: bool,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
@@ -1094,22 +1097,19 @@ impl Recording {
         } else {
             a.load = 1;
             if layered && first == 0 {
-                self.flush_compute_wave();
-        self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
                 self.current.stream.end_pass();
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.flush_compute_wave();
-        self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
                 self.current.stream.end_pass();
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.flush_compute_wave();
-        self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
                     self.current.stream.end_pass();
                 }
             }
@@ -2319,8 +2319,12 @@ impl Recording {
                 })
                 .unwrap_or((0, 0));
         }
+        if !self.targets_dirty && self.pass.as_ref().is_some_and(|p| p.no_target_size == no_target_size) {
+            return true;
+        }
+        self.targets_dirty = false;
         let key = PassKey {
-            colors: std::array::from_fn(|i| self.colors.get(i).copied().flatten().map(|r| r.key())),
+            colors: self.colors.map(|record| record.map(|r| r.key())),
             depth: self.depth.map(|r| r.key()),
             no_target_size,
         };
@@ -2328,27 +2332,24 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
+        let color_count = self.colors.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        let mut color_meta = [const { None }; 8];
         let mut size = (0, 0);
         let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
-        for record in &self.colors {
-            match record.and_then(|r| attachment(&r, false).map(|x| (r.resource, x))) {
-                Some((res, (a, t, dims, slice_count, view_format))) => {
-                    // What every target holds, as D3D12 renders only
-                    // there (a store past a smaller target faults).
-                    size = smallest(size, dims);
-                    let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
-                    layers = layers.min(eff_layers);
-                    t.written.store(crate::frame::current(), Ordering::Relaxed);
-                    crate::metal::texture::note_target(&t);
-                    if crate::texback::wanted(res) {
-                        back_colors.push(res);
-                    }
-                    color_meta.push(Some((a, t, slice_count, view_format)));
-                }
-                None => color_meta.push(None),
+        for (i, record) in self.colors[..color_count].iter().enumerate() {
+            let Some(record) = record else { continue };
+            let Some((a, t, dims, slice_count, view_format)) = attachment(record, false) else { continue };
+            // A store past the smallest target faults.
+            size = smallest(size, dims);
+            let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
+            layers = layers.min(eff_layers);
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(&t);
+            if crate::texback::wanted(record.resource) {
+                back_colors.push(record.resource);
             }
+            color_meta[i] = Some((a, t, slice_count, view_format));
         }
         for res in back_colors {
             self.note_texback(res);
@@ -2388,8 +2389,8 @@ impl Recording {
                 layers = 1;
             }
         }
-        let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        let mut colors = [(Attachment::default(), [0.0; 4]); 8];
+        for (dst, entry) in colors[..color_count].iter_mut().zip(color_meta) {
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -2402,6 +2403,8 @@ impl Recording {
                             && c.a.slice == orig_slice
                             && c.slice_count == slice_count
                             && slice_count == layers
+                            // A smaller sibling attachment can restrict the render area.
+                            && c.size == size
                     }) {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
@@ -2422,7 +2425,7 @@ impl Recording {
                 }
                 None => (Attachment::default(), [0.0; 4]),
             };
-            colors.push((a, clear_color));
+            *dst = (a, clear_color);
         }
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
@@ -2472,24 +2475,19 @@ impl Recording {
             (d, dval, stencil.then_some((s, sval)))
         });
         // Flush any remaining unmatched pending clears before starting this pass.
-        if !self.pending_clears.is_empty() {
-            let rest = std::mem::take(&mut self.pending_clears);
-            for c in rest {
-                self.emit_clear(c);
-            }
-        }
+        self.flush_pending_clears();
+        let colors = &colors[..color_count];
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
                 return false;
             }
             size = no_target_size;
-            colors.clear();
             layers = 1;
         }
         self.sync_local_dirty_shadows(true);
         self.flush_compute_wave();
         self.current.stream.pass(
-            &colors,
+            colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
             size,
@@ -3035,8 +3033,8 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
 }
 
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
-    let mut colors = Vec::with_capacity(count.min(8) as usize);
-    for i in 0..count.min(8) as usize {
+    let mut colors = [None; 8];
+    for (i, slot) in colors.iter_mut().take(count as usize).enumerate() {
         let handle = if handles.is_null() {
             0
         } else if one_range != 0 {
@@ -3046,11 +3044,12 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
             // SAFETY: the title passes `count` handles.
             unsafe { *handles.add(i) }
         };
-        colors.push(crate::descriptor::rtv_record(handle));
+        *slot = crate::descriptor::rtv_record(handle);
     }
     // SAFETY: a depth handle or null.
     let depth = (!depth.is_null()).then(|| crate::descriptor::dsv_record(unsafe { *depth })).flatten();
     with_state(this, |r| {
+        r.targets_dirty = true;
         r.colors = colors;
         r.depth = depth;
     });

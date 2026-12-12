@@ -998,14 +998,14 @@ impl MetalHeap {
                     w += 1;
                 }
             }
-            self.sync_changed(&slots[..w]);
+            self.sync_changed(w, |n| slots[n]);
             return;
         }
-        self.sync_changed(slots);
+        self.sync_changed(slots.len(), |n| slots[n]);
     }
 
-    fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
-        let mut changed = Vec::with_capacity(64);
+    fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<u32>, u64) {
+        let mut changed = Vec::new();
         let mut scanned = 0u64;
         let key_diff = |slot_key: &AtomicU64, handle: u64| {
             // SAFETY: caller verified the region containing `[first, end)` is mapped,
@@ -1032,16 +1032,16 @@ impl MetalHeap {
                     let d3 = key_diff(&block[3], handle + 96);
                     if (d0 | d1 | d2 | d3) != 0 {
                         if d0 != 0 {
-                            changed.push((index, handle));
+                            changed.push(index);
                         }
                         if d1 != 0 {
-                            changed.push((index + 1, handle + 32));
+                            changed.push(index + 1);
                         }
                         if d2 != 0 {
-                            changed.push((index + 2, handle + 64));
+                            changed.push(index + 2);
                         }
                         if d3 != 0 {
-                            changed.push((index + 3, handle + 96));
+                            changed.push(index + 3);
                         }
                     }
                     index += 4;
@@ -1050,7 +1050,7 @@ impl MetalHeap {
                 for (lane, slot_key) in tail.iter().enumerate() {
                     let at = handle + ((lane as u64) << 5);
                     if key_diff(slot_key, at) != 0 {
-                        changed.push((index + lane as u32, at));
+                        changed.push(index + lane as u32);
                     }
                 }
             }
@@ -1071,7 +1071,7 @@ impl MetalHeap {
                 if (diffs[0] | diffs[1] | diffs[2] | diffs[3]) != 0 {
                     for (lane, diff) in diffs.into_iter().enumerate() {
                         if diff != 0 {
-                            changed.push((index + lane as u32, handle + lane as u64 * step));
+                            changed.push(index + lane as u32);
                         }
                     }
                 }
@@ -1081,7 +1081,7 @@ impl MetalHeap {
             for (lane, slot_key) in tail.iter().enumerate() {
                 let at = handle + lane as u64 * step;
                 if key_diff(slot_key, at) != 0 {
-                    changed.push((index + lane as u32, at));
+                    changed.push(index + lane as u32);
                 }
             }
         }
@@ -1102,7 +1102,7 @@ impl MetalHeap {
             return;
         }
         let t0 = timed.then(std::time::Instant::now);
-        self.sync_changed(&changed);
+        self.sync_range_indices(&changed, start, step);
         if let Some(t0) = t0 {
             super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
         }
@@ -1119,7 +1119,7 @@ impl MetalHeap {
         let (changed, scanned) = if slots_n >= 16_384 {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
-            let parts: Vec<(Vec<(u32, u64)>, u64)> = if ranges.len() >= workers {
+            let parts: Vec<(Vec<u32>, u64)> = if ranges.len() >= workers {
                 let chunk = ranges.len().div_ceil(workers);
                 ranges
                     .par_chunks(chunk)
@@ -1163,15 +1163,15 @@ impl MetalHeap {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
             let target = changed.len().div_ceil(workers).max(64);
-            let mut slices: Vec<&[(u32, u64)]> = Vec::with_capacity(workers);
+            let mut slices: Vec<&[u32]> = Vec::with_capacity(workers);
             let mut pos = 0usize;
             while pos < changed.len() {
                 let mut end = (pos + target).min(changed.len());
                 // Align cut to a 256-slot stripe boundary so sibling workers do
                 // not contend on the same `slot_locks` stripe.
                 if end < changed.len() {
-                    let stripe = changed[end - 1].0 >> 8;
-                    while end < changed.len() && (changed[end].0 >> 8) == stripe {
+                    let stripe = changed[end - 1] >> 8;
+                    while end < changed.len() && (changed[end] >> 8) == stripe {
                         end += 1;
                     }
                 }
@@ -1179,25 +1179,34 @@ impl MetalHeap {
                 pos = end;
             }
             if slices.len() >= 2 {
-                slices.par_iter().for_each(|slice| self.sync_changed(slice));
+                slices.par_iter().for_each(|slice| self.sync_range_indices(slice, start, step));
             } else {
-                self.sync_changed(&changed);
+                self.sync_range_indices(&changed, start, step);
             }
         } else {
-            self.sync_changed(&changed);
+            self.sync_range_indices(&changed, start, step);
         }
         if let Some(t0) = t0 {
             super::note_metal_sync_detail(scanned, changed.len() as u64, t0.elapsed().as_nanos() as u64);
         }
     }
 
-    fn sync_changed(&self, changed: &[(u32, u64)]) {
+    // Range scans need only a four-byte index per change. Derive the
+    // address from the same base and stride used to scan the mapped slots.
+    fn sync_range_indices(&self, indices: &[u32], start: u64, step: u64) {
+        self.sync_changed(indices.len(), |n| {
+            let index = indices[n];
+            (index, start + u64::from(index) * step)
+        });
+    }
+
+    fn sync_changed(&self, count: usize, slot: impl Fn(usize) -> (u32, u64)) {
         let timed = crate::metal::queue::stats_timing_on();
         let frame = crate::frame::current();
         let default_stand = stand_in(0).unwrap_or(0);
         let unwritten_entry = unwritten(self.sampler);
-        if changed.len() == 1 {
-            let (idx, handle) = changed[0];
+        if count == 1 {
+            let (idx, handle) = slot(0);
             let mut drop_item = None;
             let mut cache_insert = Vec::new();
             let mut placed_insert = Vec::new();
@@ -1285,7 +1294,7 @@ impl MetalHeap {
         {
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-            let mut noted: Vec<(u64, u32)> = Vec::with_capacity(changed.len().min(512));
+            let mut noted: Vec<(u64, u32)> = Vec::with_capacity(count.min(512));
             let mut stripe_live: Vec<(u32, u64, u32, u32)> = Vec::with_capacity(64);
             let mut batch_keys: Vec<(u32, u32)> = Vec::with_capacity(64);
             let mut stripe_late: Vec<StripeLateEntry> = Vec::with_capacity(32);
@@ -1295,17 +1304,18 @@ impl MetalHeap {
             let epoch_before = crate::metal::memory::wrap_epoch();
             let mut last_chunk_wrap: (u32, u64) = (u32::MAX, 0);
             let mut pos = 0usize;
-            while pos < changed.len() {
-                let sid = (changed[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
+            while pos < count {
+                let sid = (slot(pos).0 as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut end_pos = pos + 1;
-                while end_pos < changed.len() && ((changed[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
+                while end_pos < count && ((slot(end_pos).0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
                     end_pos += 1;
                 }
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
                 stripe_live.clear();
                 batch_keys.clear();
                 stripe_late.clear();
-                for &(idx, handle) in &changed[pos..end_pos] {
+                for n in pos..end_pos {
+                    let (idx, handle) = slot(n);
                     // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
                     // SAFETY: the caller verified the page containing `handle` is mapped.
                     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -4868,6 +4878,30 @@ mod tests {
         assert!(finished, "the GPU did not finish");
         assert_eq!(errors, 0, "a typed view read in another kind faulted the GPU");
         assert!(done.iter().all(|&w| w == 1), "the shader ran to its end: {done:?}");
+    }
+
+    #[test]
+    fn range_scans_preserve_indices_across_strides_gaps_and_tails() {
+        let Some(h) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED range scan: no Metal bridge");
+            return;
+        };
+        for stride in [4usize, 8, 16] {
+            let mut heap = vec![0u32; 16 * stride];
+            for index in [1, 3, 5, 6, 8, 10, 15] {
+                heap[index * stride] = VIEW_TAG;
+                heap[index * stride + 1] = 123;
+            }
+            h.keys[3].store(123, Ordering::Relaxed);
+            h.keys[11].store(99, Ordering::Relaxed);
+            let start = heap.as_ptr() as u64;
+            let step = (stride * 4) as u64;
+            let (changed, scanned) = h.scan_changed_ranges(&[(1, 6), (8, 12), (15, 17)], start, step);
+            assert_eq!(scanned, 10);
+            assert_eq!(changed, [1, 5, 8, 10, 11, 15]);
+            h.keys[3].store(0, Ordering::Relaxed);
+            h.keys[11].store(0, Ordering::Relaxed);
+        }
     }
 
     #[test]

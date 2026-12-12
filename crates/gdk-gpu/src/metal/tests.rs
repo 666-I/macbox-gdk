@@ -720,6 +720,45 @@ fn mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups() {
     m.texture_region(target.handle, false, (1, 1), pixel_bytes.as_mut_ptr(), 16);
     let ran = f32::from_le_bytes(pixel_bytes[..4].try_into().unwrap());
     assert_eq!(ran, (16 * 65_535) as f32, "the groups that ran");
+
+    // Reuse the same submission storage across dense, sparse and empty
+    // ranges. The second batch inherits a different fragment constant.
+    // Include a tail after two SIMD tiles and a single-record draw between
+    // the two batches, so a stale count or binding changes the pixel.
+    const SLOTS: u32 = 77;
+    let twice: Vec<u8> = [2.0f32; 4].iter().flat_map(|c| c.to_le_bytes()).collect();
+    for count in [77u32, 0, 33, 65, 1, 76] {
+        let words = memory.words();
+        let mut expected = 0;
+        for i in 0..SLOTS as usize {
+            let groups = if i % 3 == 1 { 0 } else { (i % 5 + 1) as u32 };
+            words[i * 3..i * 3 + 3].copy_from_slice(&[groups, 1, 1]);
+            if i < count as usize {
+                expected += groups;
+            }
+        }
+        words[256] = count;
+        let mut s = Stream::default();
+        let a = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(a, [0.0; 4])], None, None, (1, 1), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 1.0, 1.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 1, 1]]);
+        let mesh = || stream::Indirect::Mesh { threads: pipeline.threads };
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        s.indirect(mesh(), (w.handle, 0), 12, SLOTS, Some((w.handle, 1024)), 1 << 20);
+        s.indirect(mesh(), (w.handle, 0), 12, 1, Some((w.handle, 1024)), 1 << 20);
+        s.args(stream::RenderStage::Fragment, (0, 0), &twice);
+        s.indirect(mesh(), (w.handle, 0), 12, SLOTS, Some((w.handle, 1024)), 1 << 20);
+        s.end_pass();
+        let serial = m.submit(&mut s).expect("submit sparse mesh batches");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        m.texture_region(target.handle, false, (1, 1), pixel_bytes.as_mut_ptr(), 16);
+        let ran = f32::from_le_bytes(pixel_bytes[..4].try_into().unwrap());
+        assert_eq!(ran, (3 * expected + u32::from(count > 0)) as f32, "mesh groups with count {count}");
+    }
     for h in [target.handle, pipeline.handle, w.handle] {
         m.release(h);
     }
@@ -1205,10 +1244,14 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     for (i, v) in memory.bytes().chunks_mut(2).take(24).enumerate() {
         v.copy_from_slice(&(24 + i as u16).to_le_bytes());
     }
+    // Empty first record, then a real draw. The second record must
+    // advance the argument offset for both object and mesh stages.
+    memory.words()[16..26].copy_from_slice(&[0, 0, 0, 0, 0, 24, 1, 0, 0, 0]);
+    memory.words()[32..40].copy_from_slice(&[0, 0, 0, 0, 24, 2, 0, 0]);
     let wrapped = m.wrap(memory.at, memory.len).expect("wrap the indices");
     let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    for indexed in [false, true] {
+    for (indexed, indirect) in [(false, false), (true, false), (false, true), (true, true)] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
@@ -1221,7 +1264,11 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         s.scissors(&[[0, 0, 64, 64]]);
         s.args(stream::RenderStage::Object, (0, 0), &[]);
         s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-        if indexed {
+        if indirect {
+            let indices = indexed.then_some(stream::GeometryIndices { wide: false, address: wrapped.gpu });
+            let (offset, stride) = if indexed { (64, 20) } else { (128, 16) };
+            s.indirect(stream::Indirect::Geometry { sizes: pipeline.threads, indices }, (wrapped.handle, offset), stride, 2, None, 1);
+        } else if indexed {
             let at = stream::GeometryIndices { wide: false, address: wrapped.gpu };
             s.draw_geometry(pipeline.threads, Some(at), 24, 1, 0, 0, 0);
         } else {
@@ -1246,7 +1293,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
                 wrong.push((x, y));
             }
         }
-        assert!(wrong.is_empty(), "indexed {indexed}: {} pixels wrong, the first at {:?}", wrong.len(), wrong.first());
+        assert!(wrong.is_empty(), "indexed {indexed}, indirect {indirect}: {} pixels wrong, the first at {:?}", wrong.len(), wrong.first());
         m.release(target.handle);
     }
     for h in [wrapped.handle, pipeline.handle] {
@@ -1523,7 +1570,9 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
             let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments };
             s.indirect_with_flags(what, (w.handle, offset), 16, 1, Some((w.handle, 0x100)), WIDE, flags);
         };
-        for indirect_writer in [false, true] {
+        // The uncounted path reads the GPU-written argument through a
+        // new encoder. Exercise the fence with both scoped and global barriers.
+        for (indirect_writer, uncounted) in [(false, false), (true, false), (false, true), (true, true)] {
             let words = memory.words();
             words[..3].copy_from_slice(&[1, 1, 1]);
             words[0x100 / 4] = 1;
@@ -1536,14 +1585,26 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
             } else {
                 s.dispatch_with_flags(pipeline.handle, pipeline.threads, (0, 0), &generated, [1, 1, 1], flags);
             }
-            indirect(&mut s, GENERATED, &counter);
+            if uncounted {
+                if indirect_writer {
+                    s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[w.handle]);
+                } else {
+                    s.barrier();
+                }
+                let what = stream::Indirect::Dispatch {
+                    pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter,
+                };
+                s.indirect_with_flags(what, (w.handle, GENERATED), 16, 1, None, WIDE, flags);
+            } else {
+                indirect(&mut s, GENERATED, &counter);
+            }
             let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
             assert_eq!(m.errors(), 0, "a command buffer ended in an error");
             assert_eq!(
                 memory.words()[0x200 / 4],
                 2,
-                "clamping must read the arguments written by the GPU (flags {flags:#x}, indirect writer {indirect_writer})"
+                "GPU-generated argument mismatch (flags {flags:#x}, indirect writer {indirect_writer}, uncounted {uncounted})"
             );
         }
     }
@@ -3751,6 +3812,39 @@ fn mlock_pins_and_unpins_memory_across_metal_wrap_handoff() {
     );
     assert_eq!(memory.words()[0], 0x1234_5678, "memory contents preserved across mlock/wrap/munlock");
     m.release(wrapped.handle);
+}
+
+/// A standalone clear becomes a load-action clear at a different MRT slot.
+/// Keep the other slot's own clear and preserve integer conversion exactly.
+#[test]
+fn adjacent_color_clear_preserves_reordered_mrt_values() {
+    let Some(m) = bridge("adjacent_color_clear_preserves_reordered_mrt_values") else { return };
+    let make = || {
+        m.texture(TextureArgs {
+            kind: 2, format: format::mtl::RGBA8_UINT, width: 7, height: 3, usage: 1 | 4, storage: 0,
+            ..Default::default()
+        }).expect("integer color target")
+    };
+    let (a, b) = (make(), make());
+    let clear = stream::Attachment { texture: a.handle, load: 1, ..Default::default() };
+    let other = stream::Attachment { texture: b.handle, ..clear };
+    let mut s = Stream::default();
+    s.pass(&[(clear, [1.5, 2.5, 300.0, -1.0])], None, None, (7, 3), 1, 1);
+    s.end_pass();
+    s.pass(
+        &[(other, [9.0, 7.0, 5.0, 3.0]), (stream::Attachment { load: 0, ..clear }, [0.0; 4])],
+        None, None, (7, 3), 1, 1,
+    );
+    s.end_pass();
+    let serial = m.submit(&mut s).expect("submit MRT clear");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    for (target, expected) in [(a, [2, 2, 255, 0]), (b, [9, 7, 5, 3])] {
+        let mut pixels = [0u8; 7 * 3 * 4];
+        m.texture_region(target.handle, false, (7, 3), pixels.as_mut_ptr(), 7 * 4);
+        assert!(pixels.chunks_exact(4).all(|p| p == expected));
+        m.release(target.handle);
+    }
 }
 
 /// D3D11.3 functional spec 5.2.3.1: a render target of a UINT or SINT format

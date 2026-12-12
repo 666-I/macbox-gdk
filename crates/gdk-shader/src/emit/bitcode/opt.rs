@@ -21,7 +21,7 @@
 //!   condition was made of (both terms of an `and` that held, the opposite
 //!   comparison). The lowering branches on a lane's condition and then
 //!   guards each instruction behind the branch with the same condition.
-//! - [`LOADS`]: within a block, a read of the same place as an earlier read
+//! - [`LOADS`]: within straight-line code, a read of the same place as an earlier read
 //!   gives that one's result while no store, atomic, barrier or other call
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
@@ -92,7 +92,7 @@ pub const FOLD: u32 = 2;
 pub const REUSE: u32 = 4;
 /// What a branch taken says about its condition.
 pub const FACTS: u32 = 8;
-/// One read for one place within a block, while nothing is stored.
+/// One read per place along an unconditional chain, until a store.
 pub const LOADS: u32 = 16;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
@@ -522,6 +522,37 @@ impl Module {
                     (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
                     (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
                     _ => {}
+                }
+                // Canonicalize unsigned page/stride arithmetic before CSE.
+                // Keep signed division, zero divisors and floating point intact.
+                if let Some(k) = kb
+                    && k.is_power_of_two()
+                    && matches!(op, Bin::UDiv | Bin::URem)
+                {
+                    let (op, value) = if op == Bin::UDiv {
+                        (Bin::LShr, u64::from(k.trailing_zeros()))
+                    } else {
+                        (Bin::And, k - 1)
+                    };
+                    let constant = self.k(ty, bits, value);
+                    self.insts[i as usize].op = Op::Bin(op, a, constant);
+                    *changed = true;
+                    return self.simplify(i, changed);
+                }
+                // A logical shift and its inverse just clear one end of the word.
+                // Expose the same mask used by explicit address alignment.
+                if let Some(k) = kb
+                    && k < u64::from(bits)
+                    && let V::Inst(inner) = a
+                    && let Op::Bin(first, x, amount) = self.insts[inner as usize].op
+                    && amount == b
+                    && matches!((first, op), (Bin::LShr, Bin::Shl) | (Bin::Shl, Bin::LShr))
+                {
+                    let m = if op == Bin::Shl { all << k } else { all >> k };
+                    let constant = self.k(ty, bits, m);
+                    self.insts[i as usize].op = Op::Bin(Bin::And, x, constant);
+                    *changed = true;
+                    return self.simplify(i, changed);
                 }
                 // Reassociate `(x op k1) op k2` -> `x op (k1 op k2)` for associative integer ops.
                 if let Some(y) = kb
@@ -1167,8 +1198,10 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::default();
-        // The reads of the block being walked since its last store.
+        // Carry reads only across a forced edge, with no possible sibling,
+        // reconvergence or loop entry. The active lanes also stay identical.
         let mut read: HashMap<Key, V> = HashMap::default();
+        let mut fallthrough = None;
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1209,7 +1242,13 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
-            read.clear();
+            if fallthrough != Some(b) || tree.preds[b].len() != 1 || b == 0 {
+                read.clear();
+            }
+            fallthrough = match self.blocks[b].term {
+                Some(Term::Br(to)) => Some(to),
+                _ => None,
+            };
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
@@ -1276,8 +1315,7 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // Only reads reached with the same lanes and no intervening write.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
@@ -1640,6 +1678,62 @@ mod tests {
         let minus4 = m.i32(-4i32 as u32);
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
+        m.write();
+    }
+
+    #[test]
+    fn unsigned_address_forms_share_masks_and_shifts() {
+        for shift in [0, 1, 4, 16, 31] {
+            let Kit { mut m, b, writes, .. } = kit();
+            let ty = m.int(32);
+            let fty = m.func_ty(ty, vec![ty, ty]);
+            let input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+            let zero = m.i32(0);
+            let x = m.call(b, input, vec![zero, zero]);
+            let power = m.i32(1u32 << shift);
+            let amount = m.i32(shift);
+            let low = m.i32((1u32 << shift) - 1);
+            let high = m.i32(u32::MAX << shift);
+            let quotient = m.bin(b, Bin::UDiv, x, power);
+            let remainder = m.bin(b, Bin::URem, x, power);
+            let down = m.bin(b, Bin::LShr, x, amount);
+            let aligned = m.bin(b, Bin::Shl, down, amount);
+            let explicit_low = m.bin(b, Bin::And, x, low);
+            let explicit_high = m.bin(b, Bin::And, x, high);
+            let up = m.bin(b, Bin::Shl, x, amount);
+            let truncated = m.bin(b, Bin::LShr, up, amount);
+            let bottom = m.i32(u32::MAX >> shift);
+            let explicit_bottom = m.bin(b, Bin::And, x, bottom);
+            for args in [[quotient, down], [remainder, explicit_low], [aligned, explicit_high], [truncated, explicit_bottom]] {
+                m.call(b, writes, args.to_vec());
+            }
+            m.terminate(b, Term::Ret);
+            let inputs = [0, 1, 0x8765_4321, u32::MAX];
+            let before = inputs.map(|v| run(&m, &[v]));
+            m.optimise(ALL);
+            assert_eq!(before, inputs.map(|v| run(&m, &[v])));
+            assert!(stores(&m, b).iter().all(|args| args[0] == args[1]));
+            m.write();
+        }
+    }
+
+    #[test]
+    fn unconditional_edges_reuse_reads_until_a_write() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let next = m.new_block();
+        m.terminate(b, Term::Br(next));
+        let y = m.call(next, reads, vec![one, one]);
+        m.call(next, writes, vec![x, y]);
+        let end = m.new_block();
+        m.terminate(next, Term::Br(end));
+        let z = m.call(end, reads, vec![one, one]);
+        m.call(end, writes, vec![x, z]);
+        m.terminate(end, Term::Ret);
+        m.optimise(LOADS);
+        assert_eq!(stores(&m, next), [[x, x]]);
+        assert_eq!(stores(&m, end), [[x, z]]);
         m.write();
     }
 
@@ -2021,7 +2115,9 @@ mod tests {
                                     Bin::Shl => x << y,
                                     Bin::LShr => x >> y,
                                     Bin::AShr => (signed(bits, x) >> y) as u64,
-                                    _ => panic!("no divisions here"),
+                                    Bin::UDiv => x / y,
+                                    Bin::URem => x % y,
+                                    _ => panic!("no signed divisions here"),
                                 };
                                 r & mask(bits)
                             }

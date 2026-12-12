@@ -710,9 +710,9 @@ static u64 completed_serial(void)
 static int metal_stats = -1;
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
-    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged;
+    u64 compute_enc, render_enc, blit_enc, render_pipelined, render_merged, color_folds;
     u64 dispatches, draws, mesh_draws;
-    u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls;
+    u64 ind_c_batches, ind_c_calls, ind_c_u1, ind_r_batches, ind_r_calls, ind_geometry, ind_mesh, fence_runs, icb_slots, icb_batches, mesh_calls, mesh_single;
     u64 barriers_c, barriers_c_imp, barriers_c_narrow, barriers_c_res, barriers_c_skip, barriers_r, sync_depth, clear_uav, res_commits;
     u64 res_commit_ns;
     u64 enc_cpu_ns;
@@ -795,9 +795,14 @@ enum {
     GPROF_REND_COLOR = 7,
     GPROF_BLIT_SDEPTH = 8,
     GPROF_BLIT_OTHER  = 9,
-    GPROF_CB_WALL_NS  = 10,
-    GPROF_MFX_WALL_NS = 11,
-    GPROF_BUCKETS     = 12,
+    // Disjoint classes of whole color encoders. These subdivide COLOR.
+    GPROF_COLOR_INDIRECT = 10,
+    GPROF_COLOR_MESH = 11,
+    GPROF_COLOR_DIRECT = 12,
+    GPROF_COLOR_OTHER = 13,
+    GPROF_CB_WALL_NS  = 14,
+    GPROF_MFX_WALL_NS = 15,
+    GPROF_BUCKETS     = 16,
     GPROF_MAX_SAMPLES = 8192,
     GPROF_MAX_RECS    = 4096,
     GPROF_SLOTS       = 32,
@@ -806,9 +811,11 @@ enum {
     GPROF_RHOT_MAX    = 64,
 };
 
+enum { RPROF_DEPTH = 1, RPROF_INDIRECT = 2, RPROF_MESH = 4, RPROF_DIRECT = 8 };
+
 struct gprof_rec {
     uint16_t kind;   // 0=compute, 1=render, 2=blit
-    uint16_t flags;  // compute: 1=title 2=clamp 4=aux; render: 1=depth_only; blit: 1=sdepth 2=other
+    uint16_t flags;  // compute: 1=title 2=clamp 4=aux; render: RPROF_*; blit: 1=sdepth 2=other
     uint16_t s0, s1, s2, s3;
     uint16_t rw, rh;
     uint32_t disps;  // compute: total dispatches / indirect records in this encoder
@@ -1038,8 +1045,8 @@ static void stats_maybe_report_locked(void)
     double hud_avg = gstats.hud_samples ? (gstats.hud_fps_sum / (double)gstats.hud_samples) : -1.0;
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
-            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
-            "bar(c=%.1f+%.1f/n=%.1f/r=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f res_commit=%.2f(%.2fms) "
+            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) igeom=%.1f imesh=%.1f "
+            "bar(c=%.1f+%.1f/n=%.1f/r=%.1f/s=%.1f r=%.1f) sdepth=%.1f clruav=%.1f rpipe=%.1f rmerge=%.1f cfold=%.1f fence_runs=%.1f mesh_icb=%.1f/%.1f mesh_calls=%.1f/single=%.1f res_commit=%.2f(%.2fms) "
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
@@ -1048,9 +1055,10 @@ static void stats_maybe_report_locked(void)
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
             gstats.ind_c_batches / f, gstats.ind_c_calls / f, gstats.ind_c_u1 / f,
-            gstats.ind_r_batches / f, gstats.ind_r_calls / f,
+            gstats.ind_r_batches / f, gstats.ind_r_calls / f, gstats.ind_geometry / f, gstats.ind_mesh / f,
             gstats.barriers_c / f, gstats.barriers_c_imp / f, gstats.barriers_c_narrow / f, gstats.barriers_c_res / f, gstats.barriers_c_skip / f, gstats.barriers_r / f,
-            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f,
+            gstats.sync_depth / f, gstats.clear_uav / f, gstats.render_pipelined / f, gstats.render_merged / f, gstats.color_folds / f, gstats.fence_runs / f,
+            gstats.icb_batches / f, gstats.icb_slots / f, gstats.mesh_calls / f, gstats.mesh_single / f,
             gstats.res_commits / f, (gstats.res_commit_ns * 1e-6) / f,
             (gstats.enc_cpu_ns * 1e-6) / f, (gap_ns * 1e-6) / f,
             gap_n02 / f, gap_n2 / f, gap_max * 1e-6,
@@ -1125,6 +1133,9 @@ static void stats_maybe_report_locked(void)
                     "| rend(vtx=%.2f frag=%.2f depth=%.2f color=%.2f) | blit(sdepth=%.2f other=%.2f) | enc_sum=%.2f%s\n",
                     gstats.frames, cb_ms, mfx_ms, ct, cc, cm, ca, rv, rf, rd, rc, bs, bo, enc_sum,
                     dropped ? " [SAMPLES_CAPPED]" : "");
+            fprintf(stderr, "macbox_metal: color_ms/frame (encoder classes): indirect=%.2f mesh=%.2f direct=%.2f other=%.2f\n",
+                    raw[GPROF_COLOR_INDIRECT] * to_ms, raw[GPROF_COLOR_MESH] * to_ms,
+                    raw[GPROF_COLOR_DIRECT] * to_ms, raw[GPROF_COLOR_OTHER] * to_ms);
             static struct gprof_chot csnap[GPROF_CHOT_MAX];
             static struct gprof_rhot rsnap[GPROF_RHOT_MAX];
             u64 cn = 0, rn = 0;
@@ -5640,6 +5651,106 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+// One SIMD group per batch, preserving order across and within tiles.
+// The range is written on the GPU. Slots past its end are never executed.
+// MeshJob overlays clamp_job: mesh jobs do not use widest or vertices.
+static const char *MESH_ICB_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct Commands { command_buffer list [[id(0)]]; };\n"
+    "struct MeshJob {\n"
+    "    ulong input, count;\n"
+    "    uint offset, kind, stride, records, counted, xy, z, first;\n"
+    "};\n"
+    "kernel void encode_mesh(device const MeshJob *jobs [[buffer(0)]],\n"
+    "                        device uchar *base [[buffer(1)]],\n"
+    "                        constant Commands &commands [[buffer(2)]],\n"
+    "                        constant uint &single [[buffer(3)]],\n"
+    "                        uint tid [[thread_position_in_grid]],\n"
+    "                        uint lane [[thread_index_in_simdgroup]]) {\n"
+    "    MeshJob r = jobs[single ? tid : tid / 32];\n"
+    "    if (r.kind != 3 || !r.first) return;\n"
+    "    uint start = r.first - 1, n = 0;\n"
+    "    device const uint *xyz = (device const uint *)(base + r.offset);\n"
+    "    uint3 threads = uint3(r.xy & 65535u, r.xy >> 16, r.z);\n"
+    // When every eligible job has one record, use a lane per job. Keep
+    // separate ranges because consecutive calls can have distinct bindings.
+    "    if (r.records == 1) {\n"
+    "        if (!single && lane) return;\n"
+    "        uint x = xyz[0];\n"
+    "        render_command cmd(commands.list, start);\n"
+    "        cmd.reset();\n"
+    "        if (x) cmd.draw_mesh_threadgroups(uint3(x, 1, 1), uint3(1), threads);\n"
+    "        return;\n"
+    "    }\n"
+    "    for (uint i = 0; i < r.records; i += 32) {\n"
+    "        uint x = i + lane < r.records ? xyz[(i + lane) * 3] : 0;\n"
+    "        uint live = x != 0;\n"
+    "        uint pos = simd_prefix_exclusive_sum(live);\n"
+    "        if (live) {\n"
+    "            render_command cmd(commands.list, start + n + pos);\n"
+    "            cmd.reset();\n"
+    "            cmd.draw_mesh_threadgroups(uint3(x, 1, 1), uint3(1), threads);\n"
+    "        }\n"
+    "        n += simd_sum(live);\n"
+    "    }\n"
+    "    if (lane == 0) *(device uint2 *)(base + r.offset - 16) = uint2(start, n);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> mesh_icb_pipeline(void)
+{
+    static dispatch_once_t once;
+    static id<MTLComputePipelineState> pipeline;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MACBOX_METAL_MESH_ICB");
+        if (!v || atoi(v) != 1) return;
+        if (![device supportsFamily:MTLGPUFamilyApple7] || device.argumentBuffersSupport != MTLArgumentBuffersTier2) {
+            fprintf(stderr, "macbox_metal: mesh ICB unavailable on this device\n");
+            return;
+        }
+        NSError *error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(MESH_ICB_SOURCE) options:nil error:&error];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"encode_mesh"];
+        if (fn) pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
+        if (pipeline.threadExecutionWidth != 32) pipeline = nil;
+        if (!pipeline) fprintf(stderr, "macbox_metal: mesh ICB unavailable: %s\n",
+                               error.localizedDescription.UTF8String ?: "unsupported SIMD width");
+    });
+    return pipeline;
+}
+
+// Only plain mesh draws share every binding across records. Geometry
+// emulation changes its object and mesh arguments on every draw.
+static int mesh_icb_job(const u64 *o)
+{
+    return o[0] == 3 && o[1] && o[4] && o[4] <= 16384 &&
+        o[8] && o[8] <= 1024 && o[9] && o[9] <= 1024 && o[10] && o[10] <= 1024;
+}
+
+// Called under the submit lock. Reuse an ICB only with the corresponding
+// completed scratch slot. Cap total retained command capacity across slots.
+static id<MTLIndirectCommandBuffer> mesh_icb_for_slot(int slot, u64 records)
+{
+    static id<MTLIndirectCommandBuffer> pool[32];
+    static u64 capacity[32], total;
+    if (slot < 0 || !records || records > 16384) return nil;
+    if (capacity[slot] < records) {
+        u64 want = (records + 255) & ~255ull;
+        if (total - capacity[slot] + want > 65536) return nil;
+        MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeDrawMeshThreadgroups;
+        desc.inheritPipelineState = YES;
+        desc.inheritBuffers = YES;
+        id<MTLIndirectCommandBuffer> icb = [device newIndirectCommandBufferWithDescriptor:desc
+            maxCommandCount:want options:MTLResourceStorageModePrivate];
+        if (!icb) return nil;
+        total = total - capacity[slot] + want;
+        capacity[slot] = want;
+        pool[slot] = icb;
+    }
+    return pool[slot];
+}
+
 // A guest can reuse an RGB10A2 pipeline with an RG11B10 or RGBA8 RTV.
 // Metal encodes fragment outputs according to the pipeline's attachment format.
 static char rgb10_descriptor_key, rg11_pipeline_key, rgba8_pipeline_key;
@@ -5810,6 +5921,7 @@ static NTSTATUS make_graphics(void *p)
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
                 descriptor = d;
                 d.meshFunction = first;
+                d.supportIndirectCommandBuffers = mesh_icb_pipeline() != nil;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
@@ -5848,6 +5960,13 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
+                    if (!pipeline && d.supportIndirectCommandBuffers) {
+                        // Keep the ordinary draw path for incompatible pipelines.
+                        d.supportIndirectCommandBuffers = NO;
+                        pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
+                            return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                        });
+                    }
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
@@ -6176,6 +6295,33 @@ static id<MTLComputePipelineState> detile_pipeline_kind(int batched)
     return made[batched ? 1 : 0];
 }
 
+// Keep larger completed buffers available for later requests in the same submission.
+static int scratch_best_fit(id<MTLBuffer> __strong *ring, const u64 *serials, int count,
+                            u64 bytes, u64 done)
+{
+    int best = -1;
+    u64 smallest = UINT64_MAX;
+    for (int i = 0; i < count; i++) {
+        if (serials[i] > done || !ring[i]) continue;
+        u64 size = ring[i].length;
+        if (size >= bytes && size < smallest) {
+            best = i;
+            smallest = size;
+            if (size == bytes) break;
+        }
+    }
+    return best;
+}
+
+// One flattened group per tile. Balance the rows so crossing the width
+// limit by one tile does not dispatch an entire extra row of idle groups.
+static struct detile_batch_meta detile_grid(uint32_t jobs, uint32_t tiles, uint32_t *rows)
+{
+    *rows = 1u + (tiles - 1u) / 65535u;
+    uint32_t width = 1u + (tiles - 1u) / *rows;
+    return (struct detile_batch_meta){ jobs, tiles, width, 0 };
+}
+
 static u64 detile_ring_serial[16];
 static __strong id<MTLBuffer> detile_ring_buf[16];
 static u64 detile_jobs_serial[16];
@@ -6183,13 +6329,10 @@ static __strong id<MTLBuffer> detile_jobs_buf[16];
 
 static id<MTLBuffer> acquire_detile_pool(id<MTLBuffer> __strong *ring, u64 *ser, u64 bytes, u64 min_bytes, MTLResourceOptions opts, u64 done_serial, u64 reserve_serial, int *out_slot)
 {
-    *out_slot = -1;
-    for (int i = 0; i < 16; i++) {
-        if (ring[i] && ser[i] <= done_serial && ring[i].length >= bytes) {
-            ser[i] = reserve_serial;
-            *out_slot = i;
-            return ring[i];
-        }
+    *out_slot = scratch_best_fit(ring, ser, 16, bytes, done_serial);
+    if (*out_slot >= 0) {
+        ser[*out_slot] = reserve_serial;
+        return ring[*out_slot];
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < min_bytes) want = min_bytes;
@@ -6316,10 +6459,52 @@ static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
 static const u64 K_DISPATCH_READ_TYPED = 1ull << 36;
 static const u64 K_DISPATCH_WRITE_TYPED = 1ull << 37;
 
+// A fence between encoders already orders every resource. Only consume a
+// run of barriers if the next operation necessarily starts a fresh encoder.
+// In particular a render pass can dispatch clamp/expansion work first.
+static u64 compute_fence_run(const u64 *w, u64 n, int direct_mode, int wrote,
+                             int saw_buffer_barrier, int render_prework)
+{
+    u64 at = 0;
+    while (at < n && (w[at] & 0xffff) == K_BARRIER) {
+        u64 len = (w[at] >> 16) & 0xffff;
+        if (!len || len > 9 || len > n - at) return 0;
+        if (!(w[at] & K_BARRIER_NO_IND)) saw_buffer_barrier = 1;
+        at += len;
+    }
+    if (at == n) return at;
+    u64 len = (w[at] >> 16) & 0xffff;
+    if (len > n - at) return 0;
+    switch (w[at] & 0xffff) {
+    case K_UPLOAD: case K_DOWNLOAD: return len == 14 ? at : 0;
+    case K_COPY_TEXTURE: return len == 16 ? at : 0;
+    case K_PASS: return !render_prework && len == 53 ? at : 0;
+    case K_INDIRECT:
+        // Exactly the buffer-barrier split in the single dispatch path.
+        // Counted, multi-record and render work may need a clamp first.
+        return (direct_mode == 2 || direct_mode == 3) && wrote && saw_buffer_barrier
+            && len == 17 && w[at + 1] == 2 && w[at + 2] && w[at + 5] == 1
+            && !w[at + 6] ? at : 0;
+    default: return 0;
+    }
+}
+
 static int dispatch_may_write_buffers(u64 header)
 {
     return !(header & K_DISPATCH_HAS_WRITE_MASK)
         || (header & (K_DISPATCH_WRITE_BUF | K_DISPATCH_WRITE_TYPED));
+}
+
+// Dispatch and mesh consume only xyz. Keep the five-word draw layout
+// (also used by rectangle expansion) and both parts of geometry records.
+static u64 clamp_record_bytes(u64 kind)
+{
+    return kind >= 4 ? 32 : (kind == 2 || kind == 3) ? 12 : 20;
+}
+
+static int direct_dispatch(const u64 *o, int mode)
+{
+    return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
 }
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -6330,7 +6515,7 @@ static int dispatch_may_write_buffers(u64 header)
 // (x groups, one in y and z), and a budget of 2^27 vertex instances or
 // threads per command buffer past which records run empty. Records past
 // the count run empty too. The clamped records go to the command buffer's
-// scratch, 20 bytes each (a budget word first); indirect draws are clamped
+// scratch (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
@@ -6354,7 +6539,7 @@ static const char *CLAMP_SOURCE =
     "    } else {\n"
     "        g = uint3(min(g.x, 65535u), 1u, 1u);\n"
     "    }\n"
-    "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
+    "    d[0] = g.x; d[1] = g.y; d[2] = g.z;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
     "}\n"
     "struct ClampJob {\n"
@@ -6371,13 +6556,11 @@ static const char *CLAMP_SOURCE =
     "    device const uint *count = (device const uint *)r.count_gpu;\n"
     "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
     "    threadgroup uint sg_sums[2];\n"
-    "    threadgroup uint sg_big[2];\n"
-    "    threadgroup uint costs_fb[64];\n"
     "    threadgroup uint tile_left;\n"
     "    threadgroup uint tile_mode;\n"
     "    threadgroup uint sg_spent[2];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
-    "    uint words = r.kind >= 4 ? 8u : 5u;\n"
+    "    uint words = r.kind >= 4 ? 8u : r.kind >= 2 ? 3u : 5u;\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
@@ -6387,26 +6570,18 @@ static const char *CLAMP_SOURCE =
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
     "        if (tile * 64 >= walked) continue;\n"
-    "        bool big = simd_any(cost >= (1u << 26));\n"
-    "        uint p_sg = big ? 0u : simd_prefix_inclusive_sum(cost);\n"
-    "        if (big) costs_fb[lane] = cost;\n"
-    "        if (sl == 31) { sg_sums[sg] = p_sg; sg_big[sg] = big ? 1u : 0u; }\n"
+    // A draw or dispatch costs at most 2^26, a mesh less than 2^23.
+    // Even 32 maximum costs fit a uint. Widen before combining SIMD groups.
+    "        uint p_sg = simd_prefix_inclusive_sum(cost);\n"
+    "        if (sl == 31) sg_sums[sg] = p_sg;\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (lane == 0) {\n"
     "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
     "            uint left = (1u << 27) - min(used, 1u << 27);\n"
     "            tile_left = left;\n"
-    "            if (sg_big[0] || sg_big[1]) {\n"
-    "                tile_mode = 2u;\n"
-    "            } else {\n"
-    "                ulong total = (ulong)sg_sums[0] + (ulong)sg_sums[1];\n"
-    "                if (total <= (ulong)left) {\n"
-    "                    tile_mode = 0u;\n"
-    "                    if (total > 0) atomic_fetch_add_explicit(budget, (uint)total, memory_order_relaxed);\n"
-    "                } else {\n"
-    "                    tile_mode = 1u;\n"
-    "                }\n"
-    "            }\n"
+    "            ulong total = (ulong)sg_sums[0] + (ulong)sg_sums[1];\n"
+    "            tile_mode = total > (ulong)left ? 1u : 0u;\n"
+    "            if (total && !tile_mode) atomic_fetch_add_explicit(budget, (uint)total, memory_order_relaxed);\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (tile_mode == 1u) {\n"
@@ -6423,22 +6598,6 @@ static const char *CLAMP_SOURCE =
     "            if (lane == 0) {\n"
     "                uint spent = max(sg_spent[0], sg_spent[1]);\n"
     "                if (spent > 0) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
-    "            }\n"
-    "        } else if (tile_mode == 2u) {\n"
-    "            if (!big) costs_fb[lane] = cost;\n"
-    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "            if (lane == 0) {\n"
-    "                uint left = tile_left;\n"
-    "                uint spent = 0;\n"
-    "                for (uint i = 0; i < 64; i++) {\n"
-    "                    if (costs_fb[i] > left) { costs_fb[i] = 0xffffffffu; left = 0; } else { left -= costs_fb[i]; spent += costs_fb[i]; }\n"
-    "                }\n"
-    "                if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
-    "            }\n"
-    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "            if (costs_fb[lane] == 0xffffffffu) {\n"
-    "                d[0] = 0;\n"
-    "                if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
     "            }\n"
     "        }\n"
     "    }\n"
@@ -6487,13 +6646,8 @@ static id<MTLBuffer> acquire_private_scratch(
     __strong id<MTLBuffer> *ring, u64 *serials, int cap_slots,
     u64 bytes, u64 done_serial, int *out_slot)
 {
-    *out_slot = -1;
-    for (int i = 0; i < cap_slots; i++) {
-        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes) {
-            *out_slot = i;
-            return ring[i];
-        }
-    }
+    *out_slot = scratch_best_fit(ring, serials, cap_slots, bytes, done_serial);
+    if (*out_slot >= 0) return ring[*out_slot];
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want
@@ -6972,6 +7126,26 @@ struct clamp_job {
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
+// The diagnostic owns its scratch until completion. A pooled buffer may
+// already be reused after the event signal, before the handler runs.
+static void report_mesh_activity(id<MTLBuffer> scratch, NSData *samples)
+{
+    const struct clamp_job *jobs = samples.bytes;
+    u64 slots = 0, active = 0, groups = 0;
+    for (NSUInteger j = 0; j < samples.length / sizeof(*jobs); j++) {
+        if (jobs[j].kind != 3) continue;
+        const uint32_t *xyz = (const uint32_t *)((const uint8_t *)scratch.contents + jobs[j].out_off);
+        slots += jobs[j].records;
+        for (u64 i = 0; i < jobs[j].records; i++) {
+            uint32_t x = xyz[3 * i];
+            active += x != 0;
+            groups += x;
+        }
+    }
+    if (slots) fprintf(stderr, "macbox_metal: mesh activity slots=%llu active=%llu groups=%llu\n",
+                       (unsigned long long)slots, (unsigned long long)active, (unsigned long long)groups);
+}
+
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
 {
@@ -7041,6 +7215,37 @@ static double integer_clear_value(float v, int is_signed, int bits)
     double f = floor((double)v), d = (double)v - f; // exact for any float
     double r = d > 0.5 ? f + 1.0 : d < 0.5 ? f : (fmod(f, 2.0) == 0.0 ? f : f + 1.0);
     return r < lo ? lo : r > hi ? hi : r;
+}
+
+// A standalone color clear immediately followed by a pass loading the same
+// subresources can initialize those tiles directly. Never cross a barrier,
+// draw, or other command. The source stream stays immutable for replay.
+static int fold_color_clear(const u64 *clear, const u64 *next, u64 *out)
+{
+    if (clear[40] || clear[44] || memcmp(clear + 48, next + 48, 4 * sizeof(u64))) return 0;
+    unsigned used = 0;
+    int dst[8];
+    for (int i = 0; i < 8; ++i) {
+        const u64 *c = clear + 5 * i;
+        if (!c[0]) continue;
+        if (c[2] != 1) return 0; // clear + store
+        int slot = -1;
+        for (int j = 0; j < 8; ++j) {
+            const u64 *n = next + 5 * j;
+            if (n[0] != c[0]) continue;
+            if (slot >= 0 || (used & (1u << j)) || n[1] != c[1] || n[2] != 0) return 0;
+            slot = j;
+        }
+        if (slot < 0) return 0;
+        dst[i] = slot;
+        used |= 1u << slot;
+    }
+    if (!used) return 0;
+    memcpy(out, next, 52 * sizeof(u64));
+    for (int i = 0; i < 8; ++i) {
+        if (clear[5 * i]) memcpy(out + 5 * dst[i] + 2, clear + 5 * i + 2, 3 * sizeof(u64));
+    }
+    return 1;
 }
 
 static MTLClearColor make_clear_color(MTLPixelFormat fmt, u64 w0, u64 w1)

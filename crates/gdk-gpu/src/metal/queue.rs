@@ -42,6 +42,19 @@ struct Owed {
     shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
 }
 
+impl Owed {
+    // Both worker coalescing and same-serial completion must retain every GPU dependency.
+    fn append(&mut self, other: Self) {
+        self.writes.extend(other.writes);
+        self.signals.extend(other.signals);
+        self.pending_ids.extend(other.pending_ids);
+        self.segments.extend(other.segments);
+        self.pins.extend_from(other.pins);
+        self.staging.extend(other.staging);
+        self.shadows.extend(other.shadows);
+    }
+}
+
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
 /// FIFO command queue but not yet paid to CPU memory / `crate::fence`.
 /// Visible only to `pump`'s GPU-to-GPU dependency checks so dependent work
@@ -628,13 +641,7 @@ fn pump(s: &mut State) -> u32 {
 fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
     match owed.back_mut() {
         Some((s, last)) if *s == serial => {
-            last.writes.extend(o.writes);
-            last.signals.extend(o.signals);
-            last.pending_ids.extend(o.pending_ids);
-            last.segments.extend(o.segments);
-            last.pins.extend_from(o.pins);
-            last.staging.extend(o.staging);
-            last.shadows.extend(o.shadows);
+            last.append(o);
         }
         _ => owed.push_back((serial, o)),
     }
@@ -1001,19 +1008,19 @@ fn workers() {
                         q = SUBMIT_CV.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, stream, staging }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. })
                                 if !words.is_empty() && stream.words().len().saturating_add(words.len()) <= MAX_MERGED_WORDS) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed, .. }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, words, mut keep_bytes, mut owed, .. }) = q.pop_front() else {
                                 unreachable!()
                             };
                             // The upload blit closes and signals its own fence;
                             // the following compute or render encoder already waits on it.
-                            let up = stream.sealed();
-                            let mut combined = Vec::with_capacity(up.len() + words.len());
-                            combined.extend_from_slice(up);
-                            combined.extend_from_slice(&words);
+                            let (combined, bytes) = stream.into_prefixed_batch(words);
+                            if !bytes.is_empty() {
+                                keep_bytes.push(bytes);
+                            }
                             owed.staging.extend(staging);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, is_compute: false }
                         }
@@ -1044,12 +1051,7 @@ fn workers() {
                                     words.push(JOIN_BARRIER);
                                     words.extend_from_slice(&next_words);
                                     keep_bytes.extend(next_keep);
-                                    owed.writes.extend(next_owed.writes);
-                                    owed.signals.extend(next_owed.signals);
-                                    owed.pending_ids.extend(next_owed.pending_ids);
-                                    owed.segments.extend(next_owed.segments);
-                                    owed.pins.extend_from(next_owed.pins);
-                                    owed.staging.extend(next_owed.staging);
+                                    owed.append(next_owed);
                                 }
                                 // Uploads run on the graphics queue, not an independent
                                 // compute queue. Appending a blit keeps its ordering fence.
@@ -1272,6 +1274,18 @@ mod tests {
 
         // Following non-empty segment without a barrier emits none.
         assert!(!step_barrier(any_commands, &mut pending, false, true));
+    }
+
+    #[test]
+    fn merged_batches_retain_shadow_views_until_completion() {
+        let view = crate::descriptor::metal::test_live_shadow(0x10000, 0);
+        crate::descriptor::metal::test_remove_live_shadow(&view);
+        let weak = Arc::downgrade(&view);
+        let mut batch = Owed::default();
+        batch.append(Owed { shadows: vec![view], ..Default::default() });
+        assert!(weak.upgrade().is_some());
+        drop(batch);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
