@@ -266,6 +266,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipeline TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merge consecutive compatible render passes. |
 | `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Direct dispatch for single-record uncounted indirect compute (`3`: barrier-only fence split, `2`: dirty+pipe-switch fence split, `1`: no fence split, `0`: off). |
+| `MACBOX_METAL_SHARED_ORDER` | `0`, `1` | `0` | `1` orders command buffers on the queue by waiting on the shared event, as before. By default they wait on a plain event, which leaves no GPU idle time between them; a GPU fault then switches to the shared event. |
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |

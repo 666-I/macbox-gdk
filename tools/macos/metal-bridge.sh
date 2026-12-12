@@ -164,6 +164,40 @@ static int bump_shared_event(id<MTLSharedEvent> ev, u64 target)
     os_unfair_lock_unlock(&shared_event_lock);
     return bumped;
 }
+// Command buffers on `queue` wait for the one before through
+// `queue_order_fast`, a plain MTLEvent: a wait on the MTLSharedEvent leaves
+// the GPU idle between command buffers (about 75 us each), a wait on a
+// plain event does not. Both are signalled. A plain event cannot be set from
+// the CPU, so a command buffer that faults releases its waiters through a
+// command buffer on `order_recovery_queue`, and from then on the waits use
+// `queue_order_event`. `MACBOX_METAL_SHARED_ORDER=1` waits on it always.
+static id<MTLEvent> queue_order_fast;
+static id<MTLCommandQueue> order_recovery_queue;
+static _Atomic int order_fault_seen;
+static inline void order_wait(id<MTLCommandBuffer> cb, u64 seq)
+{
+    if (queue_order_fast && !atomic_load_explicit(&order_fault_seen, memory_order_acquire))
+        [cb encodeWaitForEvent:queue_order_fast value:seq];
+    else
+        [cb encodeWaitForEvent:queue_order_event value:seq];
+}
+static inline void order_signal(id<MTLCommandBuffer> cb, u64 seq)
+{
+    if (queue_order_fast) [cb encodeSignalEvent:queue_order_fast value:seq];
+    [cb encodeSignalEvent:queue_order_event value:seq];
+}
+static int order_release(u64 seq)
+{
+    int bumped = bump_shared_event(queue_order_event, seq);
+    if (!queue_order_fast) return bumped;
+    atomic_store_explicit(&order_fault_seen, 1, memory_order_release);
+    u64 top = queue_order_seq > seq ? queue_order_seq : seq;
+    id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
+    if (!r) return bumped;
+    [r encodeSignalEvent:queue_order_fast value:top];
+    [r commit];
+    return bumped;
+}
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
 static void gpu_error(NSError *e)
 {
@@ -1556,6 +1590,12 @@ static NTSTATUS init(void *p)
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             queue_order_event = [device newSharedEvent];
+            const char *so = getenv("MACBOX_METAL_SHARED_ORDER");
+            if (!(so && so[0] == '1')) {
+                queue_order_fast = [device newEvent];
+                order_recovery_queue = [device newCommandQueue];
+                if (!order_recovery_queue) queue_order_fast = nil;
+            }
             const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
             async_compute_on = (ac && strcmp(ac, "1") == 0);
             if (async_compute_on) {
@@ -3919,7 +3959,7 @@ static NTSTATUS present(void *p)
 
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-async");
                                 if (queue_order_event && queue_order_seq > 0) {
-                                    [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                                    order_wait(cb_interp, queue_order_seq);
                                 }
                                 u64 slot_wait_val = ap_slot_done_val[slot];
                                 if (ap_slot_done_val[slot] > 0) {
@@ -3984,7 +4024,7 @@ static NTSTATUS present(void *p)
                                 ap_slot_done_val[slot] = done_val;
                                 [cb_interp encodeSignalEvent:ap_ready_ev value:ready_val];
                                 u64 fg_qseq = queue_order_event ? ++queue_order_seq : 0;
-                                if (fg_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_qseq];
+                                if (fg_qseq > 0) order_signal(cb_interp, fg_qseq);
 
                                 [fg_retain addObject:fg];
                                 int st_on = stats_enabled();
@@ -3996,7 +4036,7 @@ static NTSTATUS present(void *p)
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         gpu_error(done.error);
-                                        if (fg_qseq > 0) bump_shared_event(queue_order_event, fg_qseq);
+                                        if (fg_qseq > 0) order_release(fg_qseq);
                                         bump_shared_event(ap_ready_ev, ready_val);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4) {
@@ -4182,7 +4222,7 @@ static NTSTATUS present(void *p)
 
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-sync");
                                 if (queue_order_event && queue_order_seq > 0) {
-                                    [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                                    order_wait(cb_interp, queue_order_seq);
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
@@ -4274,14 +4314,14 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 u64 fg_sync_qseq = queue_order_event ? ++queue_order_seq : 0;
-                                if (fg_sync_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_sync_qseq];
+                                if (fg_sync_qseq > 0) order_signal(cb_interp, fg_sync_qseq);
                                 [fg_retain addObject:fg];
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         gpu_error(done.error);
-                                        if (fg_sync_qseq > 0) bump_shared_event(queue_order_event, fg_sync_qseq);
+                                        if (fg_sync_qseq > 0) order_release(fg_sync_qseq);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4) {
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -4336,7 +4376,7 @@ static NTSTATUS present(void *p)
         }
         id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
         if (queue_order_event && queue_order_seq > 0) {
-            [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+            order_wait(commands, queue_order_seq);
         }
         int pres_fence_armed = 0;
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
@@ -4383,7 +4423,7 @@ static NTSTATUS present(void *p)
         render_barrier_pending = 0;
         [encoder endEncoding];
         u64 pres_qseq = queue_order_event ? ++queue_order_seq : 0;
-        if (pres_qseq > 0) [commands encodeSignalEvent:queue_order_event value:pres_qseq];
+        if (pres_qseq > 0) order_signal(commands, pres_qseq);
         int st_on = stats_enabled();
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -4394,7 +4434,7 @@ static NTSTATUS present(void *p)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
                 gpu_error(done.error);
-                if (pres_qseq > 0) bump_shared_event(queue_order_event, pres_qseq);
+                if (pres_qseq > 0) order_release(pres_qseq);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4) {
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
