@@ -3936,17 +3936,20 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 }
 #endif
 
-static void present_fit_rect(
-    id<MTLTexture> src, id<MTLTexture> target,
+// Where a `sw x sh` image lands in a `tw x th` target: the largest centred
+// rectangle that keeps its aspect (the whole target when stretching or when
+// the two already match within a pixel and a half). `*letterboxed` is set when
+// bars remain. Pure, so `fg_down_dims` and the synthetic tests share it.
+static void present_fit_size(
+    NSUInteger sw_px, NSUInteger sh_px, NSUInteger tw_px, NSUInteger th_px, int stretch,
     MTLViewport *vp, MTLScissorRect *sc, int *letterboxed)
 {
-    *vp = (MTLViewport){ 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
-    *sc = (MTLScissorRect){ 0, 0, target.width, target.height };
+    *vp = (MTLViewport){ 0.0, 0.0, (double)tw_px, (double)th_px, 0.0, 1.0 };
+    *sc = (MTLScissorRect){ 0, 0, tw_px, th_px };
     *letterboxed = 0;
-    if (src && !present_stretch_enabled()
-        && src.width > 0 && src.height > 0 && target.width > 0 && target.height > 0) {
-        double sw = (double)src.width, sh = (double)src.height;
-        double tw = (double)target.width, th = (double)target.height;
+    if (!stretch && sw_px > 0 && sh_px > 0 && tw_px > 0 && th_px > 0) {
+        double sw = (double)sw_px, sh = (double)sh_px;
+        double tw = (double)tw_px, th = (double)th_px;
         double scale = fmin(tw / sw, th / sh);
         double vw = floor(sw * scale + 0.5);
         double vh = floor(sh * scale + 0.5);
@@ -3966,6 +3969,14 @@ static void present_fit_rect(
             *letterboxed = 1;
         }
     }
+}
+
+static void present_fit_rect(
+    id<MTLTexture> src, id<MTLTexture> target,
+    MTLViewport *vp, MTLScissorRect *sc, int *letterboxed)
+{
+    present_fit_size(src ? src.width : 0, src ? src.height : 0, target.width, target.height,
+                     present_stretch_enabled(), vp, sc, letterboxed);
 }
 
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
