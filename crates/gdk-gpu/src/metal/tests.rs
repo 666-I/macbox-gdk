@@ -5692,11 +5692,12 @@ fn fg_flow_replaces_outlier_vectors_in_an_unmatched_patch() {
 #[test]
 fn fg_present_orders_fallback_writes_and_prefers_the_title_snapshot() {
     let Some(m) = bridge("fg_present_orders_fallback_writes_and_prefers_the_title_snapshot") else { return };
-    // SAFETY: the entry writes three u64 results and retains no pointers.
-    let mut results = [0u64; 3];
+    // SAFETY: the entry writes four u64 results and retains no pointers.
+    let mut results = [0u64; 4];
     unsafe { m.bridge.call(bridge::Call::FgPresentProbe, &mut results) };
-    let [snapshot_ok, seed_ok, interpolation_ok] = results;
+    let [snapshot_ok, seed_ok, interpolation_ok, mark_ok] = results;
     assert_eq!(snapshot_ok, 1, "frame snapshot priority or history reset failed");
     assert_eq!(seed_ok, 1, "seed blit did not wait for the worker read");
     assert_eq!(interpolation_ok, 1, "interpolation output write did not wait for the worker read");
+    assert_eq!(mark_ok, 1, "generated-frame marker was not exactly the top-left square");
 }

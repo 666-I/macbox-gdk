@@ -5955,7 +5955,46 @@ static int fg_present_wait_probe(int interpolate)
     return saw == before && final == after;
 }
 
-struct fg_present_probe_args { u64 snapshot_ok, seed_ok, interpolation_ok; };
+// Renders the generated-frame marker over a cleared target, after a
+// letterbox viewport and scissor, and checks that exactly the top-left
+// FG_MARK_SIZE square is magenta.
+static int fg_mark_probe(void)
+{
+    if (!device || !queue || !make_present_pipeline() || !fg_mark_pipeline) return 0;
+    const NSUInteger w = 96, h = 64;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td];
+    if (!target) return 0;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!cb || !enc) return 0;
+    [enc setViewport:(MTLViewport){ 16.0, 8.0, 64.0, 48.0, 0.0, 1.0 }];
+    [enc setScissorRect:(MTLScissorRect){ 16, 8, 64, 48 }];
+    fg_mark_draw(enc, target);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+    uint32_t px[96 * 64];
+    [target getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    for (NSUInteger y = 0; y < h; y++) {
+        for (NSUInteger x = 0; x < w; x++) {
+            uint32_t want = (x < FG_MARK_SIZE && y < FG_MARK_SIZE) ? 0xffff00ffu : 0xff000000u;
+            if (px[y * w + x] != want) return 0;
+        }
+    }
+    return 1;
+}
+
+struct fg_present_probe_args { u64 snapshot_ok, seed_ok, interpolation_ok, mark_ok; };
 static NTSTATUS fg_present_probe(void *p)
 {
     struct fg_present_probe_args *a = p;
@@ -5971,6 +6010,7 @@ static NTSTATUS fg_present_probe(void *p)
         a->snapshot_ok = first && title_wins && replace_resets && smaller_title_loses && expires && history_resets;
         a->seed_ok = fg_present_wait_probe(0);
         a->interpolation_ok = fg_present_wait_probe(1);
+        a->mark_ok = fg_mark_probe();
     }
     return 0;
 }

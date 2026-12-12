@@ -2152,7 +2152,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline, fg_mark_pipeline;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -2175,6 +2175,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
     "}\n"
+    "fragment float4 fg_mark_fragment(V v [[stage_in]]) { return float4(1.0, 0.0, 1.0, 1.0); }\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return plane.sample(s, v.uv);\n"
@@ -2308,6 +2309,21 @@ static void fps_overlay_toggle(void)
     int on = !fps_overlay_enabled();
     atomic_store(&fps_overlay_state, on);
     fprintf(stderr, "macbox_metal: fps overlay %s\n", on ? "on" : "off");
+}
+
+// MACBOX_METALFX_FG_MARK=1 draws a solid magenta square in the top-left of
+// every generated frame (never a real one), so window captures can tell them
+// apart. The draw is one scissored triangle after the frame is composed.
+#define FG_MARK_SIZE 24
+static int fg_mark_enabled(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("MACBOX_METALFX_FG_MARK");
+        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    });
+    return on;
 }
 
 static int present_stretch_enabled(void)
@@ -2701,7 +2717,30 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Opaque solid marker for generated frames (MACBOX_METALFX_FG_MARK).
+    d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
+    d.fragmentFunction = [library newFunctionWithName:@"fg_mark_fragment"];
+    d.colorAttachments[0].blendingEnabled = NO;
+    fg_mark_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
+}
+
+// Draws the generated-frame marker into the top-left of `target`, whatever
+// viewport or scissor a letterboxed frame left set. Call it last on a
+// generated frame's encoder, before the encoder ends.
+static void fg_mark_draw(id<MTLRenderCommandEncoder> enc, id<MTLTexture> target)
+{
+    if (!fg_mark_pipeline || !target) return;
+    NSUInteger side = MIN((NSUInteger)FG_MARK_SIZE, MIN(target.width, target.height));
+    [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 }];
+    [enc setScissorRect:(MTLScissorRect){ 0, 0, side, side }];
+    [enc setRenderPipelineState:fg_mark_pipeline];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
+static void fg_mark_encode(id<MTLRenderCommandEncoder> enc, id<MTLTexture> target)
+{
+    if (fg_mark_enabled()) fg_mark_draw(enc, target);
 }
 
 // MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+).
@@ -4698,6 +4737,7 @@ static void *ap_worker_main(void *unused)
                     [ienc setFragmentBytes:&ihud length:sizeof(ihud) atIndex:0];
                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 }
+                fg_mark_encode(ienc, itarget);
                 [ienc endEncoding];
                 track_drawable_gpu(cb1);
                 fgp_watch(d_interp, 1, 0.0);
@@ -5300,6 +5340,7 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentBytes:&ihud length:sizeof(ihud) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
+                                fg_mark_encode(ienc, itarget);
                                 [ienc endEncoding];
 
                                 u64 fg_sync_qseq = queue_order_event ? ++queue_order_seq : 0;
