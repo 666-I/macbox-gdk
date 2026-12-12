@@ -1911,21 +1911,35 @@ fn cold_unresident_enabled() -> bool {
 
 #[inline]
 fn ensure_resident(handle: Handle) {
-    if COLD_OUT_COUNT.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let was_out = COLD_OUT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|m| m.remove(&handle))
-        .is_some();
-    if was_out {
-        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
-        COLD_BACK.fetch_add(1, Ordering::Relaxed);
+    ensure_resident_with(handle, &COLD_OUT, &COLD_OUT_COUNT, &COLD_BACK, |handle| {
         if let Some(m) = super::metal() {
             m.set_resident(handle, true);
         }
+    });
+}
+
+fn ensure_resident_with(
+    handle: Handle,
+    cold_out: &Mutex<Option<std::collections::HashMap<Handle, usize>>>,
+    count: &AtomicUsize,
+    back: &AtomicU64,
+    restore: impl FnOnce(Handle),
+) {
+    if count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = cold_out.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if !map.contains_key(&handle) {
+        return;
+    }
+    // Keep the marker and count visible while Metal is restoring residency.
+    // Another translation must not take the fast path or reuse this handle
+    // until the bridge call has returned.
+    restore(handle);
+    if map.remove(&handle).is_some() {
+        count.fetch_sub(1, Ordering::Release);
+        back.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2007,7 +2021,7 @@ fn cold_unresident_pass(frame: u64) {
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if still_cold && out.insert(h, len).is_none() {
-                COLD_OUT_COUNT.fetch_add(1, Ordering::Relaxed);
+                COLD_OUT_COUNT.fetch_add(1, Ordering::Release);
                 m.set_resident(h, false);
                 added += 1;
             }
@@ -2494,7 +2508,7 @@ pub(crate) fn bury_view(handle: super::Handle) {
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
-    if COLD_OUT_COUNT.load(Ordering::Relaxed) > 0
+    if COLD_OUT_COUNT.load(Ordering::Acquire) > 0
         && COLD_OUT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2502,7 +2516,7 @@ fn bury_wrap(w: &Wrap) {
             .and_then(|m| m.remove(&w.handle))
             .is_some()
     {
-        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        COLD_OUT_COUNT.fetch_sub(1, Ordering::Release);
     }
     bury(w.handle);
 }
@@ -3353,6 +3367,105 @@ pub(crate) fn debug_stats() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ColdFixture {
+        out: Mutex<Option<std::collections::HashMap<Handle, usize>>>,
+        count: AtomicUsize,
+        back: AtomicU64,
+    }
+
+    impl ColdFixture {
+        fn new(handles: &[Handle]) -> Self {
+            Self {
+                out: Mutex::new(Some(handles.iter().map(|&h| (h, 1)).collect())),
+                count: AtomicUsize::new(handles.len()),
+                back: AtomicU64::new(0),
+            }
+        }
+
+        fn ensure(&self, handle: Handle, restore: impl FnOnce(Handle)) {
+            ensure_resident_with(handle, &self.out, &self.count, &self.back, restore);
+        }
+    }
+
+    fn concurrent_cold_restores(second: Handle) {
+        use std::{sync::{Arc, mpsc}, thread, time::Duration};
+        const FIRST: Handle = 1;
+        let handles = if second == FIRST { vec![FIRST] } else { vec![FIRST, second] };
+        let state = Arc::new(ColdFixture::new(&handles));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let first = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.ensure(FIRST, |h| {
+                assert_eq!(h, FIRST);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first restore started");
+        let while_restoring = state.count.load(Ordering::Acquire);
+        let back_while_restoring = state.back.load(Ordering::Relaxed);
+        let second_thread = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                state.ensure(second, |h| { assert_eq!(h, second); });
+                done_tx.send(()).unwrap();
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("second started");
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second_thread.join().unwrap();
+        assert_eq!(while_restoring, handles.len(), "a pending restore must remain counted");
+        assert_eq!(back_while_restoring, 0, "a pending restore is not yet complete");
+        assert!(!returned_early, "another lookup must wait until the restore finishes");
+        assert_eq!(state.count.load(Ordering::Acquire), 0);
+        assert_eq!(state.back.load(Ordering::Relaxed), handles.len() as u64);
+        assert!(state.out.lock().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_cold_restore_of_same_handle_waits() {
+        concurrent_cold_restores(1);
+    }
+
+    #[test]
+    fn concurrent_cold_restore_of_distinct_handles_stays_consistent() {
+        concurrent_cold_restores(2);
+    }
+
+    #[test]
+    fn cold_restore_fast_path_and_unrelated_handle_leave_state_unchanged() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let empty = ColdFixture::new(&[]);
+        let lock = empty.out.lock().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::scope(|s| {
+            let worker = s.spawn(|| {
+                empty.ensure(1, |_| panic!("empty fast path must not restore"));
+                done_tx.send(()).unwrap();
+            });
+            let bypassed_lock = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            drop(lock);
+            worker.join().unwrap();
+            assert!(bypassed_lock, "empty fast path must not acquire the mutex");
+        });
+        assert_eq!(empty.count.load(Ordering::Relaxed), 0);
+        assert_eq!(empty.back.load(Ordering::Relaxed), 0);
+        let one = ColdFixture::new(&[1]);
+        one.ensure(2, |_| panic!("unrelated handle must not restore"));
+        assert_eq!(one.count.load(Ordering::Relaxed), 1);
+        assert_eq!(one.back.load(Ordering::Relaxed), 0);
+        assert_eq!(one.out.lock().unwrap().as_ref().unwrap().len(), 1);
+        one.ensure(1, |_| {});
+        assert_eq!(one.count.load(Ordering::Relaxed), 0);
+        assert_eq!(one.back.load(Ordering::Relaxed), 1);
+    }
 
     /// A CPU-only commit deferred with split wraps on, of which GPU work
     /// promoted one middle chunk, is freed with `unwrap(at, 0)`: the whole
