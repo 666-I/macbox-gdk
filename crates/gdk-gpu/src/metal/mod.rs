@@ -485,6 +485,17 @@ impl Metal {
         (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
     }
 
+    /// Estimates motion for a pattern moved by `(dx, dy)` with a small patch of
+    /// fresh noise in each frame, returning the mean patch vector and the share
+    /// of patch pixels within one pixel of `(-dx, -dy)`.
+    #[cfg(test)]
+    pub(crate) fn fg_flow_probe_noise_patch(&self, dx: i64, dy: i64) -> Option<(f32, f32, f32)> {
+        let mut a = bridge::FgFlowProbeArgs { shift_x: dx, shift_y: dy, mode: 2, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::FgFlowProbe, &mut a) };
+        (a.ok != 0).then_some((a.mv_x, a.mv_y, a.good))
+    }
+
     /// Estimates motion for a textured square moved by `(dx, dy)` over a still
     /// textured background.
     #[cfg(test)]

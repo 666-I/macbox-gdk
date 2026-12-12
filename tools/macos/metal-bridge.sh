@@ -3475,10 +3475,11 @@ static id<MTLTexture> mfx_ensure_private_tex(
 // a title has handed over vectors of its own.
 #define FG_FLOW_BLOCK 8u
 #define FG_FLOW_MAX_W 960u
-static id<MTLComputePipelineState> fg_flow_pso[6];
+#define FG_FLOW_NPSO 6
+static id<MTLComputePipelineState> fg_flow_pso[FG_FLOW_NPSO];
 static int fg_flow_pso_failed;
-static id<MTLTexture> fg_flow_blocks;
-static u64 fg_flow_bw, fg_flow_bh, fg_flow_bfmt, fg_flow_busage;
+static id<MTLTexture> fg_flow_blocks[2]; // block vectors: refined, regularised
+static u64 fg_flow_bw[2], fg_flow_bh[2], fg_flow_bfmt[2], fg_flow_busage[2];
 static id<MTLTexture> fg_flow_coarse;
 static u64 fg_flow_cw, fg_flow_ch, fg_flow_cfmt, fg_flow_cusage;
 static id<MTLTexture> fg_flow_lum[4]; // grid-size cur, prev; half-size cur, prev
@@ -3520,11 +3521,17 @@ static void fg_flow_dims(NSUInteger w, NSUInteger h, NSUInteger *in_w, NSUIntege
 //                  block and search window held in threadgroup memory
 //   fg_flow_refine one thread per 8x8 block of the grid-size luma: the best
 //                  of the 3x3 neighbouring coarse vectors, a +-2 pixel
-//                  search around it and a parabolic sub-pixel fit
+//                  search around it and a parabolic sub-pixel fit; the block
+//                  vector and its match cost (mean absolute luma difference)
+//   fg_flow_median replaces a block vector that disagrees with the vector
+//                  median of its 3x3 neighbourhood unless its own match is
+//                  clearly better than the median vector's
 //   fg_flow_expand bilinear per-pixel vectors and the constant depth plane
 static int fg_flow_pipelines(void)
 {
-    if (fg_flow_pso[0] && fg_flow_pso[5]) return 1;
+    int have = 1;
+    for (int i = 0; i < FG_FLOW_NPSO; i++) have &= fg_flow_pso[i] != nil;
+    if (have) return 1;
     if (fg_flow_pso_failed || !device) return 0;
     static NSString *const src =
         @"#include <metal_stdlib>\n"
@@ -3657,7 +3664,43 @@ static int fg_flow_pipelines(void)
         @"    float s0 = sad8(cur, prev, base, bd, mx);\n"
         @"    float fx = subpx(sad8(cur, prev, base, bd - int2(1, 0), mx), s0, sad8(cur, prev, base, bd + int2(1, 0), mx));\n"
         @"    float fy = subpx(sad8(cur, prev, base, bd - int2(0, 1), mx), s0, sad8(cur, prev, base, bd + int2(0, 1), mx));\n"
-        @"    blocks.write(float4(float2(bd) + float2(fx, fy), 0.0f, 0.0f), gid);\n"
+        @"    blocks.write(float4(float2(bd) + float2(fx, fy), s0 * (1.0f / 64.0f), 0.0f), gid);\n"
+        @"}\n"
+        @"kernel void fg_flow_median(\n"
+        @"    texture2d<float, access::read> cur [[texture(0)]],\n"
+        @"    texture2d<float, access::read> prev [[texture(1)]],\n"
+        @"    texture2d<float, access::read> src [[texture(2)]],\n"
+        @"    texture2d<float, access::write> dst [[texture(3)]],\n"
+        @"    constant FgFlowArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.bw || gid.y >= a.bh) return;\n"
+        @"    int2 bmx = int2(int(a.bw) - 1, int(a.bh) - 1);\n"
+        @"    float4 own = src.read(gid);\n"
+        @"    // Vector median: the neighbour with the least summed distance to the\n"
+        @"    // others, so the result is always a vector some block actually matched.\n"
+        @"    float4 nb[9];\n"
+        @"    for (int k = 0; k < 9; k++) {\n"
+        @"        int2 o = int2(k % 3 - 1, k / 3 - 1);\n"
+        @"        nb[k] = src.read(uint2(clamp(int2(gid) + o, int2(0), bmx)));\n"
+        @"    }\n"
+        @"    int bi = 4;\n"
+        @"    float bs = 1e30f;\n"
+        @"    for (int k = 0; k < 9; k++) {\n"
+        @"        int i = k == 0 ? 4 : (k <= 4 ? k - 1 : k);\n"
+        @"        float s = 0.0f;\n"
+        @"        for (int j = 0; j < 9; j++) s += fabs(nb[i].x - nb[j].x) + fabs(nb[i].y - nb[j].y);\n"
+        @"        if (s < bs) { bs = s; bi = i; }\n"
+        @"    }\n"
+        @"    float4 o = own;\n"
+        @"    float2 dv = fabs(own.xy - nb[bi].xy);\n"
+        @"    if (max(dv.x, dv.y) > 1.0f) {\n"
+        @"        int2 base = int2(gid) * 8;\n"
+        @"        int2 mx = int2(int(a.in_w) - 1, int(a.in_h) - 1);\n"
+        @"        float cm = sad8(cur, prev, base, int2(rint(nb[bi].xy)), mx) * (1.0f / 64.0f);\n"
+        @"        if (cm <= own.z * 2.0f + 0.01f) o = float4(nb[bi].xy, cm, 0.0f);\n"
+        @"    }\n"
+        @"    dst.write(o, gid);\n"
         @"}\n"
         @"kernel void fg_flow_expand(\n"
         @"    texture2d<float> blocks [[texture(0)]],\n"
@@ -3674,14 +3717,15 @@ static int fg_flow_pipelines(void)
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
-    NSString *names[6] = { @"fg_luma_down", @"fg_luma_half", @"fg_flow_coarse",
-                           @"fg_flow_refine", @"fg_flow_expand", @"fg_luma_down" };
-    for (int i = 0; i < 6; i++) {
+    NSString *names[FG_FLOW_NPSO] = { @"fg_luma_down", @"fg_luma_half", @"fg_flow_coarse",
+                                      @"fg_flow_refine", @"fg_flow_expand", @"fg_flow_median" };
+    for (int i = 0; i < FG_FLOW_NPSO; i++) {
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
         fg_flow_pso[i] = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
     }
-    if (!fg_flow_pso[0] || !fg_flow_pso[1] || !fg_flow_pso[2] || !fg_flow_pso[3] || !fg_flow_pso[4]
-        || fg_flow_pso[2].maxTotalThreadsPerThreadgroup < 256) {
+    int built = 1;
+    for (int i = 0; i < FG_FLOW_NPSO; i++) built &= fg_flow_pso[i] != nil;
+    if (!built || fg_flow_pso[2].maxTotalThreadsPerThreadgroup < 256) {
         fg_flow_pso_failed = 1;
         fprintf(stderr, "macbox_metal: fg_flow pipeline failed: %s\n",
                 err.localizedDescription.UTF8String ?: "?");
@@ -3720,9 +3764,13 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     }
     id<MTLTexture> coarse = mfx_ensure_private_tex(&fg_flow_coarse, &fg_flow_cw, &fg_flow_ch, &fg_flow_cfmt,
                                                    &fg_flow_cusage, cbw, cbh, MTLPixelFormatRG16Float, rw, retain);
-    id<MTLTexture> blocks = mfx_ensure_private_tex(&fg_flow_blocks, &fg_flow_bw, &fg_flow_bh, &fg_flow_bfmt,
-                                                   &fg_flow_busage, bw, bh, MTLPixelFormatRG16Float, rw, retain);
-    if (!coarse || !blocks) return 0;
+    id<MTLTexture> blocks[2];
+    for (int i = 0; i < 2; i++) {
+        blocks[i] = mfx_ensure_private_tex(&fg_flow_blocks[i], &fg_flow_bw[i], &fg_flow_bh[i], &fg_flow_bfmt[i],
+                                           &fg_flow_busage[i], bw, bh, MTLPixelFormatRGBA16Float, rw, retain);
+        if (!blocks[i]) return 0;
+    }
+    if (!coarse) return 0;
     struct fg_flow_args fa;
     memset(&fa, 0, sizeof(fa));
     fa.in_w = (uint32_t)in_w;
@@ -3755,12 +3803,18 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     [enc setTexture:lum[0] atIndex:0];
     [enc setTexture:lum[1] atIndex:1];
     [enc setTexture:coarse atIndex:2];
-    [enc setTexture:blocks atIndex:3];
+    [enc setTexture:blocks[0] atIndex:3];
     [enc setComputePipelineState:fg_flow_pso[3]];
     [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
-    [enc setTexture:blocks atIndex:0];
+    [enc setTexture:blocks[0] atIndex:2];
+    [enc setTexture:blocks[1] atIndex:3];
+    [enc setComputePipelineState:fg_flow_pso[5]];
+    [enc dispatchThreadgroups:MTLSizeMake((bw + 7) / 8, (bh + 7) / 8, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [enc setTexture:blocks[1] atIndex:0];
     [enc setTexture:dst_d atIndex:1];
     [enc setTexture:dst_m atIndex:2];
     [enc setComputePipelineState:fg_flow_pso[4]];
@@ -3773,7 +3827,7 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
         [retain addObject:prev];
         for (int i = 0; i < 4; i++) [retain addObject:lum[i]];
         [retain addObject:coarse];
-        [retain addObject:blocks];
+        for (int i = 0; i < 2; i++) [retain addObject:blocks[i]];
     }
     return 1;
 }

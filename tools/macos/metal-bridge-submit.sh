@@ -5573,7 +5573,10 @@ static NTSTATUS host_memory(void *p)
 // be -shift), `bg_good` the share of background pixels clear of the square that
 // stay within half a pixel of zero, and `wake_good` the share of the pixels the
 // square uncovered (background, no match in the previous frame) within one
-// pixel of zero.
+// pixel of zero. `mode` 2 moves the whole pattern like mode 0 but fills a 16x16
+// patch (two by two blocks) with fresh noise in each frame, so the patch has no
+// true match: `mv_*` and `good` describe the patch, whose vectors should follow
+// the surrounding motion (-shift) rather than the random best match.
 struct fg_flow_probe_args {
     int64_t shift_x, shift_y;
     u64 mode, ok;
@@ -5623,13 +5626,18 @@ static NTSTATUS fg_flow_probe(void *p)
         uint32_t *px = malloc(w * h * 4);
         if (!px) return 0;
         const int64_t sq_x = 160, sq_y = 70, sq_w = 128, sq_h = 112;
+        const NSUInteger patch_x = 256, patch_y = 112;
         for (int pass = 0; pass < 2; pass++) {
             int64_t sx = pass ? a->shift_x : 0, sy = pass ? a->shift_y : 0;
             for (NSUInteger y = 0; y < h; y++) {
                 for (NSUInteger x = 0; x < w; x++) {
                     int64_t ox = (int64_t)x - sx, oy = (int64_t)y - sy;
                     uint32_t seed = 0u;
-                    if (a->mode == 1) {
+                    if (a->mode == 2 && x >= patch_x && x < patch_x + 16 && y >= patch_y && y < patch_y + 16) {
+                        // Fresh per-pixel noise at the same place in both frames.
+                        ox = (int64_t)(x * 4u), oy = (int64_t)(y * 4u);
+                        seed = 1u + (uint32_t)pass;
+                    } else if (a->mode == 1) {
                         // Only the square moves; the background stays put.
                         seed = ox >= sq_x && ox < sq_x + sq_w && oy >= sq_y && oy < sq_y + sq_h;
                         if (!seed) ox = (int64_t)x, oy = (int64_t)y;
@@ -5662,6 +5670,14 @@ static NTSTATUS fg_flow_probe(void *p)
                 float vx = half_to_float(mv[(y * in_w + x) * 2]);
                 float vy = half_to_float(mv[(y * in_w + x) * 2 + 1]);
                 int64_t ix = (int64_t)x, iy = (int64_t)y;
+                if (a->mode == 2) {
+                    if (x < patch_x || x >= patch_x + 16 || y < patch_y || y >= patch_y + 16) continue;
+                    sum_x += vx;
+                    sum_y += vy;
+                    n++;
+                    if (fabsf(vx + (float)a->shift_x) <= 1.0f && fabsf(vy + (float)a->shift_y) <= 1.0f) good++;
+                    continue;
+                }
                 if (a->mode == 0) {
                     sum_x += vx;
                     sum_y += vy;
