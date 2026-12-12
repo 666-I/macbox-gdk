@@ -17,6 +17,49 @@ static inline void mfx_note_gpu_time(id<MTLCommandBuffer> done, int st_on, id<MT
     }
 }
 
+static int submit_has_temporal_upscale(const u64 *words, u64 count)
+{
+    for (u64 i = 0; i < count;) {
+        u64 len = (words[i] >> 16) & 0xffff;
+        if (len == 0 || len > count - i) break;
+        if ((words[i] & 0xffff) == K_TEMPORAL_UPSCALE) return 1;
+        i += len;
+    }
+    return 0;
+}
+
+// Leave the current pair intact if either replacement allocation fails.
+static int fg_title_snap_textures(NSUInteger w, NSUInteger h, MTLPixelFormat motion_fmt, NSMutableArray *retain)
+{
+    MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> depth = fg_depth_r32f;
+    id<MTLTexture> motion = fg_motion_snap;
+    if (!depth || fg_depth_w != w || fg_depth_h != h)
+        depth = mfx_private_tex(w, h, MTLPixelFormatR32Float, usage);
+    if (!motion || fg_mv_w != w || fg_mv_h != h || fg_mv_fmt != (u64)motion_fmt)
+        motion = mfx_private_tex(w, h, motion_fmt, usage);
+    if (!depth || !motion) return 0;
+    if (depth != fg_depth_r32f) {
+        if (fg_depth_r32f) {
+            [retain addObject:fg_depth_r32f];
+            unmake_resident(fg_depth_r32f);
+        }
+        make_resident(depth);
+        fg_depth_r32f = depth;
+        fg_depth_w = w; fg_depth_h = h; fg_depth_fmt = MTLPixelFormatR32Float; fg_depth_usage = usage;
+    }
+    if (motion != fg_motion_snap) {
+        if (fg_motion_snap) {
+            [retain addObject:fg_motion_snap];
+            unmake_resident(fg_motion_snap);
+        }
+        make_resident(motion);
+        fg_motion_snap = motion;
+        fg_mv_w = w; fg_mv_h = h; fg_mv_fmt = motion_fmt; fg_mv_usage = usage;
+    }
+    return 1;
+}
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -46,6 +89,12 @@ static NTSTATUS submit(void *p)
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
         int err_info = error_info_level();
         int use_compute = async_compute_on && compute_queue && compute_event && compute_order_event && ((a->flags & 1) != 0);
+        // Snapshot reads and writes share the direct queue with flow and FG.
+        // Preserve the incoming compute stream's order across the queue change.
+        int fg_temporal = async_compute_on && mfx_fg_enabled && mfx_fg_ok && submit_has_temporal_upscale(w, a->words);
+        int fg_routed = use_compute && fg_temporal;
+        if (fg_routed) use_compute = 0;
+        int fg_title_snap_changed = 0;
         u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
         int sub_cb_committed = 0, gprof_handed_off = 0;
         int gprof_slot = -1;
@@ -98,6 +147,9 @@ static NTSTATUS submit(void *p)
                 }
             }
         }
+        if (fg_temporal) present_wait_for_compute(commands);
+        if (use_compute && fg_routed_queue_seq > 0)
+            [commands encodeWaitForEvent:queue_order_event value:fg_routed_queue_seq];
         if (rt_event) {
             // Only wait on in-place BLAS refits that mutate an already-referenced
             // BLAS handle. New static BLAS builds and async compaction (`kind == 2/3`)
@@ -385,6 +437,7 @@ static NTSTATUS submit(void *p)
                 }]; \
                 attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
+                if (fg_routed) fg_routed_queue_seq = _pre_qseq; \
                 detile_overflow = nil; \
                 detile_overflow_requested = 0; \
                 sub_cb_committed = 1; \
@@ -400,6 +453,7 @@ static NTSTATUS submit(void *p)
             if (queue_order_event && queue_order_seq > 0) { \
                 [(cb) encodeWaitForEvent:queue_order_event value:queue_order_seq]; \
             } \
+            if (fg_temporal) present_wait_for_compute(cb); \
             if (use_compute) { \
                 if (compute_event && last_compute_serial > 0) { \
                     [(cb) encodeWaitForEvent:compute_event value:last_compute_serial]; \
@@ -2473,21 +2527,14 @@ static NTSTATUS submit(void *p)
                     NSUInteger sh = (in_h > 0 && (NSUInteger)in_h <= dh) ? (NSUInteger)in_h : dh;
                     int depth_is_r32f = (depth_tex.pixelFormat == MTLPixelFormatR32Float);
                     int depth_ok = depth_is_r32f || mfx_is_depth_format(depth_tex.pixelFormat);
-                    int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
                     if (depth_ok && sw >= 64 && sh >= 64
-                        && (!snap_active || (u64)dw * (u64)dh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
+                        && fg_snap_title_preferred(fg_snap_owner, fg_present_frame, (u64)dw * dh, (u64)fg_snap_w * fg_snap_h)) {
                         id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
-                            id<MTLTexture> snap_d = mfx_ensure_private_tex(
-                                &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
-                                dw, dh, MTLPixelFormatR32Float,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                            id<MTLTexture> snap_m = mfx_ensure_private_tex(
-                                &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
-                                dw, dh, motion_tex.pixelFormat,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                            if (snap_d && snap_m) {
+                            if (fg_title_snap_textures(dw, dh, motion_tex.pixelFormat, cb_retain)) {
+                                int already_changed = fg_title_snap_changed;
+                                fg_title_snap_changed = 1;
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
                                 uint32_t qx, rx, qy, ry;
@@ -2509,7 +2556,8 @@ static NTSTATUS submit(void *p)
                                 };
                                 ERR_AUX_COMPUTE("aux:fg-snap");
                                 COMPUTE
-                                if (compute_dirty) {
+                                if (!compute) { ok = 0; break; }
+                                if (compute_dirty || already_changed) {
                                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                     typed_read_inval_pending = 0;
                                     buf_wrote_since_tex_bar = 0;
@@ -2518,14 +2566,13 @@ static NTSTATUS submit(void *p)
                                 RESET_COMPUTE_CACHE();
                                 [compute setTexture:depth_tex atIndex:0];
                                 [compute setTexture:motion_tex atIndex:1];
-                                [compute setTexture:snap_d atIndex:2];
-                                [compute setTexture:snap_m atIndex:3];
+                                [compute setTexture:fg_depth_r32f atIndex:2];
+                                [compute setTexture:fg_motion_snap atIndex:3];
                                 [compute setBytes:&sa length:sizeof(sa) atIndex:0];
                                 [compute dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                 GPROF_TAG(3);
-                                // snap_d / snap_m are private bridge textures read only by present()
-                                // behind `fence`; the title never reads them, so don't dirty compute.
+                                // The snapshot is only read by present on the direct queue.
                                 fg_snap_w = dw;
                                 fg_snap_h = dh;
                                 fg_snap_mv_sx = smv_sx * ((float)dw / (float)sw);
@@ -2536,7 +2583,8 @@ static NTSTATUS submit(void *p)
                                 fg_snap_dt = cam_dt;
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
-                                atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
+                                fg_snap_title_serial = last_serial + 1;
+                                fg_snap_publish(FG_SNAP_TITLE, fg_present_frame);
                                 atomic_store_explicit(&fg_snap_ever, 1, memory_order_relaxed);
                             }
                         }
@@ -3148,6 +3196,7 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
         if (!ok) {
+            if (fg_title_snap_changed) fg_snap_discard();
             u64 fh = (at < a->words) ? w[at] : 0;
             u64 fk = fh & 0xffff, fl = (fh >> 16) & 0xffff;
             static _Atomic u64 decode_err_n;
@@ -3247,6 +3296,7 @@ static NTSTATUS submit(void *p)
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
         if (gpu_dead()) {
+            if (fg_title_snap_changed) fg_snap_discard();
             if (detile_overflow_requested) [detile_overflow endResidency];
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             mark_serial_done(serial);
@@ -3390,6 +3440,7 @@ static NTSTATUS submit(void *p)
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
         sub_cb_committed = 1;
+        if (fg_routed) fg_routed_queue_seq = qseq;
         detile_overflow = nil;
         detile_overflow_requested = 0;
         if (use_compute) {
@@ -3414,6 +3465,7 @@ static NTSTATUS submit(void *p)
         a->serial = serial;
         a->ok = 1;
         } @catch (NSException *ex) {
+            if (fg_title_snap_changed) fg_snap_discard();
             if (detile_overflow_requested) [detile_overflow endResidency];
             NSArray<NSString *> *syms = ex.callStackSymbols;
             fprintf(stderr, "macbox_metal: submit NSException async=%d step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",
@@ -5825,6 +5877,82 @@ static NTSTATUS fg_down_probe(void *p)
     return 0;
 }
 
+// Model a worker holding a texture read across the synchronous fallback.
+// Seed waits on the rotated previous color. Interpolation waits on the
+// output even when the current color's last read has already completed.
+static int fg_present_wait_probe(int interpolate)
+{
+    id<MTLCommandQueue> reader_queue = [device newCommandQueue];
+    id<MTLCommandQueue> writer_queue = [device newCommandQueue];
+    id<MTLSharedEvent> gate = [device newSharedEvent];
+    id<MTLSharedEvent> done = [device newSharedEvent];
+    id<MTLSharedEvent> written = [device newSharedEvent];
+    if (!reader_queue || !writer_queue || !gate || !done || !written) return 0;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:1 height:1 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    id<MTLTexture> original = [device newTextureWithDescriptor:td];
+    id<MTLTexture> replacement = [device newTextureWithDescriptor:td];
+    id<MTLTexture> sampled = [device newTextureWithDescriptor:td];
+    if (!original || !replacement || !sampled) return 0;
+    MTLRegion pixel = MTLRegionMake2D(0, 0, 1, 1);
+    uint32_t before = 0x11223344, after = 0x55667788;
+    [original replaceRegion:pixel mipmapLevel:0 withBytes:&before bytesPerRow:4];
+    [replacement replaceRegion:pixel mipmapLevel:0 withBytes:&after bytesPerRow:4];
+    id<MTLCommandBuffer> reader = [reader_queue commandBuffer];
+    id<MTLCommandBuffer> writer = [writer_queue commandBuffer];
+    if (!reader || !writer) return 0;
+    done.signaledValue = 1;
+    [reader encodeWaitForEvent:gate value:1];
+    id<MTLBlitCommandEncoder> read = [reader blitCommandEncoder];
+    [read copyFromTexture:original sourceSlice:0 sourceLevel:0 sourceOrigin:pixel.origin sourceSize:pixel.size
+                 toTexture:sampled destinationSlice:0 destinationLevel:0 destinationOrigin:pixel.origin];
+    [read endEncoding];
+    [reader encodeSignalEvent:done value:2];
+
+    struct fg_present_tex color = { .tex = interpolate ? nil : original, .done_val = interpolate ? 1 : 2 };
+    struct fg_present_tex output = { .tex = original, .done_val = 2 };
+    fg_wait_for_present_reads(writer, done, &color, interpolate ? &output : NULL, NULL);
+    id<MTLBlitCommandEncoder> write = [writer blitCommandEncoder];
+    [write copyFromTexture:replacement sourceSlice:0 sourceLevel:0 sourceOrigin:pixel.origin sourceSize:pixel.size
+                   toTexture:original destinationSlice:0 destinationLevel:0 destinationOrigin:pixel.origin];
+    [write endEncoding];
+    [writer encodeSignalEvent:written value:1];
+    [reader commit];
+    [writer commit];
+    BOOL wrote_early = [written waitUntilSignaledValue:1 timeoutMS:50];
+    gate.signaledValue = 1;
+    [reader waitUntilCompleted];
+    [writer waitUntilCompleted];
+    if (!read || !write || wrote_early || reader.status != MTLCommandBufferStatusCompleted
+        || writer.status != MTLCommandBufferStatusCompleted) return 0;
+    uint32_t saw = 0, final = 0;
+    [sampled getBytes:&saw bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    [original getBytes:&final bytesPerRow:4 fromRegion:pixel mipmapLevel:0];
+    return saw == before && final == after;
+}
+
+struct fg_present_probe_args { u64 snapshot_ok, seed_ok, interpolation_ok; };
+static NTSTATUS fg_present_probe(void *p)
+{
+    struct fg_present_probe_args *a = p;
+    @autoreleasepool {
+        struct fg_snap_owner owner = {0};
+        u64 frame = 7;
+        int first = !fg_snap_set_owner(&owner, FG_SNAP_FLOW, frame);
+        int title_wins = fg_snap_title_preferred(owner, frame, 4, 16);
+        int replace_resets = fg_snap_set_owner(&owner, FG_SNAP_TITLE, frame);
+        int smaller_title_loses = !fg_snap_title_preferred(owner, frame, 2, 4);
+        int expires = fg_snap_producer_for(owner, frame + 1) == FG_SNAP_NONE;
+        int history_resets = fg_snap_switches_producer(FG_SNAP_TITLE, FG_SNAP_FLOW);
+        a->snapshot_ok = first && title_wins && replace_resets && smaller_title_loses && expires && history_resets;
+        a->seed_ok = fg_present_wait_probe(0);
+        a->interpolation_ok = fg_present_wait_probe(1);
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -5858,5 +5986,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     host_memory,
     fg_flow_probe,
     fg_down_probe,
+    fg_present_probe,
 };
 OBJC
