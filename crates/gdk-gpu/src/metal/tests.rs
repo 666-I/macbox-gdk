@@ -5631,7 +5631,7 @@ fn fg_flow_keeps_a_still_background_around_a_moving_square() {
         assert!(r.background_good > 0.95, "shift ({dx}, {dy}): background moved, {} still", r.background_good);
         // The uncovered wake has no match in the previous frame; its vectors
         // must not smear the square's motion into it.
-        assert!(r.wake_good > 0.4, "shift ({dx}, {dy}): wake smeared, only {} still", r.wake_good);
+        assert!(r.wake_good > 0.45, "shift ({dx}, {dy}): wake smeared, only {} still", r.wake_good);
     }
 }
 

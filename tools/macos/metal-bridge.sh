@@ -3535,7 +3535,10 @@ static void fg_flow_dims(NSUInteger w, NSUInteger h, NSUInteger *in_w, NSUIntege
 //   fg_flow_fill   a low confidence vector is pulled towards the slowest
 //                  confident vector within two blocks (the background that
 //                  is uncovered), or towards zero when there is none
-//   fg_flow_expand bilinear per-pixel vectors and the constant depth plane
+//   fg_flow_expand per-pixel vectors: a bilinear blend of the four nearest
+//                  block vectors, each weighted by how well it maps the
+//                  pixel's own luma patch onto the previous frame, and the
+//                  constant depth plane
 static int fg_flow_pipelines(void)
 {
     int have = 1;
@@ -3798,17 +3801,54 @@ static int fg_flow_pipelines(void)
         @"    dst.write(float4(v, own.z, own.w), gid);\n"
         @"}\n"
         @"kernel void fg_flow_expand(\n"
-        @"    texture2d<float> blocks [[texture(0)]],\n"
+        @"    texture2d<float, access::read> blocks [[texture(0)]],\n"
         @"    texture2d<float, access::write> dst_d [[texture(1)]],\n"
         @"    texture2d<float, access::write> dst_m [[texture(2)]],\n"
+        @"    texture2d<float, access::read> cur [[texture(3)]],\n"
+        @"    texture2d<float> prev [[texture(4)]],\n"
         @"    constant FgFlowArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
         @"    if (gid.x >= a.in_w || gid.y >= a.in_h) return;\n"
-        @"    float2 uv = (float2(gid) + 0.5f) / (float2(float(a.bw), float(a.bh)) * 8.0f);\n"
-        @"    float2 mv = blocks.sample(ls, uv, level(0.0f)).xy;\n"
+        @"    int2 bmx = int2(int(a.bw) - 1, int(a.bh) - 1);\n"
+        @"    int2 pmx = int2(int(a.in_w) - 1, int(a.in_h) - 1);\n"
+        @"    float2 inv = 1.0f / float2(float(a.in_w), float(a.in_h));\n"
+        @"    float2 pos = (float2(gid) + 0.5f) * 0.125f - 0.5f;\n"
+        @"    int2 i0 = int2(floor(pos));\n"
+        @"    float2 t = pos - float2(i0);\n"
+        @"    // Bilinear blend of the four nearest block vectors, each weighted by how\n"
+        @"    // well it carries this pixel's 3x3 luma patch onto the previous frame, so\n"
+        @"    // a vector does not spread across an edge of the object it belongs to.\n"
+        @"    float cl[9];\n"
+        @"    for (int k = 0; k < 9; k++) {\n"
+        @"        cl[k] = cur.read(uint2(clamp(int2(gid) + int2(k % 3 - 1, k / 3 - 1), int2(0), pmx))).r;\n"
+        @"    }\n"
+        @"    float2 mv[4];\n"
+        @"    float err[4], wb[4];\n"
+        @"    float emin = 1e30f;\n"
+        @"    for (int k = 0; k < 4; k++) {\n"
+        @"        mv[k] = blocks.read(uint2(clamp(i0 + int2(k & 1, k >> 1), int2(0), bmx))).xy;\n"
+        @"        wb[k] = ((k & 1) ? t.x : 1.0f - t.x) * ((k >> 1) ? t.y : 1.0f - t.y) + 1e-4f;\n"
+        @"        float e = 0.0f;\n"
+        @"        for (int j = 0; j < 9; j++) {\n"
+        @"            float2 p = float2(gid) + float2(float(j % 3 - 1), float(j / 3 - 1)) + 0.5f + mv[k];\n"
+        @"            e += fabs(cl[j] - prev.sample(ls, p * inv, level(0.0f)).r);\n"
+        @"        }\n"
+        @"        err[k] = e * (1.0f / 9.0f);\n"
+        @"        emin = min(emin, err[k]);\n"
+        @"    }\n"
+        @"    float2 sum = float2(0.0f);\n"
+        @"    float wsum = 0.0f;\n"
+        @"    for (int k = 0; k < 4; k++) {\n"
+        @"        // Where the luma match cannot tell vectors apart (uncovered\n"
+        @"        // pixels have no true match) favour the slower one: the\n"
+        @"        // background rather than the object that moved off it.\n"
+        @"        float w = wb[k] * exp(-(err[k] - emin) * 40.0f - 0.08f * length(mv[k]));\n"
+        @"        sum += w * mv[k];\n"
+        @"        wsum += w;\n"
+        @"    }\n"
         @"    dst_d.write(float4(0.5f, 0.0f, 0.0f, 1.0f), gid);\n"
-        @"    dst_m.write(float4(mv, 0.0f, 0.0f), gid);\n"
+        @"    dst_m.write(float4(sum / wsum, 0.0f, 0.0f), gid);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
@@ -3937,6 +3977,8 @@ static int fg_flow_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
     [enc setTexture:blocks[2] atIndex:0];
     [enc setTexture:dst_d atIndex:1];
     [enc setTexture:dst_m atIndex:2];
+    [enc setTexture:lum[0] atIndex:3];
+    [enc setTexture:lum[1] atIndex:4];
     [enc setComputePipelineState:fg_flow_pso[4]];
     [enc dispatchThreadgroups:MTLSizeMake((in_w + 15) / 16, (in_h + 15) / 16, 1)
         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
