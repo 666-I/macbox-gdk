@@ -24,6 +24,8 @@ FPS_FIELD = re.compile(rb"\bfps=\d+(?:\.\d+)?(?=$|\s)")
 KEY_NAME = re.compile(r"[A-Za-z0-9]|Enter|Esc|Tab|Back|Up|Down|Left|Right")
 RELEASE_GAP = 0.2
 POLL_INTERVAL = 0.05
+LOG_READ_SIZE = 64 * 1024
+MAX_LOG_LINE = 64 * 1024
 stop_signal = None
 
 
@@ -140,8 +142,8 @@ def probe_output(*command):
                           text=True, encoding="utf-8", errors="replace").stdout.strip()
 
 
-def capture_window(probe, owner, path, previous):
-    window = probe_output(probe, "find", owner)
+def capture_window(probe, launch_pid, owner, path, previous):
+    window = probe_output(probe, "find", str(launch_pid), owner)
     if not window.isascii() or not window.isdecimal() or int(window) == 0:
         raise ValueError("no matching window")
     path.unlink(missing_ok=True)
@@ -161,8 +163,9 @@ def capture_window(probe, owner, path, previous):
 
 
 class StuckRecovery:
-    def __init__(self, probe, executor, captures, series, keys, scenario, args):
+    def __init__(self, probe, launch_pid, executor, captures, series, keys, scenario, args):
         self.probe = probe
+        self.launch_pid = launch_pid
         self.executor = executor
         self.captures = captures
         self.series = series
@@ -189,8 +192,8 @@ class StuckRecovery:
                 self.previous, diff = self.pending.result()
             except (OSError, ValueError, subprocess.SubprocessError):
                 if not self.warned:
-                    note("warning: no window capture possible; check Screen Recording permission "
-                         f"and the window owner ({self.args.window_owner!r})")
+                    note(f"warning: no window capture possible for launch {self.launch_pid}; "
+                         f"check Screen Recording permission and the window owner ({self.args.window_owner!r})")
                 self.warned = True
                 self.previous, diff = None, None
             else:
@@ -200,8 +203,8 @@ class StuckRecovery:
             self.record_diff(now, diff)
         if now >= self.next_capture:
             path = self.captures[self.slot]
-            self.pending = self.executor.submit(capture_window, self.probe, self.args.window_owner,
-                                                path, self.previous)
+            self.pending = self.executor.submit(capture_window, self.probe, self.launch_pid,
+                                                self.args.window_owner, path, self.previous)
             self.next_capture = now + self.args.stuck_interval
 
     def record_diff(self, now, diff):
@@ -249,17 +252,29 @@ class Monitor:
         self.pending = b""
         self.last_frame = None
 
+    def complete_lines(self, chunk):
+        *lines, partial = chunk.split(b"\n")
+        for raw in lines:
+            if self.pending is not None and len(self.pending) + len(raw) <= MAX_LOG_LINE:
+                yield self.pending + raw
+            self.pending = b""
+        # None discards the rest of an oversized record through its newline.
+        # The launcher already writes every byte to the full log.
+        if self.pending is not None:
+            if len(self.pending) + len(partial) <= MAX_LOG_LINE:
+                self.pending += partial
+            else:
+                self.pending = None
+
     def watch(self, duration, ready=None, measure=None, recovery=None):
         deadline = time.monotonic() + duration
         frames = 0
         while True:
             check_stop()
             now = time.monotonic()
-            chunk = self.stream.read(65536)
-            lines = (self.pending + chunk).split(b"\n")
-            self.pending = lines.pop()
+            chunk = self.stream.read(LOG_READ_SIZE)
             matched = False
-            for raw in lines:
+            for raw in self.complete_lines(chunk):
                 line = ANSI_STYLE.sub(b"", raw)
                 if b"MacBox: unhandled exception" in line or b"wine: Unhandled" in line:
                     raise RunFailed("crash reported in launch log")
@@ -287,7 +302,7 @@ class Monitor:
                 return frames
             if recovery is not None:
                 recovery.tick(now)
-            if len(chunk) < 65536:
+            if len(chunk) < LOG_READ_SIZE:
                 time.sleep(min(POLL_INTERVAL, max(0, deadline - time.monotonic())))
 
 
@@ -319,7 +334,7 @@ def run_attempt(command, env, log, measure_log, keys, menu, scenario, args, prob
             note(f"starting scenario ({args.warmup:g}s warm-up, {args.duration:g}s measurement)")
             publish_keys(keys, scenario)
             if args.stuck_recover:
-                recovery = StuckRecovery(probe, executor, captures, series, keys, scenario, args)
+                recovery = StuckRecovery(probe, process.pid, executor, captures, series, keys, scenario, args)
             active_recovery = recovery if probe is not None else None
             monitor.watch(args.warmup, recovery=active_recovery)
             with measure_log.open("wb") as measure:

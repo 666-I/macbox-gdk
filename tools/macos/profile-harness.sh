@@ -8,7 +8,7 @@
 #   tools/macos/profile-harness.sh [--duration <sec>] [--out <dir>] [--stats <2|3>] -- <macbox.sh args...>
 set -eu
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." >/dev/null && pwd)"
 
 . "$ROOT/tools/macos/run-log.sh"
 

@@ -1,13 +1,40 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 
-func largestWindow(owner: String) -> CGWindowID? {
-    let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+func launchProcessTree(_ launchPID: pid_t) -> Set<pid_t> {
+    var owners: Set<pid_t> = [launchPID]
+    var pending = [launchPID]
+    var children = [pid_t](repeating: 0, count: 32)
+    while let parent = pending.popLast() {
+        var count: Int
+        while true {
+            count = children.withUnsafeMutableBufferPointer { buffer in
+                Int(proc_listchildpids(parent, buffer.baseAddress,
+                                       Int32(buffer.count * MemoryLayout<pid_t>.stride)))
+            }
+            if count < children.count { break }
+            children = [pid_t](repeating: 0, count: children.count * 2)
+        }
+        for child in children.prefix(max(0, count)) where child > 0 {
+            if owners.insert(child).inserted {
+                pending.append(child)
+            }
+        }
+    }
+    return owners
+}
+
+func largestWindow(in windows: [[String: Any]], owners: Set<pid_t>, matching owner: String) -> CGWindowID? {
     var largest: CGWindowID?
     var largestArea: CGFloat = 0
     for window in windows {
-        guard let name = window[kCGWindowOwnerName as String] as? String,
+        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+              owners.contains(pid),
+              window[kCGWindowIsOnscreen as String] as? Bool == true,
+              window[kCGWindowLayer as String] as? Int == 0,
+              let name = window[kCGWindowOwnerName as String] as? String,
               name.range(of: owner, options: .caseInsensitive) != nil,
               let id = window[kCGWindowNumber as String] as? CGWindowID,
               let bounds = window[kCGWindowBounds as String] as? [String: Any],
@@ -49,15 +76,22 @@ func fail(_ message: String, status: Int32 = 1) -> Never {
     exit(status)
 }
 
-let args = CommandLine.arguments
-switch Array(args.dropFirst()) {
-case let parts where parts.count == 2 && parts[0] == "find" && !parts[1].isEmpty:
-    guard let id = largestWindow(owner: parts[1]) else { fail("no matching window") }
+#if !WINDOW_PROBE_TEST
+switch Array(CommandLine.arguments.dropFirst()) {
+case let parts where parts.count == 3 && parts[0] == "find" && !parts[2].isEmpty:
+    guard let launchPID = pid_t(parts[1]), launchPID > 0 else { fail("invalid launch PID", status: 2) }
+    let owners = launchProcessTree(launchPID)
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    guard let id = largestWindow(in: windows, owners: owners, matching: parts[2]) else {
+        fail("no matching window")
+    }
     print(id)
 case let parts where parts.count == 3 && parts[0] == "diff":
     guard let first = luma(parts[1]), let second = luma(parts[2]) else { fail("cannot read image") }
     let total = zip(first, second).reduce(0.0) { $0 + abs($1.0 - $1.1) }
     print(total / Double(first.count))
 default:
-    fail("usage: window-probe find <owner-substring> | diff <a.png> <b.png>", status: 2)
+    fail("usage: window-probe find <launch-pid> <owner-substring> | diff <a.png> <b.png>", status: 2)
 }
+#endif
