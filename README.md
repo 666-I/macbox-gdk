@@ -25,7 +25,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### 2. Run a title (one command — auto-tuned for your Mac)
 
-`./macbox.sh` automatically detects your Mac's RAM and picks a conservative preset (`low-ram` through 18 GiB, `balanced` through 28 GiB, `high` through 48 GiB, and `quality` above 48 GiB; if RAM detection fails it falls back to `balanced`). The automatic 32–48 GiB tier keeps the Series S profile because Series X can exceed the safe unified-memory working set on those Macs; choose `--preset quality` explicitly when you have measured that it is stable. The `high` preset uses Series S with frame generation, full textures and a 1600x900 window. MacBox also enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
+`./macbox.sh` automatically detects your Mac's RAM and picks a conservative preset (`low-ram` through 18 GiB, `balanced` through 36 GiB, `high` through 48 GiB, and `quality` above 48 GiB; if RAM detection fails it falls back to `balanced`). The automatic 19–48 GiB tiers keep the Series S profile because Series X can exceed the safe unified-memory working set on those Macs; choose `--preset quality` explicitly when you have measured that it is stable. The `high` preset uses Series S with frame generation, full textures and a 1600x900 window. MacBox also enables native Apple Metal + PC keyboard/mouse controls, and cleans old GPU-archiver scratch on your main SSD. Older shared Metal cache variants are opt-in cleanup:
 
 ```bash
 # Easiest: opens a macOS file picker (and remembers your last title next time!)
@@ -122,12 +122,12 @@ MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
-# 24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
+# 19–36 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
 MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
-# 32–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
+# 37–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
 MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 MACBOX_METALFX_FG=1 \
 MACBOX_WINDOW_MAX=1600x900 MACBOX_METAL_MAX_TEX_DIM=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
