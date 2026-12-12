@@ -278,6 +278,8 @@ pub(crate) struct Fixup {
 #[derive(Default)]
 pub(crate) struct Stream {
     words: Vec<u64>,
+    /// Command spans gated independently each time the closed stream is submitted.
+    dispatch_cadence: Vec<(std::ops::Range<usize>, crate::pipeline::cadence::Cadence)>,
     /// Root-argument bytes, 16-byte aligned per dispatch.
     bytes: Vec<u128>,
     /// (word index of an argument address, its offset in `bytes` in units of 16 bytes).
@@ -368,6 +370,11 @@ impl Stream {
         }
         at
     }
+
+    /// Header flag for `Kind::Upload` / `Kind::Download`: the copy moves the
+    /// stencil plane of a combined depth-stencil texture
+    /// (`metal-bridge.sh::K_COPY_STENCIL_PLANE`).
+    pub(crate) const COPY_STENCIL_PLANE_BIT: u64 = 1u64 << 32;
 
     /// Header flags for `Kind::Dispatch` (upper 32 bits):
     /// - `DISPATCH_NO_IMP_BARRIER_BIT`: wave planner proved this direct dispatch
@@ -1056,6 +1063,15 @@ impl Stream {
         );
     }
 
+    /// Makes the [`Stream::upload`] or [`Stream::download`] just recorded
+    /// move the stencil plane of its combined depth-stencil texture (one byte
+    /// a texel) rather than the depth plane.
+    pub(crate) fn stencil_plane(&mut self) {
+        let header = &mut self.words[self.last_op - 1];
+        debug_assert!(matches!(*header & 0xffff, k if k == Kind::Upload as u64 || k == Kind::Download as u64));
+        *header |= Self::COPY_STENCIL_PLANE_BIT;
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
@@ -1178,6 +1194,41 @@ impl Stream {
         Some((words, bytes))
     }
 
+    /// Annotates the dispatch just recorded, without changing its command or fixups.
+    pub(crate) fn set_dispatch_cadence(&mut self, cadence: Option<crate::pipeline::cadence::Cadence>) {
+        if let Some(cadence) = cadence {
+            let start = self.last_op - 1;
+            debug_assert!(matches!(self.words[start] & 0xffff, 1 | 21));
+            self.dispatch_cadence.push((start..self.words.len(), cadence));
+        }
+    }
+
+    pub(crate) fn has_dispatch_cadence(&self) -> bool {
+        !self.dispatch_cadence.is_empty()
+    }
+
+    /// Appends sealed (or re-resolved) words for this submission, preserving every
+    /// non-dispatch command. The original stream and argument/fixup offsets are unchanged.
+    pub(crate) fn append_for_frame(&self, words: &[u64], out: &mut Vec<u64>, frame: impl FnOnce() -> u64) {
+        crate::pipeline::cadence::append_for_frame(words, &self.dispatch_cadence, out, frame);
+    }
+
+    /// Copy and detile uploads both encode one header and 13 operands.
+    /// Reserve once before emitting a streaming burst under BUILDING.read().
+    pub(crate) fn reserve_uploads(&mut self, count: usize) {
+        self.words.reserve_exact(count * 14);
+    }
+
+    /// Prepend this upload stream to a graphics batch. Preserve any argument
+    /// allocation addressed by the sealed words until the batch is submitted.
+    pub(crate) fn into_prefixed_batch(mut self, batch: Vec<u64>) -> (Vec<u64>, Vec<u128>) {
+        self.sealed();
+        let mut words = self.words;
+        words.reserve_exact(batch.len());
+        words.extend_from_slice(&batch);
+        (words, self.bytes)
+    }
+
     /// The words as they are: sealed once [`Stream::sealed`] ran and nothing
     /// was recorded since.
     pub(crate) fn words(&self) -> &[u64] {
@@ -1198,6 +1249,58 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_filters_encoded_dispatches_without_rewriting_closed_stream() {
+        let mut stream = Stream::default();
+        stream.dispatch(1, [8, 1, 1], (2, 3), &[1], [4, 1, 1]);
+        stream.set_dispatch_cadence(Some(crate::pipeline::cadence::Cadence::for_test(2, 0)));
+        let before_barrier = stream.words().len();
+        stream.barrier();
+        stream.dispatch(7, [8, 1, 1], (2, 3), &[2], [4, 1, 1]);
+        let original = stream.sealed().to_vec();
+
+        let mut batch = Vec::new();
+        stream.append_for_frame(&original, &mut batch, || 3);
+        assert_eq!(batch, original[before_barrier..]);
+        assert_eq!(batch.first().copied(), Some(Stream::BARRIER_WORD));
+        batch.clear();
+        stream.append_for_frame(&original, &mut batch, || 4);
+        assert_eq!(batch, original);
+        assert_eq!(stream.words(), original);
+    }
+
+    #[test]
+    fn upload_burst_fits_one_word_allocation() {
+        let mut s = Stream::default();
+        s.reserve_uploads(256);
+        let ptr = s.words.as_ptr();
+        for _ in 0..256 {
+            s.upload(1, 0, 256, 4096, 2, 0, 0, [0; 3], [16, 16, 1]);
+        }
+        assert_eq!(s.words.len(), 256 * 14);
+        assert_eq!(s.words.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn prefixed_batch_preserves_arguments_and_reuses_spare_capacity() {
+        for spare in [false, true] {
+            let mut s = Stream::default();
+            s.dispatch(9, [64, 1, 1], (3, 4), &[7; 16], [1, 1, 1]);
+            if spare {
+                s.words.reserve(64);
+            }
+            let ptr = s.words.as_ptr();
+            let expected = s.sealed().to_vec();
+            let (words, bytes) = s.into_prefixed_batch(vec![42; 64]);
+            assert_eq!(words[..expected.len()], expected);
+            assert_eq!(words[expected.len()..], [42; 64]);
+            assert_eq!(words[4], bytes.as_ptr() as u64);
+            if spare {
+                assert_eq!(words.as_ptr(), ptr);
+            }
+        }
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {

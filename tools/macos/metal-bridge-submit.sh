@@ -82,7 +82,7 @@ static NTSTATUS submit(void *p)
             target_queue, 0,
             err_info ? [NSString stringWithFormat:@"submit#%llu%s", (unsigned long long)(last_serial + 1), use_compute ? ":compute" : ""] : nil);
         if (!use_compute && queue_order_event && queue_order_seq > 0) {
-            [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+            order_wait(commands, queue_order_seq);
         } else if (use_compute) {
             u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
             if (compute_event && c_ser > 0) {
@@ -124,6 +124,9 @@ static NTSTATUS submit(void *p)
         u64 cur_vb_buf[32] = {0}, cur_vb_off[32] = {0}, cur_vb_str[32] = {0};
         uint8_t cur_vb_set[32] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        // `typed_read_inval_pending` outlives the compute encoder: the fence
+        // between encoders orders the work but does not invalidate the texture
+        // cache that typed-buffer views read through.
         int compute_dirty = 0, typed_read_inval_pending = 0, buf_wrote_since_tex_bar = 0, render_dirty = 0, rect_expanded_next = 0, in_shadow_sync = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
         // - default (`0`): full `MTLDispatchTypeConcurrent` (only explicit
@@ -151,9 +154,10 @@ static NTSTATUS submit(void *p)
         }
         int st_on = stats_enabled();
         u64 st_enc_t0 = st_on ? now_ns() : 0;
-        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0;
+        u64 st_cenc = 0, st_renc = 0, st_benc = 0, st_rpipe = 0, st_rmerge = 0, st_cfold = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
-        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
+        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0, st_igeom = 0, st_imesh = 0, st_fence_runs = 0;
+        u64 st_icb_slots = 0, st_icb_batches = 0, st_mesh_calls = 0, st_mesh_single = 0;
         u64 st_bc = 0, st_bc_imp = 0, st_bc_narrow = 0, st_bc_res = 0, st_bc_skip = 0, st_br = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0, st_rcom_ns = 0, st_r_ns = 0, st_rw_ns = 0, st_rr_ns = 0, st_extra_cbs = 0;
         u64 pass_w = 0, pass_h = 0;
         int depth_scratch_dirty = 0, cb_encoded = 0;
@@ -183,8 +187,22 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
             direct_ind_c = (v && v[0]) ? atoi(v) : 3;
         }
+        // MACBOX_METAL_INDIRECT_COMPUTE_CUT=1: commit earlier GPU work before an
+        // indirect compute dispatch fetches its arguments (default 0: keep it in
+        // the current command buffer).
+        static int indirect_compute_cut = -1;
+        if (indirect_compute_cut < 0) {
+            const char *v = getenv("MACBOX_METAL_INDIRECT_COMPUTE_CUT");
+            indirect_compute_cut = v && strcmp(v, "1") == 0;
+            if (indirect_compute_cut)
+                fprintf(stderr, "macbox_metal: MACBOX_METAL_INDIRECT_COMPUTE_CUT=1: committing command buffers before indirect compute\n");
+        }
         int compute_wrote_since_enc = 0;
         int ind_c_saw_barrier = 0;
+        // An indirect-argument barrier (no K_BARRIER_NO_IND) since the last
+        // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: only then can earlier work in
+        // this command buffer have produced arguments the title wants ordered.
+        int ind_cut_barrier = 0;
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -290,7 +308,7 @@ static NTSTATUS submit(void *p)
         struct metal_barrier_batch rbar_clean = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; typed_read_inval_pending = 0; buf_wrote_since_tex_bar = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define FLUSH_TYPED_READ_INVAL(hdr) do { \
             if (__builtin_expect(typed_read_inval_pending, 0) && compute \
                 && (!((hdr) & K_DISPATCH_HAS_WRITE_MASK) || ((hdr) & K_DISPATCH_READ_TYPED))) { \
@@ -365,7 +383,7 @@ static NTSTATUS submit(void *p)
                 u64 _pre_ser = last_serial + 1; \
                 id<MTLSharedEvent> _pre_ev = use_compute ? compute_order_event : queue_order_event; \
                 u64 _pre_qseq = _pre_ev ? (use_compute ? ++compute_order_seq : ++queue_order_seq) : 0; \
-                if (_pre_qseq > 0) [_pre_cb encodeSignalEvent:_pre_ev value:_pre_qseq]; \
+                if (_pre_qseq > 0) { if (_pre_ev == queue_order_event) order_signal(_pre_cb, _pre_qseq); else [_pre_cb encodeSignalEvent:_pre_ev value:_pre_qseq]; } \
                 double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
                 last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
@@ -373,7 +391,7 @@ static NTSTATUS submit(void *p)
                     if (done.status == MTLCommandBufferStatusError) { \
                         if (error_word) atomic_fetch_add(error_word, 1); \
                         report_error(done, _pre_ser); \
-                        if (_pre_qseq > 0) bump_shared_event(_pre_ev, _pre_qseq); \
+                        if (_pre_qseq > 0) { if (_pre_ev == queue_order_event) order_release(_pre_qseq); else bump_shared_event(_pre_ev, _pre_qseq); } \
                     } \
                     if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                         && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) { \
@@ -398,7 +416,7 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define WAIT_FOR_MFX_DEPS(cb) do { \
             if (queue_order_event && queue_order_seq > 0) { \
-                [(cb) encodeWaitForEvent:queue_order_event value:queue_order_seq]; \
+                order_wait((cb), queue_order_seq); \
             } \
             if (use_compute) { \
                 if (compute_event && last_compute_serial > 0) { \
@@ -423,6 +441,9 @@ static NTSTATUS submit(void *p)
         u64 ec_t0 = (st_on >= 2) ? mach_absolute_time() : 0;
         u64 ec_pre = 0, ec_pass = 0, ec_comp = 0, ec_bar = 0, ec_draw = 0, ec_args = 0, ec_other = 0;
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
+        u64 direct_bytes = 0, mesh_capacity = 0, mesh_next = 0;
+        id<MTLComputePipelineState> mesh_pack = use_compute ? nil : mesh_icb_pipeline();
+        int clamp_compute = 0, has_mesh_jobs = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0;
         u64 sync_depth_run_bytes = 0, sync_depth_run_count = 0;
         DBG_MARK(2, 0, 0, 0);
@@ -437,8 +458,18 @@ static NTSTATUS submit(void *p)
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
-                scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                u64 rec_bytes = clamp_record_bytes(w[i + 1]);
+                u64 need = ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                if (direct_dispatch(w + i + 1, direct_ind_c)) direct_bytes += need;
+                else {
+                    scratch_bytes += need;
+                    if (w[i + 1] == 2) clamp_compute = 1;
+                    if (w[i + 1] == 3) has_mesh_jobs = 1;
+                    if (mesh_pack && mesh_icb_job(w + i + 1)) {
+                        mesh_capacity += w[i + 5];
+                        scratch_bytes += 16; // GPU-written execution range
+                    }
+                }
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
@@ -476,7 +507,11 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
+        // A counted compute job can pre-clamp later uncounted jobs in
+        // its batch. Reserve their space only if that scan can run.
+        if (clamp_compute) scratch_bytes += direct_bytes;
+        int need_clamp = scratch_bytes > 16;
+        u64 done_serial = (need_clamp || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes) ? event.signaledValue : 0;
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
             : nil;
@@ -485,18 +520,19 @@ static NTSTATUS submit(void *p)
             : nil;
         rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
-        if (indirect) {
-            for (int i = 0; i < 32; i++) {
-                if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
-                    scratch = scratch_buf[i];
-                    scratch_slot = i;
-                    break;
-                }
-            }
+        static int mesh_probe = -1;
+        if (mesh_probe < 0) {
+            const char *v = getenv("MACBOX_METAL_MESH_ACTIVITY");
+            mesh_probe = v && atoi(v) > 0;
+        }
+        NSMutableData *mesh_samples = mesh_probe && has_mesh_jobs ? [NSMutableData data] : nil;
+        if (need_clamp) {
+            if (!mesh_samples) scratch_slot = scratch_best_fit(scratch_buf, scratch_serial, 32, scratch_bytes, done_serial);
+            if (scratch_slot >= 0) scratch = scratch_buf[scratch_slot];
             if (!scratch) {
                 u64 want = (scratch_bytes + 65535) & ~65535ull;
                 scratch = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-                if (scratch) {
+                if (scratch && !mesh_samples) {
                     for (int i = 0; i < 32; i++) {
                         if (!scratch_buf[i] || scratch_serial[i] <= done_serial) {
                             scratch_buf[i] = scratch;
@@ -509,6 +545,12 @@ static NTSTATUS submit(void *p)
             if (scratch) memset(scratch.contents, 0, 16);
             clamped_at = calloc(indirect, sizeof(u64));
         }
+        id<MTLIndirectCommandBuffer> mesh_icb = scratch && clamped_at && scratch_bytes <= UINT32_MAX
+            ? mesh_icb_for_slot(scratch_slot, mesh_capacity) : nil;
+        if (mesh_icb) {
+            MTLResourceID rid = mesh_icb.gpuResourceID;
+            memcpy((uint8_t *)scratch.contents + 8, &rid, sizeof(rid));
+        }
         static u64 tlab_serial[32];
         static __strong id<MTLBuffer> tlab_buf[32];
         id<MTLBuffer> tlab = nil;
@@ -516,13 +558,8 @@ static NTSTATUS submit(void *p)
         u64 tlab_cap = 0, tlab_used = 0;
         int tlab_slot = -1;
         if (tlab_bytes) {
-            for (int i = 0; i < 32; i++) {
-                if (tlab_buf[i] && tlab_serial[i] <= done_serial && tlab_buf[i].length >= tlab_bytes) {
-                    tlab = tlab_buf[i];
-                    tlab_slot = i;
-                    break;
-                }
-            }
+            tlab_slot = scratch_best_fit(tlab_buf, tlab_serial, 32, tlab_bytes, done_serial);
+            if (tlab_slot >= 0) tlab = tlab_buf[tlab_slot];
             if (!tlab) {
                 u64 want = (tlab_bytes + 262143) & ~262143ull;
                 if (want < 1048576) want = 1048576;
@@ -542,7 +579,7 @@ static NTSTATUS submit(void *p)
                 tlab_cap = tlab.length;
             }
         }
-        u64 at = 0;
+        u64 at = 0, render_scan_end = 0;
         int ok = 1;
         u64 ec_prev = (st_on >= 2) ? mach_absolute_time() : 0;
         if (st_on >= 2) ec_pre = ec_prev - ec_t0;
@@ -563,8 +600,24 @@ static NTSTATUS submit(void *p)
                 if (!records) { rect_expanded_next = 0; break; }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    // Encoder fences alone can leave a stale GPU-generated work count:
+                    // commit the producer on this queue before encoding the indirect fetch.
+                    // Only after an indirect-argument barrier: a run of indirect
+                    // dispatches behind one barrier commits once, not once each.
+                    if (indirect_compute_cut && ind_cut_barrier && cb_encoded && o[1]) {
+                        ind_cut_barrier = 0;
+                        FLUSH_PRE_MFX();
+                        // No event waits here (unlike after MetalFX): those drain the GPU on
+                        // every such dispatch. This queue runs its command buffers in order,
+                        // and the fences the committed encoders updated still order the
+                        // next encoder's work after theirs.
+                        commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
+                        cb_encoded = 0;
+                        cb_fence_armed = 1;
+                        rfence_armed = 1;
+                    }
                     COMPUTE
-                    if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
+                    if (direct_dispatch(o, direct_ind_c)) {
                         if (compute_wrote_since_enc
                             && ((direct_ind_c == 2 && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8])))
                                 || (direct_ind_c == 3 && ind_c_saw_barrier))) {
@@ -657,7 +710,7 @@ static NTSTATUS submit(void *p)
                                     const u64 *co = w + si + 1;
                                     if (!clamped_at[sk] && co[4] && co[1]) {
                                         u64 out_off = scratch_used;
-                                        scratch_used += (co[4] * 20 + 15) & ~15ull;
+                                        scratch_used += (co[4] * clamp_record_bytes(2) + 15) & ~15ull;
                                         __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);
                                         __unsafe_unretained id<MTLBuffer> cntb = co[5] ? OBJ(co[5]) : nil;
                                         jobs[ji++] = (struct clamp_job){
@@ -743,7 +796,7 @@ static NTSTATUS submit(void *p)
                     }
                     MTLSize tg = MTLSizeMake(o[13], o[14], o[15]);
                     for (u64 r = 0; r < records; r++)
-                        fn_c_idisp(compute, sel_c_idisp, scratch, (NSUInteger)(off + 20 * r), tg);
+                        fn_c_idisp(compute, sel_c_idisp, scratch, (NSUInteger)(off + clamp_record_bytes(2) * r), tg);
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
                     GPROF_DISP(records);
@@ -766,6 +819,7 @@ static NTSTATUS submit(void *p)
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) { rect_expanded_next = 0; break; }
                 render_dirty = 1;
+                GPROF_TAG(RPROF_INDIRECT);
                 st_irc += records;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
@@ -779,13 +833,18 @@ static NTSTATUS submit(void *p)
                     };
                     [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                     [render setMeshBytes:&info length:sizeof(info) atIndex:5];
-                    for (u64 r = 0; r < records; r++) {
+                    // Every record in the batch uses the same scratch buffer.
+                    // Bind both stages once, then advance only their offsets.
+                    st_igeom += records;
+                    MTLSize obj = MTLSizeMake(vertices, 1, 1), mesh = MTLSizeMake(prims, 1, 1);
+                    fn_r_obuf(render, sel_r_obuf, scratch, off, 4);
+                    fn_r_mbuf(render, sel_r_mbuf, scratch, off, 4);
+                    fn_r_ind_mesh(render, sel_r_ind_mesh, scratch, off + 20, obj, mesh);
+                    for (u64 r = 1; r < records; r++) {
                         u64 rec = off + 32 * r;
-                        [render setObjectBuffer:scratch offset:rec atIndex:4];
-                        [render setMeshBuffer:scratch offset:rec atIndex:4];
-                        [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec + 20
-                                           threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
-                                             threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+                        fn_r_oboff(render, sel_r_oboff, rec, 4);
+                        fn_r_mboff(render, sel_r_mboff, rec, 4);
+                        fn_r_ind_mesh(render, sel_r_ind_mesh, scratch, rec + 20, obj, mesh);
                     }
                     break;
                 }
@@ -801,10 +860,30 @@ static NTSTATUS submit(void *p)
                     for (u64 r = 0; r < records; r++)
                         fn_r_ind_idraw(render, sel_r_ind_idraw, prim, itype, ibuf, ioff, scratch, (NSUInteger)(off + 20 * r));
                 } else {
+                    st_imesh += records;
+                    st_mesh_calls++;
+                    st_mesh_single += records == 1;
+                    if (mesh_icb && mesh_icb_job(o) && cur_rpipe &&
+                        [(id<MTLRenderPipelineState>)OBJ(cur_rpipe) supportIndirectCommandBuffers]) {
+                        if (records == 1) {
+                            // CPU-written index only. An empty draw resets this
+                            // slot on the GPU, so no dynamic range is needed.
+                            u64 index = *(const u64 *)((const uint8_t *)scratch.contents + off - 16);
+                            [render executeCommandsInBuffer:mesh_icb withRange:NSMakeRange(index, 1)];
+                        } else {
+                            [render executeCommandsInBuffer:mesh_icb indirectBuffer:scratch indirectBufferOffset:off - 16];
+                        }
+                        static dispatch_once_t noted_icb;
+                        dispatch_once(&noted_icb, ^{ fprintf(stderr, "macbox_metal: executing compacted mesh commands\n"); });
+                        st_icb_slots += records;
+                        st_icb_batches++;
+                        rect_expanded_next = 0;
+                        break;
+                    }
                     MTLSize obj_tg = MTLSizeMake(1, 1, 1);
                     MTLSize mesh_tg = MTLSizeMake(o[8], o[9], o[10]);
                     for (u64 r = 0; r < records; r++)
-                        fn_r_ind_mesh(render, sel_r_ind_mesh, scratch, (NSUInteger)(off + 20 * r), obj_tg, mesh_tg);
+                        fn_r_ind_mesh(render, sel_r_ind_mesh, scratch, (NSUInteger)(off + clamp_record_bytes(3) * r), obj_tg, mesh_tg);
                 }
                 rect_expanded_next = 0;
                 break;
@@ -875,6 +954,19 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
+                if (!(header & K_BARRIER_NO_IND)) ind_cut_barrier = 1;
+                if (compute && compute_dirty) {
+                    u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
+                        compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
+                    if (covered) {
+                        // Perform the existing encoder transition here. COMPUTE
+                        // and BLIT wait on this fence before issuing any work.
+                        END_COMPUTE
+                        len = covered;
+                        st_fence_runs++;
+                        break;
+                    }
+                }
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`), skip non-compute
@@ -1011,7 +1103,7 @@ static NTSTATUS submit(void *p)
                                         batch_scope |= nwanted;
                                     }
                                 }
-                                if (!(nh & K_BARRIER_NO_IND)) ind_c_saw_barrier = 1;
+                                if (!(nh & K_BARRIER_NO_IND)) { ind_c_saw_barrier = 1; ind_cut_barrier = 1; }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
                                 len += nl;
@@ -1162,15 +1254,26 @@ static NTSTATUS submit(void *p)
                 }
                 END_BLIT
                 END_RENDER
+                u64 folded[52];
+                if (merge_passes && a->words - at >= 107
+                    && w[at + 53] == (K_END_PASS | (1ull << 16))
+                    && w[at + 54] == (K_PASS | (53ull << 16))
+                    && fold_color_clear(o, w + at + 55, folded)) {
+                    o = folded;
+                    at += 54;
+                    st_cfold++;
+                }
                 // Hoist indirect-draw clamping across all consecutive barrier-free render
                 // passes (no intervening K_BARRIER / compute / blit), avoiding redundant
                 // RENDER -> COMPUTE(clamp) -> RENDER pipeline drains between back-to-back
                 // render passes and keeping TBDR vertex/fragment overlap intact.
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
-                    for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                    // Each region's first pass already scheduled all its clamps.
+                    // Keep the expansion below per pass, including inside the region.
+                    for (u64 i = at < render_scan_end ? a->words : at + len, k = indirect_seen; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
-                        if (l == 0) break;
+                        if (l == 0 || l > a->words - i) break;
                         if (sk == K_INDIRECT && l == 17) {
                             if (w[i + 1] == 2) break;
                             if (!clamped_at[k] && w[i + 5] && w[i + 2]) n_jobs++;
@@ -1187,12 +1290,14 @@ static NTSTATUS submit(void *p)
                             break;
                         }
                         i += l;
+                        render_scan_end = i;
                     }
                     if (n_jobs > 0) {
                         u64 jobs_off = scratch_used;
                         scratch_used += n_jobs * sizeof(struct clamp_job);
                         struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
-                        u64 ji = 0;
+                        u64 ji = 0, mesh_begin = mesh_next;
+                        uint32_t single = 1;
                         for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
                             u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
                             if (l == 0) break;
@@ -1200,7 +1305,9 @@ static NTSTATUS submit(void *p)
                                 if (w[i + 1] == 2) break;
                                 const u64 *c = w + i + 1;
                                 if (!clamped_at[k] && c[4] && c[1]) {
-                                    u64 rec_bytes = c[0] >= 4 ? 32 : 20;
+                                    int pack = mesh_icb && mesh_icb_job(c);
+                                    if (pack) scratch_used += 16;
+                                    u64 rec_bytes = clamp_record_bytes(c[0]);
                                     u64 out_off = scratch_used;
                                     scratch_used += (c[4] * rec_bytes + 15) & ~15ull;
                                     __unsafe_unretained id<MTLBuffer> inb = OBJ(c[1]);
@@ -1217,6 +1324,15 @@ static NTSTATUS submit(void *p)
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
                                         ._pad = 0,
                                     };
+                                    if (pack) {
+                                        jobs[ji - 1].widest = (uint32_t)(c[8] | (c[9] << 16));
+                                        jobs[ji - 1].vertices = (uint32_t)c[10];
+                                        jobs[ji - 1]._pad = (uint32_t)(mesh_next + 1);
+                                        if (c[4] == 1)
+                                            *(u64 *)((uint8_t *)scratch.contents + out_off - 16) = mesh_next;
+                                        mesh_next += c[4];
+                                        if (c[4] != 1) single = 0;
+                                    }
                                     clamped_at[k] = out_off;
                                 }
                                 k++;
@@ -1244,8 +1360,19 @@ static NTSTATUS submit(void *p)
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             compute_dirty &= ~1;
                         }
+                        if (mesh_samples) [mesh_samples appendBytes:jobs length:ji * sizeof(*jobs)];
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         GPROF_TAG(2);
+                        if (mesh_next != mesh_begin) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            [compute setComputePipelineState:mesh_pack];
+                            // Buffer 0 still points to the clamp jobs, 1 to scratch.
+                            [compute setBuffer:scratch offset:8 atIndex:2];
+                            [compute useResource:mesh_icb usage:MTLResourceUsageWrite];
+                            [compute setBytes:&single length:sizeof(single) atIndex:3];
+                            [compute dispatchThreads:MTLSizeMake(single ? ji : ji * 32, 1, 1)
+                                  threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        }
                         st_irb++;
                         RESET_COMPUTE_CACHE();
                     }
@@ -1346,15 +1473,20 @@ static NTSTATUS submit(void *p)
                 packed_color_target = MTLPixelFormatInvalid;
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+                int has_color_att = 0;
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
                     __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = pass.colorAttachments[i];
                     __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
                     d.texture = ct;
-                    if (i == 0 && !o[40] && !o[44] && ct.sampleCount == 1 &&
-                        (ct.pixelFormat == MTLPixelFormatRG11B10Float || ct.pixelFormat == MTLPixelFormatRGBA8Unorm)) {
-                        packed_color_target = ct.pixelFormat;
+                    has_color_att = 1;
+                    MTLLoadAction load = loads[(c[2] & 0xff) % 3];
+                    MTLPixelFormat fmt = (load == MTLLoadActionClear || (i == 0 && !o[40] && !o[44]))
+                        ? ct.pixelFormat : MTLPixelFormatInvalid;
+                    if (i == 0 && !o[40] && !o[44] &&
+                        (fmt == MTLPixelFormatRG11B10Float || fmt == MTLPixelFormatRGBA8Unorm) && ct.sampleCount == 1) {
+                        packed_color_target = fmt;
                     } else {
                         packed_color_target = MTLPixelFormatInvalid;
                     }
@@ -1362,9 +1494,9 @@ static NTSTATUS submit(void *p)
                     // A 3D texture's slices are its depth planes.
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
                     else d.slice = c[1] >> 16 & 0xffff;
-                    d.loadAction = loads[(c[2] & 0xff) % 3];
+                    d.loadAction = load;
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
-                    d.clearColor = make_clear_color(ct.pixelFormat, c[3], c[4]);
+                    if (load == MTLLoadActionClear) d.clearColor = make_clear_color(fmt, c[3], c[4]);
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
@@ -1400,10 +1532,6 @@ static NTSTATUS submit(void *p)
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
                 if (o[51] > 1) pass.renderTargetArrayLength = o[51];
-                int has_color_att = 0;
-                for (int ci = 0; ci < 8; ci++) {
-                    if (o[5 * ci]) { has_color_att = 1; break; }
-                }
                 if (gprof_sb && gprof_nsamp + 4 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) {
                     pass.sampleBufferAttachments[0].sampleBuffer = gprof_sb;
                     pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)gprof_nsamp;
@@ -1412,7 +1540,7 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = (NSUInteger)(gprof_nsamp + 3);
                     gprof_cur = (int)gprof_rc;
                     gprof_recs[gprof_rc++] = (struct gprof_rec){
-                        .kind = 1, .flags = (uint16_t)(has_color_att ? 0 : 1),
+                        .kind = 1, .flags = (uint16_t)(has_color_att ? 0 : RPROF_DEPTH),
                         .s0 = (uint16_t)gprof_nsamp, .s1 = (uint16_t)(gprof_nsamp + 1),
                         .s2 = (uint16_t)(gprof_nsamp + 2), .s3 = (uint16_t)(gprof_nsamp + 3),
                         .rw = (uint16_t)o[48], .rh = (uint16_t)o[49], .disps = 0, .cpipe = 0,
@@ -1515,6 +1643,8 @@ static NTSTATUS submit(void *p)
                             for (u64 i = peek + nl, k = indirect_seen; i < a->words;) {
                                 u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
                                 if (l == 0 || sk == K_END_PASS || sk == K_PASS) break;
+                                // Expansion needs its own pre-pass even when already clamped.
+                                if (sk == K_EXPAND_RECTS_INDIRECT) { same = 0; break; }
                                 if (sk == K_INDIRECT && l == 17) {
                                     if (w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) { same = 0; break; }
                                     k++;
@@ -1656,12 +1786,14 @@ static NTSTATUS submit(void *p)
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                GPROF_TAG(RPROF_DIRECT);
                 st_draw++;
                 fn_r_draw(render, sel_r_draw, (MTLPrimitiveType)o[0], o[1], o[2], o[3], o[4]);
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                GPROF_TAG(RPROF_DIRECT);
                 st_draw++;
                 fn_r_idraw(render, sel_r_idraw, (MTLPrimitiveType)o[0], o[1],
                            o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16,
@@ -1672,11 +1804,12 @@ static NTSTATUS submit(void *p)
                 BLIT
                 GPROF_TAG(2);
                 // A combined depth-stencil texture takes its depth plane
-                // (the plane D3D12 copies as subresource plane 0).
+                // (D3D12 subresource plane 0), or its stencil plane (plane 1)
+                // when the header says so.
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])
-                             options:depth_plane_option(OBJ(o[4]))];
+                             options:plane_option(OBJ(o[4]), (header & K_COPY_STENCIL_PLANE) != 0)];
                 break;
             case K_COPY_TEXTURE:
                 if (len != 16) { ok = 0; break; }
@@ -1693,7 +1826,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
                destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]
-                              options:depth_plane_option(OBJ(o[0]))];
+                              options:plane_option(OBJ(o[0]), (header & K_COPY_STENCIL_PLANE) != 0)];
                 break;
             case K_VERTEX_BUFFERS: {
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
@@ -1734,6 +1867,7 @@ static NTSTATUS submit(void *p)
                 [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
                 render_dirty = 1;
+                GPROF_TAG(RPROF_MESH);
                 st_mesh++;
                 fn_r_mesh(render, sel_r_mesh, MTLSizeMake((count + vertices - 1) / vertices, instances, 1),
                           MTLSizeMake(vertices, 1, 1), MTLSizeMake(prims, 1, 1));
@@ -1742,6 +1876,7 @@ static NTSTATUS submit(void *p)
             case K_DRAW_MESH:
                 if (len != 7 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                GPROF_TAG(RPROF_MESH);
                 st_mesh++;
                 fn_r_mesh(render, sel_r_mesh, MTLSizeMake(o[0], o[1], o[2]),
                           MTLSizeMake(1, 1, 1), MTLSizeMake(o[3], o[4], o[5]));
@@ -2020,16 +2155,14 @@ static NTSTATUS submit(void *p)
                             off += need;
                         }
                         if (ji > 0 && tile_acc > 0) {
-                            uint32_t tot = (uint32_t)tile_acc;
-                            uint32_t gw = tot > 65535u ? 65535u : tot;
-                            uint32_t gh = (tot + gw - 1u) / gw;
-                            struct detile_batch_meta bm = { (uint32_t)ji, tot, gw, 0 };
+                            uint32_t gh;
+                            struct detile_batch_meta bm = detile_grid((uint32_t)ji, (uint32_t)tile_acc, &gh);
                             fn_c_pipe(compute, sel_c_pipe, dp_batch);
                             RESET_COMPUTE_CACHE();
                             fn_c_buf(compute, sel_c_buf, djobs, 0, 0);
                             fn_c_buf(compute, sel_c_buf, dscratch, 0, 1);
                             fn_c_bytes(compute, sel_c_bytes, &bm, sizeof(bm), 2);
-                            fn_c_disp(compute, sel_c_disp, MTLSizeMake(gw, gh, 1), MTLSizeMake(8, 8, 1));
+                            fn_c_disp(compute, sel_c_disp, MTLSizeMake(bm.grid_w, gh, 1), MTLSizeMake(8, 8, 1));
                             GPROF_TAG(4);
                         }
                     } else {
@@ -2412,12 +2545,12 @@ static NTSTATUS submit(void *p)
                             WAIT_FOR_MFX_DEPS(mfx_cb);
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             u64 mfx_qseq = queue_order_event ? ++queue_order_seq : 0;
-                            if (mfx_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_qseq];
+                            if (mfx_qseq > 0) order_signal(mfx_cb, mfx_qseq);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     gpu_error(done.error);
-                                    if (mfx_qseq > 0) bump_shared_event(queue_order_event, mfx_qseq);
+                                    if (mfx_qseq > 0) order_release(mfx_qseq);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
                                         say_memory("a MetalFX temporal GPU error");
@@ -2586,12 +2719,12 @@ static NTSTATUS submit(void *p)
                             WAIT_FOR_MFX_DEPS(mfx_cb);
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
                             u64 mfx_sp_qseq = queue_order_event ? ++queue_order_seq : 0;
-                            if (mfx_sp_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_sp_qseq];
+                            if (mfx_sp_qseq > 0) order_signal(mfx_cb, mfx_sp_qseq);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     gpu_error(done.error);
-                                    if (mfx_sp_qseq > 0) bump_shared_event(queue_order_event, mfx_sp_qseq);
+                                    if (mfx_sp_qseq > 0) order_release(mfx_sp_qseq);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
@@ -2776,7 +2909,7 @@ static NTSTATUS submit(void *p)
                             WAIT_FOR_MFX_DEPS(mfx_cb);
                             [fg encodeToCommandBuffer:mfx_cb];
                             u64 mfx_fg_qseq = queue_order_event ? ++queue_order_seq : 0;
-                            if (mfx_fg_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_fg_qseq];
+                            if (mfx_fg_qseq > 0) order_signal(mfx_cb, mfx_fg_qseq);
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
                             fg.depthTexture = nil;
@@ -2788,7 +2921,7 @@ static NTSTATUS submit(void *p)
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     gpu_error(done.error);
-                                    if (mfx_fg_qseq > 0) bump_shared_event(queue_order_event, mfx_fg_qseq);
+                                    if (mfx_fg_qseq > 0) order_release(mfx_fg_qseq);
                                     static _Atomic u64 fg_err_said;
                                     if (atomic_fetch_add(&fg_err_said, 1) < 8) {
                                         say_memory("a MetalFX frame interpolator GPU error");
@@ -3194,6 +3327,7 @@ static NTSTATUS submit(void *p)
             gstats.render_enc += st_renc;
             gstats.render_pipelined += st_rpipe;
             gstats.render_merged += st_rmerge;
+            gstats.color_folds += st_cfold;
             gstats.blit_enc += st_benc;
             gstats.dispatches += st_disp;
             gstats.draws += st_draw;
@@ -3203,6 +3337,13 @@ static NTSTATUS submit(void *p)
             gstats.ind_c_u1 += st_icu1;
             gstats.ind_r_batches += st_irb;
             gstats.ind_r_calls += st_irc;
+            gstats.ind_geometry += st_igeom;
+            gstats.ind_mesh += st_imesh;
+            gstats.icb_batches += st_icb_batches;
+            gstats.mesh_calls += st_mesh_calls;
+            gstats.mesh_single += st_mesh_single;
+            gstats.icb_slots += st_icb_slots;
+            gstats.fence_runs += st_fence_runs;
             gstats.barriers_c += st_bc;
             gstats.barriers_c_imp += st_bc_imp;
             gstats.barriers_c_narrow += st_bc_narrow;
@@ -3263,10 +3404,13 @@ static NTSTATUS submit(void *p)
             [commands encodeSignalEvent:event value:serial];
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
-        if (qseq > 0) [commands encodeSignalEvent:queue_order_event value:qseq];
+        if (qseq > 0) order_signal(commands, qseq);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
             (void)scratch;
+            (void)mesh_icb;
+            if (mesh_samples && done.status == MTLCommandBufferStatusCompleted)
+                report_mesh_activity(scratch, mesh_samples);
             (void)tlab;
             (void)rect_scratch;
             (void)depth_scratch;
@@ -3278,7 +3422,7 @@ static NTSTATUS submit(void *p)
                 if (error_word) atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
                 bump_shared_event(use_compute ? compute_event : event, serial);
-                if (qseq > 0) bump_shared_event(queue_order_event, qseq);
+                if (qseq > 0) order_release(qseq);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
@@ -3331,8 +3475,16 @@ static NTSTATUS submit(void *p)
                                     if (hi >= lo) span = hi - lo;
                                 } else if (v_ok) span = v1 - v0;
                                 else if (f_ok) span = f1 - f0;
-                                uint16_t d_only = (uint16_t)(rec.flags & 1);
+                                uint16_t d_only = (uint16_t)(rec.flags & RPROF_DEPTH);
                                 loc[d_only ? GPROF_REND_DEPTH : GPROF_REND_COLOR] += span;
+                                if (!d_only) {
+                                    // Count a mixed pass once, with indirect taking priority.
+                                    int bucket = (rec.flags & RPROF_INDIRECT) ? GPROF_COLOR_INDIRECT
+                                               : (rec.flags & RPROF_MESH) ? GPROF_COLOR_MESH
+                                               : (rec.flags & RPROF_DIRECT) ? GPROF_COLOR_DIRECT
+                                               : GPROF_COLOR_OTHER;
+                                    loc[bucket] += span;
+                                }
                                 if (span && rec.rw && rec.rh) {
                                     u64 found = lrn;
                                     for (u64 ri2 = 0; ri2 < lrn; ri2++) {
@@ -4101,6 +4253,173 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// GameInput serializes the bridge's input and output calls. Keep the controller
+// returned by the last poll so rumble cannot pick a different device from a
+// fresh enumeration. Core Haptics runs on its own queue so starting an engine
+// or updating a player cannot block input.
+enum { GAMEPAD_SLOTS = 4 };
+static GCController *gamepad_slots[GAMEPAD_SLOTS];
+
+struct gamepad_motor {
+    CHHapticEngine *__strong engine;
+    id<CHHapticPatternPlayer> __strong player;
+    NSTimeInterval start_time;
+    u64 speed;
+};
+static struct gamepad_motor gamepad_motors[GAMEPAD_SLOTS][2];
+
+static dispatch_queue_t gamepad_haptics_queue(void)
+{
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{
+        // Each block drains its own autorelease pool: rumble can arrive every
+        // frame, and a queue that never idles would keep Core Haptics' objects.
+        queue = dispatch_queue_create("macbox.gamepad.haptics", DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
+    });
+    return queue;
+}
+
+static void stop_gamepad_motor(struct gamepad_motor *motor)
+{
+    CHHapticEngine *engine = motor->engine;
+    motor->player = nil;
+    motor->engine = nil;
+    motor->speed = 0;
+    [engine stopWithCompletionHandler:nil];
+}
+
+static const NSTimeInterval gamepad_rumble_duration = 30.0;
+
+static BOOL play_gamepad_motor(struct gamepad_motor *motor, BOOL start)
+{
+    if (start) {
+        // Schedule the initial level with the start to avoid a full-power pulse.
+        motor->start_time = motor->engine.currentTime + 0.01;
+        if (![motor->player startAtTime:motor->start_time error:nil]) return NO;
+    }
+    NSTimeInterval time = motor->start_time > motor->engine.currentTime
+        ? motor->start_time : CHHapticTimeImmediate;
+    CHHapticDynamicParameter *level = [[CHHapticDynamicParameter alloc]
+        initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+        value:(float)motor->speed / UINT16_MAX relativeTime:0];
+    return [motor->player sendParameters:@[level] atTime:time error:nil];
+}
+
+static void renew_gamepad_motor(struct gamepad_motor *motor)
+{
+    // Controller engines can reject advanced players. Renew the standard
+    // player's finite pattern while the game is still requesting vibration.
+    __weak id<CHHapticPatternPlayer> player = motor->player;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (gamepad_rumble_duration - 1) * NSEC_PER_SEC),
+                   gamepad_haptics_queue(), ^{ @autoreleasepool {
+        if (!motor->player || motor->player != player) return;
+        if (play_gamepad_motor(motor, YES))
+            renew_gamepad_motor(motor);
+        else
+            stop_gamepad_motor(motor);
+    } });
+}
+
+static void set_gamepad_motor(struct gamepad_motor *motor, GCDeviceHaptics *haptics,
+                              GCHapticsLocality locality, u64 speed)
+{
+    if (speed == motor->speed) return;
+    if (!speed) {
+        if (![motor->player cancelAndReturnError:nil])
+            stop_gamepad_motor(motor);
+        motor->player = nil;
+        motor->speed = 0;
+        return;
+    }
+
+    if (!motor->engine) {
+        CHHapticEngine *engine = [haptics createEngineWithLocality:locality];
+        if (!engine) return;
+        engine.playsHapticsOnly = YES;
+        engine.autoShutdownEnabled = YES;
+        __weak CHHapticEngine *weak_engine = engine;
+        void (^invalidate)(void) = ^{
+            dispatch_async(gamepad_haptics_queue(), ^{
+                CHHapticEngine *invalidated = weak_engine;
+                if (invalidated && motor->engine == invalidated) {
+                    motor->player = nil;
+                    motor->engine = nil;
+                    motor->speed = 0;
+                }
+            });
+        };
+        engine.resetHandler = invalidate;
+        engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) { invalidate(); };
+        motor->engine = engine;
+    }
+
+    BOOL start = !motor->player;
+    if (start) {
+        CHHapticEventParameter *intensity = [[CHHapticEventParameter alloc]
+            initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
+        CHHapticEvent *event = [[CHHapticEvent alloc]
+            initWithEventType:CHHapticEventTypeHapticContinuous
+            parameters:@[intensity] relativeTime:0 duration:gamepad_rumble_duration];
+        CHHapticPattern *pattern = [[CHHapticPattern alloc]
+            initWithEvents:@[event] parameters:@[] error:nil];
+        if (pattern && [motor->engine startAndReturnError:nil]) {
+            motor->player = [motor->engine createPlayerWithPattern:pattern error:nil];
+        }
+    }
+
+    motor->speed = speed;
+    if (play_gamepad_motor(motor, start)) {
+        if (start) renew_gamepad_motor(motor);
+    } else {
+        stop_gamepad_motor(motor);
+    }
+}
+
+struct rumble_gamepad_args { u64 slot, low, high, native; };
+// The last speeds sent to each slot's controller: titles set rumble every
+// frame, and unchanged speeds need no work on the haptics queue.
+static GCController *__weak gamepad_rumble_for[GAMEPAD_SLOTS];
+static u64 gamepad_rumble_sent[GAMEPAD_SLOTS][2];
+static double gamepad_rumble_at[GAMEPAD_SLOTS];
+static NTSTATUS rumble_gamepad(void *p)
+{
+    struct rumble_gamepad_args *a = p;
+    const u64 slot = a->slot, low = a->low, high = a->high;
+    a->native = 0;
+    if (slot >= GAMEPAD_SLOTS) return 0;
+    @autoreleasepool {
+        GCController *controller = gamepad_slots[slot];
+        if (!controller) return 0;
+        // Even a native pad without supported haptics owns its slot.
+        a->native = 1;
+        // Resent twice a second anyway, so a motor whose engine Core Haptics
+        // stopped (reset, interruption) starts again at the same speed.
+        const double now = CACurrentMediaTime();
+        if (gamepad_rumble_for[slot] == controller && now - gamepad_rumble_at[slot] < 0.5
+            && gamepad_rumble_sent[slot][0] == low && gamepad_rumble_sent[slot][1] == high) return 0;
+        gamepad_rumble_for[slot] = controller;
+        gamepad_rumble_at[slot] = now;
+        gamepad_rumble_sent[slot][0] = low;
+        gamepad_rumble_sent[slot][1] = high;
+        dispatch_async(gamepad_haptics_queue(), ^{
+            GCDeviceHaptics *haptics = controller.haptics;
+            if (!haptics) return;
+            struct gamepad_motor *motors = gamepad_motors[slot];
+            NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
+            if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
+                [localities containsObject:GCHapticsLocalityRightHandle]) {
+                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityLeftHandle, low);
+                set_gamepad_motor(&motors[1], haptics, GCHapticsLocalityRightHandle, high);
+            } else {
+                set_gamepad_motor(&motors[0], haptics, GCHapticsLocalityDefault, MAX(low, high));
+            }
+        });
+    }
+    return 0;
+}
+
+
 // Polls native macOS GameController.framework (DualShock 4, DualSense, Xbox)
 // over Bluetooth or USB for slot `a->slot`.
 struct poll_gamepad_args {
@@ -4124,11 +4443,13 @@ static NTSTATUS poll_gamepad(void *p)
         }
         NSArray<GCController *> *list = [GCController controllers];
         u64 idx = 0;
+        GCController *matched = nil;
         NSString *matched_name = nil;
         for (GCController *ctrl in list) {
             GCExtendedGamepad *gp = ctrl.extendedGamepad;
             if (!gp) continue;
             if (idx++ != a->slot) continue;
+            matched = ctrl;
             matched_name = ctrl.vendorName ?: ctrl.productCategory ?: @"controller";
             u64 b = 0;
             if (gp.buttonMenu.pressed) b |= 0x1;
@@ -4159,6 +4480,16 @@ static NTSTATUS poll_gamepad(void *p)
             a->ry = (double)gp.rightThumbstick.yAxis.value;
             a->connected = 1;
             break;
+        }
+        const u64 slot = a->slot;
+        if (slot < GAMEPAD_SLOTS && gamepad_slots[slot] != matched) {
+            if (gamepad_slots[slot]) {
+                dispatch_async(gamepad_haptics_queue(), ^{
+                    stop_gamepad_motor(&gamepad_motors[slot][0]);
+                    stop_gamepad_motor(&gamepad_motors[slot][1]);
+                });
+            }
+            gamepad_slots[slot] = matched;
         }
         if (a->slot < 32) {
             uint32_t bit = 1u << (uint32_t)a->slot;
@@ -4833,7 +5164,7 @@ static NTSTATUS rt_build(void *p)
             u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
             cb = new_command_buffer(queue, 1, do_refit ? @"rt-tlas-refit" : @"rt-tlas-build");
             if (queue_order_event && queue_order_seq > 0) {
-                [cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                order_wait(cb, queue_order_seq);
             }
             if (rt_event && wait_val > 0 && rt_event.signaledValue < wait_val) {
                 [cb encodeWaitForEvent:rt_event value:wait_val];
@@ -4848,7 +5179,7 @@ static NTSTATUS rt_build(void *p)
             }
             [enc endEncoding];
             u64 rt_qseq = queue_order_event ? ++queue_order_seq : 0;
-            if (rt_qseq > 0) [cb encodeSignalEvent:queue_order_event value:rt_qseq];
+            if (rt_qseq > 0) order_signal(cb, rt_qseq);
             u64 tsig = 0;
             if (rt_tlas_event) {
                 tsig = atomic_fetch_add_explicit(&rt_tlas_event_val, 1, memory_order_acq_rel) + 1;
@@ -4858,7 +5189,7 @@ static NTSTATUS rt_build(void *p)
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (done.status == MTLCommandBufferStatusError) {
                     if (error_word) atomic_fetch_add(error_word, 1);
-                    if (rt_qseq > 0) bump_shared_event(queue_order_event, rt_qseq);
+                    if (rt_qseq > 0) order_release(rt_qseq);
                     if (tsig) bump_shared_event(rt_tlas_event, tsig);
                     gpu_error(done.error);
                     if (rt_err_info > 0) {
@@ -5400,7 +5731,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
+    bumped += (u64)order_release(queue_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_order_event, compute_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
@@ -5595,5 +5926,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bridge_vm_remap,
     vm_detach,
     host_memory,
+    rumble_gamepad,
 };
 OBJC
